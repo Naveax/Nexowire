@@ -4,9 +4,10 @@ import {createHash,createPublicKey,randomBytes,verify,X509Certificate} from 'nod
 import {request} from 'node:https';
 import {checkServerIdentity} from 'node:tls';
 import type {DispatchStoreConnection,DispatchStorePool} from '../agent/postgres-broker-dispatch-authority.js';
-import type {Head,Scope,Transition,IndependentRecoveryBoundary} from './recovery-anchored-authority-review.js';
+import type {Head,Scope,Transition,IndependentRecoveryBoundary,EffectAck} from './recovery-anchored-authority-review.js';
 
 const DOMAIN='nexowire.lifecycle.witness.readback.v1';
+const MUTATION_DOMAIN='nexowire.lifecycle.witness.transition.v1';
 const hex=/^[0-9a-f]{64}$/;
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const seq=/^(0|[1-9][0-9]{0,18})$/;
@@ -55,11 +56,17 @@ export class ProtectedRecoveryWitnessReadback {
   }
   async current():Promise<Readonly<Snapshot>>{
     const req:SnapshotRequest={authorityId:this.authorityId,storeId:this.storeId,action:'READBACK',nonce:randomBytes(32).toString('hex'),domain:DOMAIN};
-    const raw=Buffer.from(json(req));const started=process.hrtime.bigint();const c=this.config;
+    return this.exchange(req,this.url);
+  }
+  // Same bounded, pinned transport and nonce/request binding for witness CAS.
+  // No retries, redirects, default endpoint or local grant generation.
+  private async exchange(req:{authorityId:string;storeId:string;action:string;nonce:string;domain:string},url:URL,history=false):Promise<Readonly<Snapshot & {historicalTransition?:Transition}>>{
+    const raw=Buffer.from(json(req));if(raw.length>32768)deny('WITNESS_REQUEST_SIZE_DENIED');
+    const started=process.hrtime.bigint();const c=this.config;
     const envelope=await new Promise<Buffer>((resolve,reject)=>{
       let settled=false;let timer:ReturnType<typeof setTimeout>|undefined;
       const finish=(error:Error|undefined,value?:Buffer)=>{if(settled)return;settled=true;if(timer)clearTimeout(timer);if(error)reject(error);else resolve(value!);};
-      const http=request(this.url,{method:'POST',agent:false,minVersion:'TLSv1.3',maxVersion:'TLSv1.3',rejectUnauthorized:true,
+      const http=request(url,{method:'POST',agent:false,minVersion:'TLSv1.3',maxVersion:'TLSv1.3',rejectUnauthorized:true,
         ca:c.caPem,cert:c.clientCertificatePem,key:c.clientKeyPem,
         checkServerIdentity(host,cert){const err=checkServerIdentity(host,cert);if(err)return err;
           try{if(!cert.raw||sha(new X509Certificate(cert.raw).publicKey.export({format:'der',type:'spki'}))!==c.serverSpkiSha256)return Error('WITNESS_TLS_PIN_MISMATCH');}catch{return Error('WITNESS_TLS_PIN_MISMATCH');}},
@@ -78,8 +85,8 @@ export class ProtectedRecoveryWitnessReadback {
     if(typeof e.payload!=='string'||typeof e.signature!=='string'||! /^[A-Za-z0-9_-]{86}$/.test(e.signature)||! /^[A-Za-z0-9_-]+$/.test(e.payload))return deny('WITNESS_READBACK_FORMAT');
     const bytes=Buffer.from(e.payload,'base64url');const sig=Buffer.from(e.signature,'base64url');
     if(bytes.toString('base64url')!==e.payload||sig.toString('base64url')!==e.signature||sig.length!==64||!verify(null,bytes,this.key,sig))return deny('WITNESS_READBACK_SIGNATURE_DENIED');
-    const p=record(JSON.parse(bytes.toString('utf8')));keys(p,['domain','nonce','requestSha256','snapshot']);
-    if(!bytes.equals(Buffer.from(json(p)))||p.domain!==DOMAIN||p.nonce!==req.nonce||p.requestSha256!==sha(raw))return deny('WITNESS_READBACK_BINDING_DENIED');
+    const p=record(JSON.parse(bytes.toString('utf8')));keys(p,history?['domain','nonce','requestSha256','snapshot','transition']:['domain','nonce','requestSha256','snapshot']);
+    if(!bytes.equals(Buffer.from(json(p)))||p.domain!==req.domain||p.nonce!==req.nonce||p.requestSha256!==sha(raw))return deny('WITNESS_READBACK_BINDING_DENIED');
     const s=record(p.snapshot);keys(s,['authorityId','storeId','head','state','transitionSha256','ownerAccountId','ownerEpoch','directoryHead','issuedMs','expiresMs']);
     const now=Date.now();
     if(s.authorityId!==this.authorityId||s.storeId!==this.storeId||!['UNANCHORED','PENDING','FROZEN','COMMITTED'].includes(String(s.state))||
@@ -92,8 +99,100 @@ export class ProtectedRecoveryWitnessReadback {
       head(s.head);
       if(typeof s.transitionSha256!=='string'||!hex.test(s.transitionSha256)||typeof s.ownerAccountId!=='string'||!uuid.test(s.ownerAccountId)||typeof s.ownerEpoch!=='string'||!seq.test(s.ownerEpoch)||s.ownerEpoch==='0')return deny('WITNESS_READBACK_FORMAT');
     }
-    return Object.freeze({...s,head:s.head===null?null:Object.freeze(head(s.head))}) as unknown as Readonly<Snapshot>;
+    const snapshot=Object.freeze({...s,head:s.head===null?null:Object.freeze(head(s.head))}) as unknown as Readonly<Snapshot>;
+    if(!history)return snapshot;
+    const t=checkedTransition(p.transition as Transition,this);
+    if(snapshot.state!=='FROZEN'||!exact(snapshot.head,t.next)||snapshot.transitionSha256!==sha(json(['nexowire.lifecycle.pending.v1',t])))
+      return deny('WITNESS_HISTORY_RECEIPT_MISMATCH');
+    return Object.freeze({...snapshot,historicalTransition:t});
   }
+  /** Bind existing V3 operations to authenticated remote durable-CAS receipts.
+   * The operator must independently provision the witness service and verify
+   * its commit-before-reply / restore-domain contract. These calls cannot
+   * establish that guarantee from TLS or signatures alone. */
+  private async transition(action:'PREPARE_PENDING'|'COMPARE_APPEND'|'FREEZE_UNKNOWN',input:Transition,reason?:string){
+    const t=checkedTransition(input,this);
+    if(action!=='FREEZE_UNKNOWN'&&t.kind==='CONSUME'&&Date.now()>=t.scope.deadlineMs)
+      return deny('WITNESS_TRANSITION_EXPIRED');
+    const transitionSha256=sha(json(['nexowire.lifecycle.pending.v1',t]));
+    const req={authorityId:this.authorityId,storeId:this.storeId,action,nonce:randomBytes(32).toString('hex'),domain:MUTATION_DOMAIN,
+      transition:t,transitionSha256,...(reason===undefined?{}:{reason})};
+    const endpoint=new URL(this.url);endpoint.pathname='/v1/lifecycle/transition';
+    const s=await this.exchange(req,endpoint);
+    if(s.transitionSha256!==transitionSha256)return deny('WITNESS_TRANSITION_RECEIPT_MISMATCH');
+    if(action==='FREEZE_UNKNOWN'){
+      // Freeze must remain possible after owner rotation. Never treat a stale
+      // owner, lost reply, or a different pending transition as confirmed.
+      if(s.state!=='FROZEN'||(!exact(s.head,t.previous)&&!exact(s.head,t.next)))return deny('WITNESS_FREEZE_UNCONFIRMED');
+      return {t,s,transitionSha256};
+    }
+    const operator=t.kind==='CONSUME'?t.scope:t.operator!;
+    if(s.ownerAccountId!==operator.ownerAccountId||s.ownerEpoch!==operator.ownerEpoch||s.directoryHead!==operator.directoryHead)
+      return deny('WITNESS_TRANSITION_OWNER_DIVERGED');
+    if(action==='PREPARE_PENDING'?(s.state!=='PENDING'||!exact(s.head,t.previous)):(s.state!=='COMMITTED'||!exact(s.head,t.next)))
+      return deny('WITNESS_TRANSITION_RECEIPT_MISMATCH');
+    return {t,s,transitionSha256};
+  }
+  async preparePending(input:Transition):ReturnType<IndependentRecoveryBoundary['preparePending']>{
+    const r=await this.transition('PREPARE_PENDING',input);
+    return Object.freeze({transitionSha256:r.transitionSha256,state:'PENDING'});
+  }
+  async compareAndAppend(input:Transition):ReturnType<IndependentRecoveryBoundary['compareAndAppend']>{
+    const {t,s}=await this.transition('COMPARE_APPEND',input);
+    return Object.freeze({head:t.next,transitionKind:t.kind,leaseId:t.leaseId,directoryHead:s.directoryHead});
+  }
+  async freezeUnknown(input:Transition,reason:string):Promise<void>{
+    if(typeof reason!=='string'||! /^[A-Z][A-Z0-9_]{0,95}$/.test(reason))return deny('WITNESS_FREEZE_REASON_INVALID');
+    await this.transition('FREEZE_UNKNOWN',input,reason);
+  }
+  /** Historical reconstruction status only. The remote service must verify
+   * the current operator's signed evidence, native terminal drain when needed,
+   * and the durable frozen transition before returning signed history. No thaw. */
+  async readFrozenLocked(db:DispatchStoreConnection,authorityId:string,storeId:string,local:Head,operatorEvidence:Uint8Array){
+    if(authorityId!==this.authorityId||storeId!==this.storeId||!(operatorEvidence instanceof Uint8Array)||operatorEvidence.byteLength<32||operatorEvidence.byteLength>8192)
+      return deny('WITNESS_HISTORY_SCOPE_DENIED');
+    const localHead=head(local),evidence=Buffer.from(operatorEvidence).toString('base64url');
+    const rows=(await db.query('SELECT * FROM helper_selection.lock_recovery_anchor($1)',[authorityId])).rows;
+    const a=rows[0];if(rows.length!==1||!a||a.lifecycle_store_id!==storeId||String(a.lifecycle_sequence)!==localHead.sequence||a.lifecycle_head!==localHead.hash)
+      return deny('WITNESS_HISTORY_LOCAL_HEAD_DENIED');
+    const req={authorityId,storeId,action:'READ_FROZEN',nonce:randomBytes(32).toString('hex'),domain:MUTATION_DOMAIN,local:localHead,operatorEvidence:evidence};
+    const endpoint=new URL(this.url);endpoint.pathname='/v1/lifecycle/transition';
+    const s=await this.exchange(req,endpoint,true),t=s.historicalTransition;
+    if(!t||!s.head||(!exact(localHead,t.previous)&&!exact(localHead,t.next)))return deny('WITNESS_HISTORY_LOCAL_HEAD_DENIED');
+    return Object.freeze({state:'FROZEN' as const,head:s.head,transition:t});
+  }
+  /** Verify only. No access to private ACK key and no effect invocation. */
+  verifyAckSignature(bytes:Uint8Array,signature:Uint8Array,publicKeyPem:string,expected:EffectAck,now=Date.now()):void{
+    const key=createPublicKey(publicKeyPem);
+    if(key.type!=='public'||key.asymmetricKeyType!=='ed25519'||sha(key.export({format:'der',type:'spki'}))!==this.config.recoveryAckSpkiSha256||
+      expected.domain!=='nexowire.recovery.consume-ack.v1'||expected.state!=='CONSUMED'||!uuid.test(expected.leaseId)||
+      !Number.isSafeInteger(now)||!Number.isSafeInteger(expected.issuedMs)||!Number.isSafeInteger(expected.expiresMs)||
+      !Number.isSafeInteger(expected.scope.deadlineMs)||expected.issuedMs>now||expected.expiresMs<=now||
+      expected.expiresMs>expected.scope.deadlineMs||expected.expiresMs-expected.issuedMs>30000||
+      signature.byteLength!==64||!Buffer.from(bytes).equals(Buffer.from(json(expected)))||!verify(null,bytes,key,signature))
+      deny('RECOVERY_ACK_DENIED');
+    assertScope(expected.scope,this);head(expected.head);
+    // Authentication alone is not native live-fence verification or a permit.
+  }
+}
+function checkedTransition(input:Transition,w:ProtectedRecoveryWitnessReadback):Transition{
+  const t=JSON.parse(json(input)) as Transition;if(!t||!t.scope)return deny('RECOVERY_READBACK_SCOPE_DENIED');assertScope(t.scope,w);
+  if(!uuid.test(t.leaseId)||!['CONSUME','TERMINAL'].includes(t.kind)||!Number.isSafeInteger(t.scope.deadlineMs))return deny('RECOVERY_READBACK_SCOPE_DENIED');
+  head(t.previous);head(t.next);
+  if(t.kind==='CONSUME'){
+    if(t.terminal!==undefined||t.operator!==undefined||t.originalConsume!==undefined)return deny('RECOVERY_READBACK_TRANSITION_DENIED');
+  }else{
+    const o=t.operator;
+    if(!o||!uuid.test(o.ownerAccountId)||!seq.test(o.ownerEpoch)||o.ownerEpoch==='0'||!hex.test(o.directoryHead)||
+      !t.originalConsume||!t.terminal||!['APPLIED','NO_EFFECT'].includes(t.terminal.outcome)||!hex.test(t.terminal.evidenceSha256))
+      return deny('RECOVERY_READBACK_TRANSITION_DENIED');
+    head(t.originalConsume);
+    if(BigInt(t.originalConsume.sequence)>BigInt(t.previous.sequence))return deny('RECOVERY_READBACK_TRANSITION_DENIED');
+  }
+  const body=t.kind==='CONSUME'?['CONSUME',t.scope,t.leaseId]:['TERMINAL',t.scope,t.leaseId,t.originalConsume,t.terminal,t.operator];
+  if(BigInt(t.next.sequence)!==BigInt(t.previous.sequence)+1n||t.next.hash!==sha(json(['nexowire.lifecycle.transition.v1',t.previous.sequence,t.previous.hash,t.next.sequence,body])))
+    return deny('RECOVERY_READBACK_TRANSITION_DENIED');
+  return t;
 }
 function assertScope(s:Scope,w:ProtectedRecoveryWitnessReadback){
   if(s.authorityId!==w.authorityId||s.storeId!==w.storeId||!uuid.test(s.deviceId)||!uuid.test(s.ownerAccountId)||!hex.test(s.directoryHead)||!seq.test(s.ownerEpoch)||s.ownerEpoch==='0')deny('RECOVERY_READBACK_SCOPE_DENIED');
@@ -114,7 +213,14 @@ export async function assertLegacyAdmissionLocked(db:DispatchStoreConnection,w:P
  * V3 fresh-consume, independent admission, native-fence and signer gates.
  */
 export function createRecoveryCommitReadback(pool:DispatchStorePool,w:ProtectedRecoveryWitnessReadback):Pick<IndependentRecoveryBoundary,'readback'>{
-  return Object.freeze({async readback(input:Transition):Promise<void>{
+  return Object.freeze({readback:(input:Transition)=>readbackExact(pool,w,input,'COMMITTED')});
+}
+/** Reconstruction status only. Frozen readback never thaws or creates an ACK.
+ * The caller must separately authenticate historical transition and operator. */
+export function createFrozenRecoveryReadback(pool:DispatchStorePool,w:ProtectedRecoveryWitnessReadback){
+  return Object.freeze({readbackFrozen:(input:Transition)=>readbackExact(pool,w,input,'FROZEN')});
+}
+async function readbackExact(pool:DispatchStorePool,w:ProtectedRecoveryWitnessReadback,input:Transition,state:'COMMITTED'|'FROZEN'):Promise<void>{
     // Copy the immutable reviewed representation before the first await.
     const t=JSON.parse(json(input)) as Transition;assertScope(t.scope,w);
     if(!uuid.test(t.leaseId)||!['CONSUME','TERMINAL'].includes(t.kind))deny('RECOVERY_READBACK_SCOPE_DENIED');
@@ -133,11 +239,10 @@ export function createRecoveryCommitReadback(pool:DispatchStorePool,w:ProtectedR
       const stored=row[0];if(row.length!==1||!stored||!original||!exact(stored.lifecycle_scope,t.scope)||String(stored.consume_sequence)!==original.sequence||stored.consume_head!==original.hash||
         (t.kind==='CONSUME'?stored.state!=='ACTIVE':stored.state!=='RELEASED'||String(stored.terminal_sequence)!==t.next.sequence||stored.terminal_head!==t.next.hash||stored.terminal_outcome!==t.terminal?.outcome||stored.terminal_evidence_sha256!==t.terminal?.evidenceSha256))deny('RECOVERY_READBACK_ROW_DIVERGED');
       const external=await w.current();const operator=t.kind==='CONSUME'?t.scope:t.operator;
-      if(external.state!=='COMMITTED'||!exact(external.head,t.next)||external.transitionSha256!==sha(json(['nexowire.lifecycle.pending.v1',t]))||!operator||external.ownerAccountId!==operator.ownerAccountId||external.ownerEpoch!==operator.ownerEpoch||external.directoryHead!==operator.directoryHead)deny('RECOVERY_READBACK_WITNESS_DIVERGED');
-      if(t.kind==='CONSUME'&&(!Number.isSafeInteger(t.scope.deadlineMs)||Date.now()>=t.scope.deadlineMs))deny('RECOVERY_READBACK_EXPIRED');
+      if(external.state!==state||!exact(external.head,t.next)||external.transitionSha256!==sha(json(['nexowire.lifecycle.pending.v1',t]))||!operator||(state==='COMMITTED'&&(external.ownerAccountId!==operator.ownerAccountId||external.ownerEpoch!==operator.ownerEpoch||external.directoryHead!==operator.directoryHead)))deny('RECOVERY_READBACK_WITNESS_DIVERGED');
+      if(state==='COMMITTED'&&t.kind==='CONSUME'&&(!Number.isSafeInteger(t.scope.deadlineMs)||Date.now()>=t.scope.deadlineMs))deny('RECOVERY_READBACK_EXPIRED');
       committing=true;await db.query('COMMIT');active=false;committing=false;
       // A commit acknowledgement is status, never an effect authorization.
     }catch(error){if(committing)destroy=true;else if(active)try{await db.query('ROLLBACK');}catch{destroy=true;}throw error;}
     finally{db.release(destroy);}
-  }});
 }
