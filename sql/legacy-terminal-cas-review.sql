@@ -44,9 +44,9 @@ BEGIN
  RETURN NEW;
 END $$;
 REVOKE ALL ON FUNCTION helper_selection.guard_legacy_terminal_origin() FROM PUBLIC;
-CREATE TRIGGER legacy_terminal_origin BEFORE INSERT OR UPDATE OR DELETE ON helper_selection.leases FOR EACH ROW EXECUTE FUNCTION helper_selection.guard_legacy_terminal_origin();
-CREATE TRIGGER legacy_terminal_origin BEFORE INSERT OR UPDATE OR DELETE ON core_dispatch.claims FOR EACH ROW EXECUTE FUNCTION helper_selection.guard_legacy_terminal_origin();
-CREATE TRIGGER legacy_terminal_origin BEFORE INSERT OR UPDATE OR DELETE ON transfer_authority.claims FOR EACH ROW EXECUTE FUNCTION helper_selection.guard_legacy_terminal_origin();
+CREATE TRIGGER a_legacy_terminal_origin BEFORE INSERT OR UPDATE OR DELETE ON helper_selection.leases FOR EACH ROW EXECUTE FUNCTION helper_selection.guard_legacy_terminal_origin();
+CREATE TRIGGER a_legacy_terminal_origin BEFORE INSERT OR UPDATE OR DELETE ON core_dispatch.claims FOR EACH ROW EXECUTE FUNCTION helper_selection.guard_legacy_terminal_origin();
+CREATE TRIGGER a_legacy_terminal_origin BEFORE INSERT OR UPDATE OR DELETE ON transfer_authority.claims FOR EACH ROW EXECUTE FUNCTION helper_selection.guard_legacy_terminal_origin();
 
 CREATE OR REPLACE FUNCTION helper_selection.guard_lifecycle_admission() RETURNS trigger
  LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
