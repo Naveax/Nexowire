@@ -75,22 +75,48 @@ test('helper path must not point through a symbolic link', {
 
 test('tagged production bundle fails closed without pinned Authenticode publisher', {
   skip: process.platform !== 'win32',
-  timeout: 15_000,
+  timeout: 45_000,
 }, async () => {
-  const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nx-job-release-block-'));
+  const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'nx-job-release-block-'));
   try {
+    // Exercise the actual builder in an isolated cwd, not the checkout's dist.
+    // No executable, certificate, signing tool or signature is fabricated.
+    const builder = path.resolve('scripts/build-windows-user-bundle.ts');
+    const loader = import.meta.resolve('tsx');
+    const outputDir = path.join(fixtureRoot, 'output');
+    const sentinel = path.join(outputDir, 'untouched.txt');
+    await fs.mkdir(outputDir);
+    await fs.writeFile(sentinel, 'existing output must survive every denial');
+    await fs.copyFile(path.resolve('package.json'), path.join(fixtureRoot, 'package.json'));
     const env: NodeJS.ProcessEnv = { ...process.env, GITHUB_REF_TYPE: 'tag' };
     delete env.NEXOWIRE_WINDOWS_JOB_PUBLISHER_THUMBPRINT;
-    const attempted = spawnSync(process.execPath,
-      ['--import', 'tsx', 'scripts/build-windows-user-bundle.ts',
-        '--output-dir', outputDir,
-        '--source-sha', '0000000000000000000000000000000000000000'],
-      { cwd: process.cwd(), env, windowsHide: true, encoding: 'utf8',
-        timeout: 12_000, maxBuffer: 16_384 });
-    assert.notEqual(attempted.status, 0);
-    assert.match((attempted.stderr ?? '') + (attempted.stdout ?? ''),
-      /WINDOWS_JOB_TRUSTED_PUBLISHER_NOT_CONFIGURED/);
+    const deny = async (expected: RegExp) => {
+      const attempted = spawnSync(process.execPath,
+        ['--import', loader, builder,
+          '--output-dir', outputDir,
+          '--source-sha', '0000000000000000000000000000000000000000'],
+        { cwd: fixtureRoot, env, windowsHide: true, encoding: 'utf8',
+          timeout: 12_000, maxBuffer: 16_384 });
+      assert.ifError(attempted.error);
+      assert.equal(attempted.signal, null);
+      assert.equal(attempted.status, 1, attempted.stderr);
+      assert.match((attempted.stderr ?? '') + (attempted.stdout ?? ''), expected);
+      assert.deepEqual(await fs.readdir(outputDir), ['untouched.txt']);
+      assert.equal(await fs.readFile(sentinel, 'utf8'), 'existing output must survive every denial');
+    };
+    // First prove the missing-runtime packaging boundary independently.
+    await deny(/RELEASE_RUNTIME_TREE_MISSING/);
+    const runtime = path.join(fixtureRoot, 'dist', 'src');
+    await fs.mkdir(runtime, { recursive: true });
+    const forbidden = path.join(runtime, 'legacy-terminal-cas-review.sql');
+    await fs.writeFile(forbidden, 'review-only fixture; never execute');
+    await deny(/RELEASE_REVIEW_OUTPUT_FORBIDDEN: .*legacy-terminal-cas-review\.sql/);
+    await fs.unlink(forbidden);
+    // The clean tree is enough to reach the publisher configuration gate.
+    // The missing pin must fail before reading any helper or running signing tools.
+    await deny(/WINDOWS_JOB_TRUSTED_PUBLISHER_NOT_CONFIGURED/);
+    await assert.rejects(fs.access(path.join(fixtureRoot, 'native')), { code: 'ENOENT' });
   } finally {
-    await fs.rm(outputDir, { recursive: true, force: true });
+    await fs.rm(fixtureRoot, { recursive: true, force: true });
   }
 });

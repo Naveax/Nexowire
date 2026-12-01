@@ -131,6 +131,9 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
   }
   private async transaction<T>(fn:(tx:Transaction)=>Promise<T>):Promise<T>{
     assertOutsideLegacyObserver();
+    // Bounded authenticated read-only preflight, before any DB access.
+    // No permit is returned or cached; locked checks below remain mandatory.
+    await this.trusted();
     let db:DispatchStoreConnection;
     try{db=await this.pool.connect()}catch{return fail('DISPATCH_STORE_UNAVAILABLE')}
     let began=false,committing=false,destroy=false;
@@ -177,6 +180,9 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
         last=time;return time;
       };
       const result=await fn({db,now});
+      // Revalidate independently after staged mutations, before COMMIT.
+      // Covers release and early-return reconciliation paths as well.
+      await this.trusted();
       if(this.recoveryWitness)await assertLegacyAdmissionLocked(db,this.recoveryWitness);
       await db.query('UPDATE core_dispatch.authorities SET max_seen_ms=$2 WHERE authority_id=$1',
         [this.authorityId,await now()]);

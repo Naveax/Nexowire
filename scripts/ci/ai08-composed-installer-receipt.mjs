@@ -9,7 +9,7 @@ const tests={
  'test/ai05/transfer-flush-artifact.test.ts':['fe6591365f963c790ab99148807efde82231ed6b',4],
  'test/ai04/signed-sqlite-rollback-review.test.ts':['5acefe71677fdeb5485dfd7565666b78f9dd1ace',7],
  'test/ai04/sqlite-rollback-offline-evidence.test.ts':['ad75339a553be86f5bbb957f03a3db86de14ef6c',4],
- 'test/ai05/signed-sqlite-helper-review.test.ts':['7ac34e12c301b6294860d8ec790f6ee83de07e35',1],
+ 'test/ai05/signed-sqlite-helper-review.test.ts':['76029ce6d803c46268a5dd258efe6cbf3f7bb751',1],
  'test/ai04/offline-recovery-receipt-identity.test.ts':['2ac8962cd944567c0bb7581fa34b14160823f29f',4],
  'test/ai04/offline-recovery-receipt-boundary.test.ts':['b88954d6ce1f3d71d7b41142c0ff28c659ec7ae5',1]
 };

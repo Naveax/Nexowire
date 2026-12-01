@@ -31,7 +31,7 @@ const deps={
  'src/security/core-native-mtls-fetch.ts':'d824def6dd40ad2973d4d21a07c2425e2d09a0cb',
  'src/security/core-native-verifier-service.ts':'2dcc44d341dd0c98e3ed099ed910fcbb5b42ced5',
  'src/security/postgres-core-approval-ledger.ts':'13c1cf64080548e1d1ace9f8aeb84c5fefb4053e',
- 'src/agent/postgres-broker-dispatch-authority.ts':'43ed01394dc045a2c130834c52a380f5c97f8058',
+ 'src/agent/postgres-broker-dispatch-authority.ts':'2784508bdbe9404496003b4707727da963a3c2b1',
  'src/agent/protected-postgres-dispatch-pool.ts':'65d65241171c71b436a5e7606a77aeb9d0fcb0cc',
  'sql/core-broker-dispatch-authority.sql':'a120585a92d7ab41bb2d1a3aaf5c0bc31f9ca74b',
  'sql/core-broker-dispatch-credentials.sql':'4cd511f8246025c7293202070527c66710b80a62',

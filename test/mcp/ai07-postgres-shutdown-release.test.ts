@@ -52,8 +52,9 @@ test('real Agent clean stop reaches signed mTLS RELEASE; denied observer and UNK
     const sourceRoot='C:\\ProgramData\\Nexowire\\source',targetRoot='C:\\ProgramData\\Nexowire\\target';
     const fileKey=generateKeyPairSync('ed25519');
     await admin.query("INSERT INTO transfer_authority.grants(authority_id,owner_id,project_id,source_device_id,target_device_id,source_device_epoch,source_session_epoch,source_owner_epoch,source_generation,target_device_epoch,target_session_epoch,target_owner_epoch,target_generation,source_root,target_root,target_public_key_pem,state,expires_ms) VALUES($1,$2,'fixture',$3,$4,$5,$6,1,1,$7,$8,1,1,$9,$10,$11,'ACTIVE',$12)",[authorityId,ownerId,sourceDeviceId,deviceId,sourceEpoch,sourceSession,deviceEpoch,sessionEpoch,sourceRoot,targetRoot,fileKey.publicKey.export({type:'spki',format:'pem'}).toString(),Date.now()+600000]);
+    const witness=witnessFor(scope);
     const provenance=async()=>({verified:true,authorityId,validUntil:Date.now()+30000});
-    const transfer=new PostgresProtectedTransferAuthority({authorityId,pool:transferPool as unknown as DispatchStorePool,verifyProvenance:provenance,observeNativeIntent:async()=>undefined,readNativeReceipt:async()=>undefined});
+    const transfer=new PostgresProtectedTransferAuthority({authorityId,pool:transferPool as unknown as DispatchStorePool,verifyProvenance:provenance,recoveryWitness:witness,observeNativeIntent:async()=>undefined,readNativeReceipt:async()=>undefined});
     const observer=generateKeyPairSync('ed25519');
     let childReturned=false,releaseProofs=0,originalLeaseId:string|undefined,claimId:string|undefined;
     let returned!:()=>void;
@@ -77,7 +78,7 @@ test('real Agent clean stop reaches signed mTLS RELEASE; denied observer and UNK
         return {payload,proof:sign(null,Buffer.from(payload),observer.privateKey).toString('base64url')};
       },
     });
-    const backend=new PostgresHelperSelectionAuthority({pool:selectionPool as unknown as DispatchStorePool,scope,verifyEvidence:createSignedHelperSelectionEvidenceVerifier(evidence),verifyProvenance:provenance,legacyWitness:witnessFor(scope)});
+    const backend=new PostgresHelperSelectionAuthority({pool:selectionPool as unknown as DispatchStorePool,scope,verifyEvidence:createSignedHelperSelectionEvidenceVerifier(evidence),verifyProvenance:provenance,legacyWitness:witness});
     const token='r'.repeat(43);
     const server=createProtectedHelperSelectionServer({tls:{key:tls.server.key,cert:tls.server.cert,ca:tls.ca},scope,authorityPrivateKeyPem:tls.privateKey,backend,
       async resolvePrincipal(cert,credential){return cert===tls.runtime.certSha256&&credential===token?{scope,role:'runtime'}:undefined;}});

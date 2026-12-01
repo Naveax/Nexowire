@@ -104,7 +104,7 @@ test('PostgreSQL crash restart preserves original UNKNOWN claim, epoch and signe
   await admin.query("INSERT INTO transfer_authority.grants(authority_id,owner_id,project_id,source_device_id,target_device_id,source_device_epoch,source_session_epoch,source_owner_epoch,source_generation,target_device_epoch,target_session_epoch,target_owner_epoch,target_generation,source_root,target_root,target_public_key_pem,state,expires_ms) VALUES($1,$2,$3,$4,$5,$6,$7,1,1,$8,$9,1,1,$10,$11,$12,'ACTIVE',$13)",[authorityId,ownerId,projectId,sourceDeviceId,targetDeviceId,srcEpoch,srcSession,dstEpoch,dstSession,sourceRoot,targetRoot,key.publicKey.export({type:'spki',format:'pem'}).toString(),Date.now()+600000]);
   let outcome:IndependentTransferObservation['state']|undefined;
   let receipt:LargeTransferFinalReceipt|undefined;
-  const authority=()=>new PostgresProtectedTransferAuthority({authorityId,pool:service as DispatchStorePool,verifyProvenance:async()=>({verified:true,authorityId,validUntil:Date.now()+30000}),observeNativeIntent:async(b,p,c)=>outcome?{jobId:b.id,requestId:p.requestId,epoch:p.epoch,intentSha256:c.intentSha256,sealed:true,state:outcome,offset:p.offset,length:p.length,sha256:p.sha256}:undefined,readNativeReceipt:async()=>receipt});
+  const authority=(recoveryWitness?:ConstructorParameters<typeof PostgresProtectedTransferAuthority>[0]['recoveryWitness'])=>new PostgresProtectedTransferAuthority({authorityId,pool:service as DispatchStorePool,recoveryWitness,verifyProvenance:async()=>({verified:true,authorityId,validUntil:Date.now()+30000}),observeNativeIntent:async(b,p,c)=>outcome?{jobId:b.id,requestId:p.requestId,epoch:p.epoch,intentSha256:c.intentSha256,sealed:true,state:outcome,offset:p.offset,length:p.length,sha256:p.sha256}:undefined,readNativeReceipt:async()=>receipt});
   const id=randomUUID(),targetPath=targetRoot+'\\restart.bin';
   const b:LargeTransferBinding={id,ownerId,projectId,sourceDeviceId,targetDeviceId,sourcePath:sourceRoot+'\\input.bin',targetPath,stagePath:targetPath+'.nexowire-upload-'+id+'.part',size:3,sha256:sha('abc')};
   let a=authority();
@@ -168,7 +168,13 @@ test('PostgreSQL crash restart preserves original UNKNOWN claim, epoch and signe
   });
   const tls=createHelperSelectionTlsFixture();
   const {witnessFor}=await createHelperLegacyWitnessFixture(t,tls);
-  const backend=new PostgresHelperSelectionAuthority({pool:selectionPool as DispatchStorePool,scope:selectionScope,verifyEvidence:evidence,verifyProvenance:async()=>({verified:true,authorityId,validUntil:Date.now()+30000}),legacyWitness:witnessFor(selectionScope)});
+  // Keep the two crash/restart phases genuinely pre-V3. Once migrated,
+  // the old instance must deny; both providers then share one signed store.
+  const witness=witnessFor(selectionScope);
+  await assert.rejects(a.assertGrant(b),/TRANSFER_PG_RECOVERY_WITNESS_REQUIRED/);
+  a=authority(witness);
+  await a.assertGrant(b);
+  const backend=new PostgresHelperSelectionAuthority({pool:selectionPool as DispatchStorePool,scope:selectionScope,verifyEvidence:evidence,verifyProvenance:async()=>({verified:true,authorityId,validUntil:Date.now()+30000}),legacyWitness:witness});
   const token='r'.repeat(43);
   const server=createProtectedHelperSelectionServer({tls:{key:tls.server.key,cert:tls.server.cert,ca:tls.ca},scope:selectionScope,authorityPrivateKeyPem:tls.privateKey,backend,
     async resolvePrincipal(cert,credential){return cert===tls.runtime.certSha256&&credential===token?{scope:selectionScope,role:'runtime'}:undefined;}});
