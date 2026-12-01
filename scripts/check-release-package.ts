@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { assertNoReviewOutputs, assertReleaseReviewPaths } from './release-review-isolation.js';
 
 interface PackFile {
   path: string;
@@ -68,6 +69,12 @@ assert.equal(
 assert.equal(packageJson.bin?.nexowire, 'dist/src/cli.js');
 assert.deepEqual(packageJson.files, [
   'dist/src',
+  '!dist/src/**/recovery-anchored-authority-review.*',
+  '!dist/src/**/helper-selection-lifecycle-review.*',
+  '!dist/src/**/legacy-terminal-cas-review.*',
+  '!dist/src/**/legacy-terminal-cas-orchestration-review.*',
+  '!dist/src/**/legacy-terminal-cas-orchestration.*',
+  '!dist/src/**/run-legacy-terminal-cas-review.*',
   'dist/scripts/ai04-controlled-system-hub-cutover.js',
   'dist/scripts/ai04-prepare-system-hub-state-copy.js',
   'dist/scripts/ai04-issue-system-state-receipt.js',
@@ -80,6 +87,7 @@ assert.deepEqual(packageJson.files, [
   'README.md',
 ]);
 
+await assertNoReviewOutputs(root);
 const builtCli = path.join(root, 'dist', 'src', 'cli.js');
 const cliText = await fs.readFile(builtCli, 'utf8');
 assert.ok(
@@ -143,6 +151,7 @@ const decoded = JSON.parse(dryRun) as PackResult[];
 assert.equal(decoded.length, 1);
 const pack = decoded[0]!;
 const packedPaths = new Set(pack.files.map((file) => file.path));
+assertReleaseReviewPaths(packedPaths);
 
 for (const required of [
   'package.json',
@@ -223,6 +232,7 @@ try {
     ]),
   ) as PackResult[];
   assert.equal(actualPack.length, 1);
+  assertReleaseReviewPaths(actualPack[0]!.files.map(file => file.path));
   const tarball = path.join(packDir, actualPack[0]!.filename);
 
   const installArgs = [

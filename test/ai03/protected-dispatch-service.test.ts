@@ -1,8 +1,24 @@
-import test from 'node:test';
+import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,generateKeyPairSync,randomUUID} from 'node:crypto';
 import {createScopedDispatchBrokerResolver,ProtectedDispatchWorkGate,startProtectedBrokerDispatchService,type ProtectedDispatchCredentialRecord,type ProtectedBrokerDispatchServiceOptions}
   from '../../src/agent/protected-broker-dispatch-service.js';
+
+import {ProtectedRecoveryWitnessReadback} from '../../src/security/recovery-provider-readback.js';
+import {createHelperSelectionTlsFixture} from '../ai05/helper-selection-tls-fixture.js';
+
+// Genuine adapter and disposable certificate/key registration. This is a
+// negative startup fixture: no successful witness read, DB or listener.
+function startupWitness(t:TestContext,authorityId:string){
+  const tls=createHelperSelectionTlsFixture();t.after(()=>tls.close());
+  const witness=generateKeyPairSync('ed25519'),ack=generateKeyPairSync('ed25519');
+  const pin=(k:typeof witness)=>createHash('sha256').update(k.publicKey.export({type:'spki',format:'der'})).digest('hex');
+  const value=new ProtectedRecoveryWitnessReadback({authorityId,storeId:randomUUID(),endpoint:'https://127.0.0.1:1/v1/lifecycle/readback',
+    caPem:tls.ca,clientCertificatePem:tls.runtime.cert,clientKeyPem:tls.runtime.key,serverSpkiSha256:tls.server.spkiSha256,
+    witnessPublicKeyPem:witness.publicKey.export({type:'spki',format:'pem'}).toString(),witnessSpkiSha256:pin(witness),recoveryAckSpkiSha256:pin(ack)});
+  const read=t.mock.method(value,'current',async()=>assert.fail('unexpected witness read'));
+  return {value,read};
+}
 
 const credential='a'.repeat(48),other='b'.repeat(48);
 const digest=(s:string)=>createHash('sha256').update(s).digest('hex');
@@ -73,19 +89,23 @@ test('shutdown fence tracks authority promises after HTTP close and never reopen
   finish();await running;await gate.drain(100);
   await assert.rejects(gate.run(async()=>assert.fail('reopen bypass')),/ADMISSION_CLOSED/);
 });
-test('protected dispatch startup rejects missing completion policy before any listener or DB connection',async()=>{
-  const c={host:'127.0.0.1',port:0,authorityId:randomUUID(),
+test('protected dispatch startup rejects missing completion policy before any listener or DB connection',async t=>{
+  const authorityId=randomUUID(),w=startupWitness(t,authorityId);
+  const c={host:'127.0.0.1',port:0,authorityId,recoveryWitness:w.value,
     verifyProvenance:async()=>assert.fail('unexpected provenance call'),
     readProtectedBroker:async()=>assert.fail('unexpected Broker call'),
     verifyOwnerRevocation:async()=>assert.fail('unexpected approval call'),
     verifyNativeDrain:async()=>assert.fail('unexpected drain call')} as unknown as ProtectedBrokerDispatchServiceOptions;
   await assert.rejects(startProtectedBrokerDispatchService(c),/DISPATCH_SERVICE_CONFIGURATION_REQUIRED/);
+  for(const recoveryWitness of [undefined,{authorityId,storeId:w.value.storeId,current:async()=>assert.fail('impostor read')},startupWitness(t,randomUUID()).value])
+    await assert.rejects(startProtectedBrokerDispatchService({...c,recoveryWitness} as ProtectedBrokerDispatchServiceOptions),/DISPATCH_SERVICE_RECOVERY_WITNESS_REQUIRED/);
+  assert.equal(w.read.mock.callCount(),0);
 });
 
-test('protected startup denies shared dispatch and native observer signing identity before opening database',async()=>{
-  const pair=generateKeyPairSync('ed25519');
+test('protected startup denies shared dispatch and native observer signing identity before opening database',async t=>{
+  const pair=generateKeyPairSync('ed25519'),authorityId=randomUUID(),w=startupWitness(t,authorityId);
   const config={
-    host:'127.0.0.1',port:0,authorityId:randomUUID(),
+    host:'127.0.0.1',port:0,authorityId,recoveryWitness:w.value,
     privateKeyPem:pair.privateKey.export({format:'pem',type:'pkcs8'}).toString(),
     nativeCompletion:{observerPublicKeyPem:pair.publicKey.export({format:'pem',type:'spki'}).toString(),
       evidenceByCapability:{'fixture.process':'JOB_OBJECT_EMPTY'}},
@@ -98,4 +118,5 @@ test('protected startup denies shared dispatch and native observer signing ident
     readNativeDrainProof:async()=>assert.fail('unexpected native observer'),
   } as unknown as ProtectedBrokerDispatchServiceOptions;
   await assert.rejects(startProtectedBrokerDispatchService(config),/DISPATCH_SERVICE_OBSERVER_KEY_NOT_INDEPENDENT/);
+  assert.equal(w.read.mock.callCount(),0);
 });

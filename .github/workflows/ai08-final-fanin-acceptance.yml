@@ -1,0 +1,241 @@
+name: AI-08 Final Fan-in Supplemental Acceptance
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [coord/ai08-nwjob6-source-pins-20261126]
+permissions:
+  contents: read
+concurrency:
+  group: ai08-final-fanin-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: false
+jobs:
+  release-isolation:
+    if: github.event.pull_request.number == 1388 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'coord/final-sprint-review-20261127'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        node: [22, 24]
+    env:
+      NEXOWIRE_EXPECTED_COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci --ignore-scripts
+      - run: node scripts/ci/ai08-final-release-isolation.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai08-final-release-${{ matrix.os }}-node${{ matrix.node }}-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/nx-final-release-receipts/
+          if-no-files-found: error
+          retention-days: 14
+  recovery-postgres:
+    if: github.event.pull_request.number == 1388 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'coord/final-sprint-review-20261127'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      NEXOWIRE_EXPECTED_COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - name: Exact recovery and terminal review sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git rev-parse HEAD HEAD^{tree}
+          test "$(id -u)" != 0
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          mkdir -p "$RUNNER_TEMP/nx-final-pg"
+          test "$(git hash-object --path=sql/helper-selection-lifecycle-review.sql sql/helper-selection-lifecycle-review.sql)" = 09a18ac5f64d282b5964740edddd6ad5d65cd866
+          test "$(git hash-object --path=src/security/recovery-anchored-authority-review.ts src/security/recovery-anchored-authority-review.ts)" = 417a1265dd6097ffedd01286aa58c07a2bbc0257
+          test "$(git hash-object --path=test/ai02/recovery-anchored-review.fixture.cjs test/ai02/recovery-anchored-review.fixture.cjs)" = 3bde82c937441a8fc99a7a24c1ae281ef529395a
+          test "$(git hash-object --path=test/ai02/run-recovery-role-pg-review.py test/ai02/run-recovery-role-pg-review.py)" = 0d4a509c366183d772d806db66dea61e93430964
+          test "$(git hash-object --path=test/ai02/recovery-provider-readback.integration.cjs test/ai02/recovery-provider-readback.integration.cjs)" = 55a0af80cc3163314b1cd69a9b7775acf7e3b136
+          test "$(git hash-object --path=test/ai02/recovery-legacy-lock-pg.test.ts test/ai02/recovery-legacy-lock-pg.test.ts)" = 29af64933cd45e632ba0edcc1829cbf67ad6bb20
+          test "$(git hash-object --path=test/ai02/recovery-witness-mutation.integration.cjs test/ai02/recovery-witness-mutation.integration.cjs)" = ce99d644e18fe75971b34469dd52f7b7b088f47c
+          test "$(git hash-object --path=test/ai02/recovery-legacy-admission.test.cjs test/ai02/recovery-legacy-admission.test.cjs)" = 69ada30e99056ed66960050d740c639dcfffb1c4
+          test "$(git hash-object --path=test/ai02/recovery-boundary-evidence.test.cjs test/ai02/recovery-boundary-evidence.test.cjs)" = 5f4543f0cc6c822fef1141b284fc173e152a54ae
+          test "$(git hash-object --path=test/ai02/transfer-provenance-preflight.test.ts test/ai02/transfer-provenance-preflight.test.ts)" = 729b4f2070af9882ebc6a60de8444f131cdbd13f
+          test "$(git hash-object --path=test/mcp/ai07-postgres-transfer-authority.test.ts test/mcp/ai07-postgres-transfer-authority.test.ts)" = 56d0504fd36473db49e7f678bbafdc6f23f1907b
+          test "$(git hash-object --path=src/security/recovery-provider-readback.ts src/security/recovery-provider-readback.ts)" = 0219487c675ad15bebad848f2ea94d663237a88b
+          test "$(git hash-object --path=src/security/recovery-legacy-admission.ts src/security/recovery-legacy-admission.ts)" = 6b8b930cc6c5d82b5eedb9bbc0d0a9461783a1e2
+          test "$(git hash-object --path=src/security/recovery-authority-contract.ts src/security/recovery-authority-contract.ts)" = 73d92a65a02505354ecacb1d1e7f27a5bdf7bf06
+          test "$(git hash-object --path=sql/legacy-terminal-cas-review.sql sql/legacy-terminal-cas-review.sql)" = fb6746cb1a81ff4894033df6bb8d36be36c1bf5d
+          test "$(git hash-object --path=test/ai02/legacy-terminal-cas-orchestration-review.cjs test/ai02/legacy-terminal-cas-orchestration-review.cjs)" = 86faa062b1cc577f8766b70f8cfe545c8c74aeac
+          test "$(git hash-object --path=test/ai02/legacy-terminal-cas-orchestration.test.cjs test/ai02/legacy-terminal-cas-orchestration.test.cjs)" = ad6b7191a4ac3795535b5d9b78c1fbeffe86028a
+          test "$(git hash-object --path=test/ai02/run-legacy-terminal-cas-review.py test/ai02/run-legacy-terminal-cas-review.py)" = 5ceceb4493192a8368965b36a818b171bfa12e15
+      - name: Real isolated role, readback and common lock
+        shell: bash
+        env:
+          NX02_READBACK_REAL_PG_FIXTURE: "1"
+          NX02_LEGACY_LOCK_REAL_PG_FIXTURE: "1"
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          python3 -I test/ai02/run-recovery-role-pg-review.py | tee "$RUNNER_TEMP/nx-final-pg/roles.log"
+          grep -Fx 'SQL_ROLE_FIXTURE 45 PASS; witness and physical acceptance NOT_RUN' "$RUNNER_TEMP/nx-final-pg/roles.log"
+          grep -Fx 'COUNTEREXAMPLE_UNANCHORED_COMMIT_REPRODUCED local head ahead of unchanged fixture witness; effect ACK NOT_RUN' "$RUNNER_TEMP/nx-final-pg/roles.log"
+          node --test test/ai02/recovery-provider-readback.integration.cjs | tee "$RUNNER_TEMP/nx-final-pg/readback.tap"
+          grep -Fx '# pass 2' "$RUNNER_TEMP/nx-final-pg/readback.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx-final-pg/readback.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx-final-pg/readback.tap"
+          grep -F 'REAL_PG_AUTHENTICATED_READBACK 9 PASS; actual effect ACK NOT_RUN; independent deployment NOT_RUN' "$RUNNER_TEMP/nx-final-pg/readback.tap"
+          node --import tsx --test test/ai02/recovery-legacy-lock-pg.test.ts | tee "$RUNNER_TEMP/nx-final-pg/lock.tap"
+          grep -Fx '# pass 1' "$RUNNER_TEMP/nx-final-pg/lock.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx-final-pg/lock.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx-final-pg/lock.tap"
+          grep -F 'REAL_PG_LEGACY_LOCK 3 PASS; migration/physical acceptance NOT_RUN' "$RUNNER_TEMP/nx-final-pg/lock.tap"
+          node --test test/ai02/recovery-legacy-admission.test.cjs test/ai02/recovery-boundary-evidence.test.cjs | tee "$RUNNER_TEMP/nx-final-pg/observation.tap"
+          grep -Fx '# pass 28' "$RUNNER_TEMP/nx-final-pg/observation.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx-final-pg/observation.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx-final-pg/observation.tap"
+          node --test test/ai02/recovery-witness-mutation.integration.cjs | tee "$RUNNER_TEMP/nx-final-pg/witness.tap"
+          grep -Fx '# pass 1' "$RUNNER_TEMP/nx-final-pg/witness.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx-final-pg/witness.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx-final-pg/witness.tap"
+          grep -F 'OFFLINE_MUTATION_TRANSPORT 12 PASS; actual remote durable provider NOT_RUN; native effect NOT_RUN' "$RUNNER_TEMP/nx-final-pg/witness.tap"
+          node --test --import tsx test/ai02/transfer-provenance-preflight.test.ts | tee "$RUNNER_TEMP/nx-final-pg/provenance.tap"
+          grep -Fx '# pass 5' "$RUNNER_TEMP/nx-final-pg/provenance.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx-final-pg/provenance.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx-final-pg/provenance.tap"
+          
+      - name: Terminal review SQL staging and orchestration only
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          python3 -I test/ai02/run-legacy-terminal-cas-review.py | tee "$RUNNER_TEMP/nx-final-pg/terminal.log"
+          grep -F 'REAL_PG_LEGACY_TERMINAL_CAS 17 PASS; synthetic SQL staging only; independent witness/provider/effect NOT_RUN' "$RUNNER_TEMP/nx-final-pg/terminal.log"
+          node --test test/ai02/legacy-terminal-cas-orchestration.test.cjs | tee "$RUNNER_TEMP/nx-final-pg/terminal-model.tap"
+          grep -Fx '# pass 12' "$RUNNER_TEMP/nx-final-pg/terminal-model.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx-final-pg/terminal-model.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx-final-pg/terminal-model.tap"
+          
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai08-final-recovery-pg-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/nx-final-pg/
+          if-no-files-found: error
+          retention-days: 14
+  v3-transfer:
+    if: github.event.pull_request.number == 1388 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'coord/final-sprint-review-20261127'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: nx07_v3_ci
+          POSTGRES_USER: nx07_v3_ci
+          POSTGRES_PASSWORD: fixture-only-not-production
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U nx07_v3_ci -d nx07_v3_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Exact V3 SQL and real two-connection transfer service acceptance
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          NX07_V3_TRANSFER_PG_FIXTURE: '1'
+          NX07_V3_TRANSFER_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git rev-parse HEAD HEAD^{tree}
+          mkdir -p "$RUNNER_TEMP/nx-final-v3"
+          test "$(git hash-object sql/helper-selection-lifecycle-review.sql)" = 09a18ac5f64d282b5964740edddd6ad5d65cd866
+          test "$(git hash-object src/security/recovery-anchored-authority-review.ts)" = 417a1265dd6097ffedd01286aa58c07a2bbc0257
+          test "$(git hash-object src/security/recovery-provider-readback.ts)" = 0219487c675ad15bebad848f2ea94d663237a88b
+          test "$(git hash-object sql/large-transfer-authority.sql)" = ab495d8c34b10cdd04f88e5ad1b2d40fde8b082d
+          test "$(git hash-object src/mcp/durable-large-transfer.ts)" = 5e5f5873fefba4724ee83bf7ac80a6296cbed726
+          test "$(git hash-object src/agent/windows-protected-transfer-publisher.ts)" = c58489edc11eb54b9a01584868ff729b087d93bf
+          node --test --test-reporter=tap --import tsx --test-concurrency=1 test/mcp/ai07-v3-transfer-admission.test.ts | tee "$RUNNER_TEMP/nx-final-v3/transfer.tap"
+          node scripts/ci/assert-tap-summary.mjs "$RUNNER_TEMP/nx-final-v3/transfer.tap" 1
+          test "$(grep -c '^# NX07_V3 PASS ' "$RUNNER_TEMP/nx-final-v3/transfer.tap")" = 14
+          grep -Fx '# NX07_V3_TRANSFER_ACCEPTANCE 14 PASS; real PostgreSQL + signed fixture mTLS; physical native observer NOT_RUN' "$RUNNER_TEMP/nx-final-v3/transfer.tap"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai08-final-v3-node${{ matrix.node }}-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/nx-final-v3/
+          if-no-files-found: error
+          retention-days: 14
+  prelogin:
+    if: github.event.pull_request.number == 1388 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'coord/final-sprint-review-20261127'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    env:
+      NEXOWIRE_EXPECTED_COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci --ignore-scripts
+      - name: Require disposable non-SYSTEM hosted runner
+        shell: pwsh
+        run: |
+          if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq 'S-1-5-18') { throw 'AI08_NON_SYSTEM_HOST_REQUIRED' }
+      - name: Exact generated script parser (Windows PowerShell 5.1, never execute AST)
+        run: node scripts/ci/ai08-prelogin-ps51-parser.mjs
+      - name: Exact prelogin synthetic scheduler and boundary fixtures
+        shell: pwsh
+        run: |
+          $tap = Join-Path $env:RUNNER_TEMP 'nx-final-prelogin/prelogin.tap'
+          node --test --test-reporter=tap --import tsx --test-concurrency=1 test/windows-prelogin-lifecycle.test.ts | Tee-Object -FilePath $tap
+          if ($LASTEXITCODE -ne 0) { throw 'AI08_PRELOGIN_FIXTURE_FAILED' }
+          node scripts/ci/assert-tap-summary.mjs $tap 14
+          if ($LASTEXITCODE -ne 0) { throw 'AI08_PRELOGIN_TAP_FAILED' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai08-final-prelogin-node${{ matrix.node }}-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/nx-final-prelogin/
+          if-no-files-found: error
+          retention-days: 14

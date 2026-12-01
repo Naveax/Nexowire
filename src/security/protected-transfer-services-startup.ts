@@ -1,5 +1,7 @@
 import {isIP} from 'node:net';
 import {createPublicKey} from 'node:crypto';
+import {ProtectedRecoveryWitnessReadback} from './recovery-provider-readback.js';
+import {withLegacyAdmissionLocked} from './recovery-legacy-admission.js';
 import {createPostgresProtectedTransferService} from './protected-transfer-service.js';
 import {createPostgresHelperSelectionService} from './protected-helper-selection-service.js';
 import {createProtectedPostgresDispatchPool} from '../agent/protected-postgres-dispatch-pool.js';
@@ -90,6 +92,9 @@ export async function startProtectedTransferAndCoreServices(config:ProtectedTran
     helperObserverPublicKeyPem:selection.nativeEvidence.observerPublicKeyPem,
   });
   const guardedEvidence=bindHelperRollbackGuard(selection.nativeEvidence,config.rollbackGuard);
+  const witness=transfer.authority.recoveryWitness;
+  if(!(witness instanceof ProtectedRecoveryWitnessReadback)||witness.authorityId!==scope.authorityId)throw Error('TRANSFER_PG_RECOVERY_WITNESS_REQUIRED');
+  if(selection.authority.legacyWitness!==witness||(core.recoveryWitness!==undefined&&core.recoveryWitness!==witness))throw Error('TRANSFER_CORE_RECOVERY_WITNESS_MISMATCH');
   const service=createPostgresProtectedTransferService(transfer);
   const nativeEvidence=service.bindSelectionEvidence(guardedEvidence);
   let readPool:ReturnType<typeof createProtectedPostgresDispatchPool>|undefined;
@@ -110,23 +115,24 @@ export async function startProtectedTransferAndCoreServices(config:ProtectedTran
     return pending;
   };
   try{
-    if(await transfer.server.verifyIndependentProvenance()!==true)throw Error('TRANSFER_AUTHORITY_PROVENANCE_UNVERIFIED');
-    const p=await selection.authority.verifyProvenance();
+    readPool=createProtectedPostgresDispatchPool(selection.database);
+    const pool=readPool.pool;
+    if(await withLegacyAdmissionLocked(pool,witness,signal=>transfer.server.verifyIndependentProvenance(signal))!==true)throw Error('TRANSFER_AUTHORITY_PROVENANCE_UNVERIFIED');
+    const p=await withLegacyAdmissionLocked(pool,witness,signal=>selection.authority.verifyProvenance(signal));
     if(!p||p.verified!==true||p.authorityId!==scope.authorityId||!Number.isSafeInteger(p.validUntil)||p.validUntil<=Date.now())
       throw Error('HELPER_AUTHORITY_PROVENANCE_UNVERIFIED');
     await service.backend.assertGrant(startupScope);
-    readPool=createProtectedPostgresDispatchPool(selection.database);
-    await assertHelperSelectionStartup(readPool.pool,scope);
+    await withLegacyAdmissionLocked(pool,witness,signal=>assertHelperSelectionStartup(pool,scope,signal));
     const helperDrain=composeHelperSelectionRevokeDrain({pool:readPool.pool,scope,nativeEvidence,
       verifyExistingNativeDrain:config.verifyTransferRuntimeDrain});
     helper=createPostgresHelperSelectionService({...selection,nativeEvidence});
     const verifyCoreDrain:(request:RevokeRequest,signal?:AbortSignal)=>Promise<boolean>=core.verifyNativeDrain;
-    coreService=await startProtectedBrokerDispatchService({...core,
+    coreService=await startProtectedBrokerDispatchService({...core,recoveryWitness:witness,
       verifyNativeDrain:(request:RevokeRequest,signal?:AbortSignal)=>service.composeDrain(async bound=>
         !signal?.aborted&&bound.ownerId===request.ownerId&&bound.deviceId===request.deviceId&&
-        await verifyCoreDrain(request,signal)===true&&!signal?.aborted&&await helperDrain(request,signal)===true&&!signal?.aborted)(request),
+        await verifyCoreDrain(request,signal)===true&&!signal?.aborted&&await helperDrain(request,signal)===true&&!signal?.aborted)(request,signal),
     });
-    if(await transfer.server.verifyIndependentProvenance()!==true)throw Error('TRANSFER_AUTHORITY_PROVENANCE_UNVERIFIED');
+    if(await withLegacyAdmissionLocked(pool,witness,signal=>transfer.server.verifyIndependentProvenance(signal))!==true)throw Error('TRANSFER_AUTHORITY_PROVENANCE_UNVERIFIED');
     const transferAddress=await listen(service.server,transferHost,transferPort);
     const helperAddress=await listen(helper.server,selectionHost,selectionPort);
     service.server.on('error',()=>{void close().catch(()=>{});});

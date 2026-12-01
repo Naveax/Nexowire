@@ -90,9 +90,10 @@ export function summarizeReviewedFixtureOutcomes(files,trackedFileCount){
 
 
 const reviewedDependencies=Object.freeze({
+ 'scripts/release-review-isolation.ts':'9ba606507ece6ab471847d6666cd533e7941284f',
   'scripts/ai03-system-dpapi-acceptance.ps1':'446a1f31466b9ee8b941be20175dc42ab01d366d',
   'scripts/Build-Nexowire-SystemHubStage.ps1':'612445bfa2bb74037223ee67d03c1150c0e4b622',
-  'scripts/build-windows-user-bundle.ts':'fd3966ce8cc2a3d53a9347834a78c409ddd4a503',
+  'scripts/build-windows-user-bundle.ts':'8defd0ce4766d430a206348e8c7771ca135ca395',
   'scripts/ai04-controlled-system-hub-cutover.ts':'c0cf0263c7128f8243eff3501429b70d05b07710',
 });
 function assertReviewedDependencies(root){

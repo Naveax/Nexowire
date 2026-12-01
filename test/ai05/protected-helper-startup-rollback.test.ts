@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {generateKeyPairSync,randomUUID,sign} from 'node:crypto';
+import {createHash,generateKeyPairSync,randomUUID,sign} from 'node:crypto';
+import {ProtectedRecoveryWitnessReadback} from '../../src/security/recovery-provider-readback.js';
+import {createHelperSelectionTlsFixture} from './helper-selection-tls-fixture.js';
 import {bindHelperRollbackGuard} from '../../src/security/protected-helper-rollback-guard.js';
 import {startProtectedTransferAndCoreServices} from '../../src/security/protected-transfer-services-startup.js';
 import type {HelperAuthorityEvidenceRequest} from '../../src/security/postgres-helper-selection-authority.js';
@@ -50,7 +52,7 @@ test('deployment rejects wrong role or scoped identity before transport',async()
     await assert.rejects(runSelectionBoundHelperDeployment(bad,request),/DEPLOYMENT_SCOPE_MISMATCH/);
 });
 
-test('canonical three-listener startup independently exercises native completion, signer separation and rollback guard before opening any service',async()=>{
+test('canonical three-listener startup independently exercises native completion, signer separation and rollback guard before opening any service',async t=>{
   // Test-only keys. The baseline must satisfy every pre-resource gate, but
   // intentionally has invalid DB credentials so no socket/pool can open.
   const dispatch=generateKeyPairSync('ed25519'),coreObserver=generateKeyPairSync('ed25519');
@@ -59,13 +61,33 @@ test('canonical three-listener startup independently exercises native completion
   let externalCalls=0;
   const never=async()=>{externalCalls++;throw Error('unexpected external authority work');};
   const guard={observerPublicKeyPem:pem(other),approved,requestProof:never};
+  // Real adapter and disposable certificates only; no witness listener, no
+  // network readback, and no positive admission/effect receipt in this test.
+  const witnessTls=createHelperSelectionTlsFixture();
+  t.after(()=>witnessTls.close());
+  const witnessSigner=generateKeyPairSync('ed25519'),recoveryAck=generateKeyPairSync('ed25519');
+  const spki=(k:typeof key)=>createHash('sha256').update(k.publicKey.export({type:'spki',format:'der'})).digest('hex');
+  const witnessConfig={
+    authorityId:scope.authorityId,storeId:randomUUID(),
+    endpoint:'https://127.0.0.1:1/v1/lifecycle/readback',
+    caPem:witnessTls.ca,clientCertificatePem:witnessTls.runtime.cert,clientKeyPem:witnessTls.runtime.key,
+    serverSpkiSha256:witnessTls.server.spkiSha256,
+    witnessPublicKeyPem:pem(witnessSigner),witnessSpkiSha256:spki(witnessSigner),
+    recoveryAckSpkiSha256:spki(recoveryAck),
+  };
+  const witness=new ProtectedRecoveryWitnessReadback(witnessConfig);
+  const wrongWitness=new ProtectedRecoveryWitnessReadback({...witnessConfig,authorityId:randomUUID()});
+  // A negative-only tripwire on the actual instances prevents any accidental
+  // transport invocation from becoming a network call; never returns proof.
+  const witnessRead=t.mock.method(witness,'current',never);
+  const wrongWitnessRead=t.mock.method(wrongWitness,'current',never);
   const config={
     core:{authorityId:scope.authorityId,database,port:8441,privateKeyPem:dispatchPrivate,
       verifyNativeDrain:never,readNativeDrainProof:never,
       nativeCompletion:{observerPublicKeyPem:pem(coreObserver),
         evidenceByCapability:{'fixture.process':'JOB_OBJECT_EMPTY' as const}}},
-    transfer:{database,authority:{authorityId:scope.authorityId},server:{authorityId:scope.authorityId,verifyIndependentProvenance:never}},
-    selection:{database,authority:{scope,verifyProvenance:never},
+    transfer:{database,authority:{authorityId:scope.authorityId,recoveryWitness:witness},server:{authorityId:scope.authorityId,verifyIndependentProvenance:never}},
+    selection:{database,authority:{scope,verifyProvenance:never,legacyWitness:witness},
       nativeEvidence:{...native,requestProof:never}},
     rollbackGuard:guard,
     startupScope:{ownerId:scope.ownerId,targetDeviceId:scope.deviceId},
@@ -76,6 +98,8 @@ test('canonical three-listener startup independently exercises native completion
   const denied=async(input:unknown,message:string)=>{
     await assert.rejects(startProtectedTransferAndCoreServices(input as Config),{message});
     assert.equal(externalCalls,0,'configuration denial must not invoke any authority or observer');
+    assert.equal(witnessRead.mock.callCount(),0,'startup denial must not read the witness');
+    assert.equal(wrongWitnessRead.mock.callCount(),0,'startup denial must not read a foreign witness');
   };
 
   // Positive control for the preflight ONLY. The actual production DB pool
@@ -83,6 +107,12 @@ test('canonical three-listener startup independently exercises native completion
   // This establishes that later negative cases are not hidden by an earlier
   // missing policy, shared signer or malformed rollback review.
   await denied(config,'DISPATCH_PG_PROTECTED_CONFIGURATION_REQUIRED');
+
+  // Missing, foreign-authority and shape-only witnesses must fail at the
+  // actual transfer factory gate, before the database configuration check.
+  for(const recoveryWitness of [undefined,wrongWitness,{authorityId:scope.authorityId,storeId:witness.storeId,current:never}])
+    await denied({...config,transfer:{...config.transfer,authority:{...config.transfer.authority,recoveryWitness}}},
+      'TRANSFER_PG_RECOVERY_WITNESS_REQUIRED');
 
   await denied({...config,rollbackGuard:undefined},'TRANSFER_CORE_SHARED_AUTHORITY_STARTUP_REQUIRED');
   await denied({...config,core:{...config.core,nativeCompletion:undefined}},

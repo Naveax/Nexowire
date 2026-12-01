@@ -38,20 +38,24 @@ const coreDependencies=Object.freeze({
   'src/agent/privileged-broker.ts':'6fe4ade7e4f79fe981703717f6d3271d595b99a3',
 });
 const installerDependencies=Object.freeze({
+  'scripts/release-review-isolation.ts':'9ba606507ece6ab471847d6666cd533e7941284f',
   'scripts/smoke-windows-user-setup.ts':'1e2c9ab56121e89013c72fb595df02822093b7ce',
-  'scripts/build-windows-user-bundle.ts':'fd3966ce8cc2a3d53a9347834a78c409ddd4a503',
+  'scripts/build-windows-user-bundle.ts':'8defd0ce4766d430a206348e8c7771ca135ca395',
 });
 const runtimeDependencies=Object.freeze({
+ 'scripts/release-review-isolation.ts':'9ba606507ece6ab471847d6666cd533e7941284f',
+ 'src/security/recovery-provider-readback.ts':'0219487c675ad15bebad848f2ea94d663237a88b',
+ 'src/security/recovery-legacy-admission.ts':'6b8b930cc6c5d82b5eedb9bbc0d0a9461783a1e2',
   'src/agent/privileged-broker.ts':'6fe4ade7e4f79fe981703717f6d3271d595b99a3',
   'src/agent/protected-transfer-startup.ts':'d095602080ffc7d35d5b5e3c7828e44314af7e5e',
   'src/installer/protected-transfer-helper-lifecycle.ts':'84f9cce7ee56744308e81b8f838d87f54fb8eba7',
   'src/mcp/http.ts':'5d3cc338c34700f5d0adb0ba8bc9214de3749213',
   'src/mcp/protected-transfer-hub-startup.ts':'bbbdbe94857ae6d44b7fe18e5cb88e7f41b96cef',
   'src/runtime.ts':'463ec7146556c264212520d55ed91685fa390937',
-  'src/security/protected-transfer-services-startup.ts':'0465a83ef5a6c32d64d0673a6b8cac10c71512a3',
+  'src/security/protected-transfer-services-startup.ts':'1e41efa40f028118a3e24c27b86cd33062c56ab6',
   'src/agent/windows-core-consent-transport.ts':'bcf994f6d23bc139ce43b26dcb77f8e1fdaf9cab',
   'src/agent/windows-core-console-provider.ts':'602844cc1b41a2a10421c74118bf64b105e3aff9',
-  'scripts/build-windows-user-bundle.ts':'fd3966ce8cc2a3d53a9347834a78c409ddd4a503',
+  'scripts/build-windows-user-bundle.ts':'8defd0ce4766d430a206348e8c7771ca135ca395',
   // #1368 preserves pending v6 evidence during legacy receipt retention.
   'src/agent/native-agent-lifecycle.ts':'a2e1049af32518d25e41549be1ea78c8657b1d3b',
   // Reviewed #1285 additive protected transfer path. Retain strict exact pin;

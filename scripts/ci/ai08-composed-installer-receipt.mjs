@@ -26,7 +26,7 @@ const pins={
  'scripts/ci/ai05-test-signed-native-helper.ps1':'2b09947a256d50e3436c8e94388229986c6ecb12',
  'scripts/ai02-signed-sqlite-rollback-review.ts':'0be381cafd8c99fbb99e1bb082752b0f0a563bbe',
  'scripts/ai05-signed-sqlite-helper-review.ts':'bc74bfd70cdc6c92c88f992aa2c12775e1c527c1',
- 'src/security/protected-helper-rollback-guard.ts':'bb298c736a74951807427595a0990b16def2061b',
+ 'src/security/protected-helper-rollback-guard.ts':'f800e83b96945600d573acfb7a59147be8550eab',
  'src/security/core-runtime-package-manifest.ts':'5f432bfe8cfe2f83095c0b4ad1698a0da367e083',
  'scripts/ai04-state-snapshot-proof.ts':'20c9dd4f295fdcd2843bacc7028cbba099cb0e59',
  'scripts/ai02-offline-recovery-evidence.ts':'b1633ccab142c9c04e27c709561b5b366f9c1d8e',

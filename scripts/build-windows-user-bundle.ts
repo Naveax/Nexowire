@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { windowsShortcutInterop } from './windows-shortcut-interop.js';
+import { assertNoReviewOutputs } from './release-review-isolation.js';
 
 interface BundleOptions {
   outputDir: string;
@@ -459,6 +460,7 @@ export async function buildWindowsUserBundle(
   }
 
   const root = process.cwd();
+  await assertNoReviewOutputs(root);
   const packageJson = JSON.parse(
     await fs.readFile(path.join(root, 'package.json'), 'utf8'),
   ) as { name?: string; version?: string };
@@ -495,6 +497,7 @@ export async function buildWindowsUserBundle(
       path.join(root, 'dist', 'src'),
       path.join(appRoot, 'dist', 'src'),
     );
+    await assertNoReviewOutputs(appRoot);
     // The Job guardian is a required runtime dependency on Windows.
     // Fail the release rather than shipping a silently unmanaged shell.
     const bundledJobOwner=path.join(appRoot,'dist','native','windows-job-owner.exe');
@@ -590,6 +593,7 @@ export async function buildWindowsUserBundle(
       'Bundled Nexowire runtime version mismatch.',
     );
 
+    await assertNoReviewOutputs(appRoot);
     const payloadZip = path.join(
       options.outputDir,
       'Nexowire-Windows-x64.zip',
