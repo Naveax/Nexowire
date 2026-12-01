@@ -54,6 +54,12 @@ export class ProtectedRecoveryWitnessReadback {
     this.timeout=c.timeoutMs??2500;if(!Number.isSafeInteger(this.timeout)||this.timeout<100||this.timeout>3000)deny('WITNESS_READBACK_TIMEOUT_INVALID');
     this.authorityId=c.authorityId;this.storeId=c.storeId;this.config=c;
   }
+  /** Non-authorizing equality check against the actual protected transport
+   * configuration. Consumers must not infer signing-domain separation from
+   * a second, caller-provided copy of the public pins. */
+  matchesSignerRegistration(witnessSpkiSha256:string,recoveryAckSpkiSha256:string):boolean{
+    return this.config.witnessSpkiSha256===witnessSpkiSha256&&this.config.recoveryAckSpkiSha256===recoveryAckSpkiSha256;
+  }
   async current():Promise<Readonly<Snapshot>>{
     const req:SnapshotRequest={authorityId:this.authorityId,storeId:this.storeId,action:'READBACK',nonce:randomBytes(32).toString('hex'),domain:DOMAIN};
     return this.exchange(req,this.url);

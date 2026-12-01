@@ -3,6 +3,7 @@ import * as z from 'zod';
 import type {DispatchStorePool,DispatchStoreConnection} from '../agent/postgres-broker-dispatch-authority.js';
 import type {IndependentProvenanceCheck} from '../agent/postgres-monotonic-witness.js';
 import {assertLegacyAdmissionLocked,ProtectedRecoveryWitnessReadback} from './recovery-provider-readback.js';
+import {assertOutsideLegacyObserver,runLegacyObserver} from './recovery-legacy-admission.js';
 import type {HelperRequest,HelperSelection,HelperCommit,TransferHelperDeploymentAuthority} from '../installer/protected-transfer-helper-lifecycle.js';
 
 const uuid=z.string().uuid().transform(v=>v.toLowerCase());
@@ -89,11 +90,12 @@ export class PostgresHelperSelectionAuthority {
     return parsed.success&&JSON.stringify(parsed.data)===JSON.stringify(this.c.scope);
   }
   private async trusted(){
-    const p=await this.c.verifyProvenance();
+    const p=await runLegacyObserver(()=>this.c.verifyProvenance());
     if(p?.verified!==true||p.authorityId!==this.c.scope.authorityId||!Number.isSafeInteger(p.validUntil)||p.validUntil<=Date.now())
       deny('HELPER_AUTHORITY_PROVENANCE_UNVERIFIED');
   }
   private async tx<T>(work:(db:DispatchStoreConnection,current:HelperSelection)=>Promise<T>):Promise<T>{
+    assertOutsideLegacyObserver();
     const db=await this.c.pool.connect();let active=false,committing=false,destroy=false;
     const s=this.c.scope;
     try{
@@ -101,6 +103,7 @@ export class PostgresHelperSelectionAuthority {
       await db.query("SET LOCAL synchronous_commit='on'");
       await db.query("SET LOCAL statement_timeout='5000ms'");
       await db.query("SET LOCAL lock_timeout='3000ms'");
+      await db.query("SET LOCAL idle_in_transaction_session_timeout='15000ms'");
       const role=(await db.query("SELECT current_setting('fsync') AS fsync,current_setting('full_page_writes') AS fpw,pg_is_in_recovery() AS recovery,"+
         "(SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls FROM pg_roles WHERE rolname=current_user) AS elevated,"+
         "has_schema_privilege(current_user,'helper_selection','CREATE') AS ddl,"+
@@ -130,8 +133,8 @@ export class PostgresHelperSelectionAuthority {
       const result=await work(db,parseSelection(row));
       // A witness that becomes pending/frozen during observation cannot
       // turn this legacy transaction into a successful effect/lease receipt.
-      await assertLegacyAdmissionLocked(db,this.c.legacyWitness);
       await this.trusted();const after=await clock();if(after<before)return deny('HELPER_AUTHORITY_CLOCK_REWIND');
+      await assertLegacyAdmissionLocked(db,this.c.legacyWitness);
       await db.query('UPDATE core_dispatch.authorities SET max_seen_ms=$2 WHERE authority_id=$1',[s.authorityId,after]);
       committing=true;await db.query('COMMIT');active=false;committing=false;return result;
     }catch(error){
@@ -144,11 +147,10 @@ export class PostgresHelperSelectionAuthority {
     const value=Object.freeze({phase,scope:this.c.scope,lease,selection:current,...(request?{request}:{})});
     // A bounded external observation is mandatory. A late completion after
     // timeout cannot change this transaction or create a lease.
-    let timer:ReturnType<typeof setTimeout>|undefined;
-    try{
-      const accepted=await Promise.race([this.c.verifyEvidence(value),new Promise<false>(resolve=>{timer=setTimeout(()=>resolve(false),4000);})]);
-      if(accepted!==true)deny('HELPER_AUTHORITY_EVIDENCE_DENIED');
-    }finally{if(timer)clearTimeout(timer);}
+    let accepted:boolean;
+    try{accepted=await runLegacyObserver(()=>this.c.verifyEvidence(value),4000);}
+    catch(error){if(error instanceof Error&&error.message==='LIFECYCLE_OBSERVER_TIMEOUT')return deny('HELPER_AUTHORITY_EVIDENCE_DENIED');throw error;}
+    if(accepted!==true)deny('HELPER_AUTHORITY_EVIDENCE_DENIED');
   }
   private async begin(kind:HelperLease['kind'],requestId:string,req?:Readonly<HelperRequest>):Promise<HelperLease>{
     const id=uuid.parse(requestId);

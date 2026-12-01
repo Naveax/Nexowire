@@ -445,6 +445,15 @@ export async function installStagedSystemAgentPrelogin():Promise<SystemAgentPrel
  * identity, sealed token and operation journal for reconciliation. Never
  * touch the interactive owner Agent, its profile, or SYSTEM Hub Boot.
  */
+// The shared recovery provider is deliberately not provisioned. The
+// scheduled forward/installation gate cannot approve a destructive release.
+// Keep this hard stop until AI02/AI01 independently accept the real recovery
+// boundary and native fence. No local marker, admin token or task ownership
+// substitutes for authorization. No-task status remains read-only.
+function assertPreloginIndependentRecoveryProvider():void{
+  throw new Error('PRELOGIN_AGENT_INDEPENDENT_RECOVERY_PROVIDER_REQUIRED');
+}
+
 export async function uninstallSystemAgentPrelogin():Promise<SystemAgentPreloginStatus>{
   const plan=planSystemAgentPrelogin(process.execPath,process.argv[1]??'');
   ensureRuntime(plan);
@@ -457,6 +466,7 @@ export async function uninstallSystemAgentPrelogin():Promise<SystemAgentPrelogin
   const manifest=await assertOwnedStage(plan);
   if(task.description!==manifest.marker)
     throw new Error('PRELOGIN_AGENT_TASK_MARKER_MISMATCH');
+  assertPreloginIndependentRecoveryProvider();
   const result=taskShell([
     "$ErrorActionPreference='Stop'",
     "$name="+ps(TASK),

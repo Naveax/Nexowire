@@ -4,6 +4,7 @@ import type {DispatchStorePool,DispatchStoreConnection} from '../agent/postgres-
 import type {IndependentProvenanceCheck} from '../agent/postgres-monotonic-witness.js';
 import {verifyNativeTransferReceipt} from '../agent/native-transfer-publisher.js';
 import {assertLegacyAdmissionLocked,ProtectedRecoveryWitnessReadback} from './recovery-provider-readback.js';
+import {assertOutsideLegacyObserver,runLegacyObserver} from './recovery-legacy-admission.js';
 import {transferNativeClaimDigest,type ProtectedTransferAuthorityBackend,type TransferNativeClaim} from './protected-transfer-authority.js';
 import type {LargeTransferScope,LargeTransferBinding,LargeTransferLease,LargeTransferIntent,LargeTransferFinalReceipt,LargeTransferCommit} from '../mcp/durable-large-transfer.js';
 
@@ -50,13 +51,15 @@ export class PostgresProtectedTransferAuthority implements ProtectedTransferAuth
     if(c.recoveryWitness!==undefined&&(!(c.recoveryWitness instanceof ProtectedRecoveryWitnessReadback)||c.recoveryWitness.authorityId!==c.authorityId))deny('TRANSFER_PG_RECOVERY_WITNESS_INVALID');
     this.config=Object.freeze({...c});
   }
-  private async trusted(){const p=await this.config.verifyProvenance();if(!p||p.verified!==true||p.authorityId!==this.config.authorityId||!Number.isSafeInteger(p.validUntil)||p.validUntil<=Date.now())deny('TRANSFER_PG_PROVENANCE_UNVERIFIED');}
+  private async trusted(){const p=await runLegacyObserver(()=>this.config.verifyProvenance());if(!p||p.verified!==true||p.authorityId!==this.config.authorityId||!Number.isSafeInteger(p.validUntil)||p.validUntil<=Date.now())deny('TRANSFER_PG_PROVENANCE_UNVERIFIED');}
   private async tx<T>(scope:LargeTransferScope,f:(tx:Tx)=>Promise<T>):Promise<T>{
+    assertOutsideLegacyObserver();
     scopeValid(scope);
     const db=await this.config.pool.connect();let active=false,committing=false,destroy=false;
     try{
       await db.query('BEGIN');active=true;
       await db.query("SET LOCAL synchronous_commit='on'");await db.query("SET LOCAL statement_timeout='5000ms'");await db.query("SET LOCAL lock_timeout='3000ms'");
+      await db.query("SET LOCAL idle_in_transaction_session_timeout='15000ms'");
       const settings=(await db.query("SELECT current_setting('fsync') AS fsync,current_setting('full_page_writes') AS full_page_writes,pg_is_in_recovery() AS recovery,"+
         "(SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls FROM pg_roles WHERE rolname=current_user) AS elevated,"+
         "has_schema_privilege(current_user,'transfer_authority','CREATE') AS ddl,"+
@@ -122,7 +125,7 @@ export class PostgresProtectedTransferAuthority implements ProtectedTransferAuth
     return {row:c,p,claim:Object.freeze({claimId:c.claim_id,jobId:b.id,requestId:p.requestId,epoch:p.epoch,intentSha256:c.intent_hash}) as TransferNativeClaim};
   }
   private async observe(b:LargeTransferBinding,p:LargeTransferIntent,c:TransferNativeClaim){
-    const v=await this.config.observeNativeIntent(b,p,c);
+    const v=await runLegacyObserver(()=>this.config.observeNativeIntent(b,p,c));
     if(!v||v.sealed!==true||v.jobId!==b.id||v.requestId!==p.requestId||v.epoch!==p.epoch||v.intentSha256!==c.intentSha256||v.offset!==p.offset||v.length!==p.length||v.sha256!==p.sha256||!['applied','no-effect','unknown'].includes(v.state))return deny('TRANSFER_PG_NATIVE_DRAIN_UNVERIFIED');
     return v.state;
   }
@@ -210,7 +213,7 @@ export class PostgresProtectedTransferAuthority implements ProtectedTransferAuth
   private async finish(tx:Tx,b:LargeTransferBinding,j:Row,p:LargeTransferIntent,r:LargeTransferFinalReceipt){
     const key=await this.grant(tx,b,b),pending=await this.pending(tx,j,b);
     if(!pending||!sameIntent(pending.p,p)||!receiptMatches(b,p,r)||!verifyNativeTransferReceipt(b,r,key)||await this.observe(b,p,pending.claim)!=='applied')return deny('TRANSFER_PG_PUBLICATION_UNVERIFIED');
-    const actual=await this.config.readNativeReceipt(b,p);
+    const actual=await runLegacyObserver(()=>this.config.readNativeReceipt(b,p));
     if(!actual||!receiptMatches(b,p,actual)||!verifyNativeTransferReceipt(b,actual,key)||actual.proof!==r.proof)return deny('TRANSFER_PG_PUBLICATION_UNVERIFIED');
     await this.grant(tx,b,b);const commit:LargeTransferCommit={jobId:b.id,requestId:p.requestId,epoch:p.epoch,sha256:b.sha256,commitId:randomUUID()};
     await tx.db.query("UPDATE transfer_authority.claims SET state='APPLIED' WHERE request_id=$1",[p.requestId]);
@@ -226,7 +229,7 @@ export class PostgresProtectedTransferAuthority implements ProtectedTransferAuth
   }
   async recoverNativeReceipt(b:LargeTransferBinding,p:LargeTransferIntent){
     return this.tx(b,async tx=>{const key=await this.grant(tx,b,b),j=await this.job(tx,b);this.active(j);const pending=await this.pending(tx,j,b);if(!pending||!sameIntent(pending.p,p)||p.kind!=='publish'||await this.observe(b,p,pending.claim)!=='applied')return undefined;
-      const r=await this.config.readNativeReceipt(b,p);if(!r)return undefined;if(!receiptMatches(b,p,r)||!verifyNativeTransferReceipt(b,r,key))return deny('TRANSFER_PG_PUBLICATION_UNVERIFIED');return r;});
+      const r=await runLegacyObserver(()=>this.config.readNativeReceipt(b,p));if(!r)return undefined;if(!receiptMatches(b,p,r)||!verifyNativeTransferReceipt(b,r,key))return deny('TRANSFER_PG_PUBLICATION_UNVERIFIED');return r;});
   }
   async commitRecoveredPublication(b:LargeTransferBinding,p:LargeTransferIntent,r:LargeTransferFinalReceipt){return this.tx(b,async tx=>{await this.grant(tx,b,b);const j=await this.job(tx,b);this.active(j);return this.finish(tx,b,j,p,r);});}
   async cancelTransfer(b:LargeTransferBinding,l:LargeTransferLease){

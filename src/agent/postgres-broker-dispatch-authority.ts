@@ -1,6 +1,7 @@
 import {createPrivateKey,randomUUID,sign,type KeyObject} from 'node:crypto';
 import * as z from 'zod';
 import {assertLegacyAdmissionLocked,ProtectedRecoveryWitnessReadback} from '../security/recovery-provider-readback.js';
+import {assertOutsideLegacyObserver,runLegacyObserver} from '../security/recovery-legacy-admission.js';
 import {ProtectedNativeCompletionReader,type ProtectedNativeCompletionConfig} from './protected-native-completion-reader.js';
 import type {BrokerDispatchRequest,DispatchClaim,DispatchReleaseRequest,
   DispatchRevokeRequest,ExternalBrokerDispatchAuthority,ProtectedBrokerEvidence,AuthenticatedDispatchCredential}
@@ -114,14 +115,14 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
   }
   private async trusted():Promise<void>{
     let p;
-    try{p=await this.provenance()}catch{return fail('DISPATCH_STORE_PROVENANCE_UNAVAILABLE')}
+    try{p=await runLegacyObserver(()=>this.provenance())}catch{return fail('DISPATCH_STORE_PROVENANCE_UNAVAILABLE')}
     if(!p||p.verified!==true||p.authorityId!==this.authorityId||
       !Number.isSafeInteger(p.validUntil)||p.validUntil<=Date.now())
       fail('DISPATCH_STORE_PROVENANCE_UNVERIFIED');
   }
   private async currentBroker(op:BrokerDispatchRequest,expected:ProtectedBrokerEvidence):Promise<void>{
     let observed;
-    try{observed=brokerSchema.safeParse(await this.observe(op))}
+    try{observed=brokerSchema.safeParse(await runLegacyObserver(()=>this.observe(op)))}
     catch{return fail('DISPATCH_STORE_BROKER_UNAVAILABLE')}
     if(!observed.success||observed.data.brokerId!==expected.brokerId||
       observed.data.ownerEpoch!==op.scope.ownerEpoch||
@@ -129,6 +130,7 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
       fail('DISPATCH_STORE_BROKER_UNVERIFIED');
   }
   private async transaction<T>(fn:(tx:Transaction)=>Promise<T>):Promise<T>{
+    assertOutsideLegacyObserver();
     let db:DispatchStoreConnection;
     try{db=await this.pool.connect()}catch{return fail('DISPATCH_STORE_UNAVAILABLE')}
     let began=false,committing=false,destroy=false;
@@ -138,6 +140,7 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
       await db.query("SET LOCAL synchronous_commit='on'");
       await db.query("SET LOCAL statement_timeout='5000ms'");
       await db.query("SET LOCAL lock_timeout='3000ms'");
+      await db.query("SET LOCAL idle_in_transaction_session_timeout='15000ms'");
       const settings=(await db.query("SELECT current_setting('fsync') AS fsync,"+
         "current_setting('full_page_writes') AS full_page_writes,pg_is_in_recovery() AS recovery,"+
         '(SELECT rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication '+
@@ -343,14 +346,10 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
     const remaining=deadline-process.hrtime.bigint();
     if(remaining<=0n)return false;
     const budget=Math.max(1,Math.floor(Number(remaining)/1000000));
-    const ctrl=new AbortController();let timer:ReturnType<typeof setTimeout>|undefined;
     try{
-      const ok=await Promise.race([
-        Promise.resolve().then(()=>this.verifyDrain(op,ctrl.signal)).catch(()=>false),
-        new Promise<boolean>(resolve=>{timer=setTimeout(()=>{ctrl.abort();resolve(false)},budget)})
-      ]);
-      return ok===true&&!ctrl.signal.aborted&&process.hrtime.bigint()<deadline;
-    }finally{clearTimeout(timer);ctrl.abort();}
+      const ok=await runLegacyObserver(signal=>this.verifyDrain(op,signal),budget);
+      return ok===true&&process.hrtime.bigint()<deadline;
+    }catch{return false;}
   }
   async revokeAndDrain(value:DispatchRevokeRequest,nonce:string):Promise<DispatchClaim>{
     const op=Object.freeze(revokeSchema.parse(value));nonceSchema.parse(nonce);
@@ -359,7 +358,7 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
     // uncertainty or drain timeout may roll this transition back to ACTIVE.
     await this.transaction(async tx=>{
       await this.trusted();
-      let approved=false;try{approved=await this.verifyRevoke(op)}catch{}
+      let approved=false;try{approved=await runLegacyObserver(()=>this.verifyRevoke(op))}catch{}
       if(approved!==true)fail('DISPATCH_STORE_OWNER_APPROVAL_REQUIRED');
       const row=(await tx.db.query('SELECT * FROM core_dispatch.grants '+
         'WHERE authority_id=$1 AND device_id=$2 FOR UPDATE',[this.authorityId,op.deviceId])).rows[0];
@@ -389,7 +388,7 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
     for(;;){
       const completed=await this.transaction(async tx=>{
         await this.trusted();
-        if(recheckApproval){let approved=false;try{approved=await this.verifyRevoke(op)}catch{}if(approved!==true)fail('DISPATCH_STORE_OWNER_APPROVAL_REQUIRED');}
+        if(recheckApproval){let approved=false;try{approved=await runLegacyObserver(()=>this.verifyRevoke(op))}catch{}if(approved!==true)fail('DISPATCH_STORE_OWNER_APPROVAL_REQUIRED');}
         const row=(await tx.db.query('SELECT * FROM core_dispatch.grants '+
           'WHERE authority_id=$1 AND device_id=$2 FOR UPDATE',[this.authorityId,op.deviceId])).rows[0];
         if(!row||row.state!=='REVOKING'||row.owner_id!==op.ownerId||row.device_epoch!==op.deviceEpoch||
