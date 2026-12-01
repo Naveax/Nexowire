@@ -1,0 +1,29 @@
+name: AI-02 Legacy Terminal CAS Review
+on:
+  push:
+    branches:
+      - agent/nx-02-terminal-cas-acceptance-20261201
+permissions:
+  contents: read
+jobs:
+  terminal-cas-review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Disposable PostgreSQL terminal-only CAS; no production provider
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git rev-parse HEAD
+          test "$(id -u)" != 0
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          python3 test/ai02/run-legacy-terminal-cas-review.py | tee "$RUNNER_TEMP/nx02-terminal.tap"
+          grep -F 'REAL_PG_LEGACY_TERMINAL_CAS 16 PASS; synthetic SQL staging only; independent witness/provider/effect NOT_RUN' "$RUNNER_TEMP/nx02-terminal.tap"
