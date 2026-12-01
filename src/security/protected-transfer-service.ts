@@ -3,6 +3,7 @@ import type {SignedHelperEvidenceConfig,HelperEvidenceChallenge} from './signed-
 import type {HelperAuthorityEvidenceRequest} from './postgres-helper-selection-authority.js';
 import {createProtectedPostgresDispatchPool} from '../agent/protected-postgres-dispatch-pool.js';
 import {ProtectedRecoveryWitnessReadback} from './recovery-provider-readback.js';
+import {withLegacyAdmissionLocked} from './recovery-legacy-admission.js';
 import {createProtectedTransferAuthorityServer} from './protected-transfer-authority.js';
 import {PostgresProtectedTransferAuthority,composeTransferDrainObserver,type PostgresProtectedTransferConfig} from './postgres-protected-transfer-authority.js';
 
@@ -48,10 +49,12 @@ export function createPostgresProtectedTransferService(config:{
   // including after restore to a database without lifecycle columns.
   if(!(config.authority.recoveryWitness instanceof ProtectedRecoveryWitnessReadback)||config.authority.recoveryWitness.authorityId!==config.authority.authorityId)
     throw Error('TRANSFER_PG_RECOVERY_WITNESS_REQUIRED');
+  const witness=config.authority.recoveryWitness;
   const database=createProtectedPostgresDispatchPool(config.database);
   try{
     const backend=new PostgresProtectedTransferAuthority({...config.authority,pool:database.pool});
-    const server=createProtectedTransferAuthorityServer({...config.server,backend});
+    const server=createProtectedTransferAuthorityServer({...config.server,backend,verifyIndependentProvenance:()=>
+      withLegacyAdmissionLocked(database.pool,witness,()=>config.server.verifyIndependentProvenance())});
     return {server,backend,bindSelectionEvidence(native:SignedHelperEvidenceConfig){return bindTransferClaimDrainEvidence(database.pool,config.authority.authorityId,native);},composeDrain(verifyNativeDrain:Parameters<typeof composeTransferDrainObserver>[0]['verifyNativeDrain']){
       return composeTransferDrainObserver({pool:database.pool,authorityId:config.authority.authorityId,verifyNativeDrain});
     },async close(){

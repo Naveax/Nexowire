@@ -5,6 +5,8 @@ import type {DispatchClaim,DispatchRevokeRequest} from './broker-external-dispat
 import * as z from 'zod';
 import {createProtectedPostgresDispatchPool} from './protected-postgres-dispatch-pool.js';
 import {PostgresBrokerDispatchAuthority} from './postgres-broker-dispatch-authority.js';
+import {ProtectedRecoveryWitnessReadback} from '../security/recovery-provider-readback.js';
+import {withLegacyAdmissionLocked} from '../security/recovery-legacy-admission.js';
 import {createBrokerDispatchAuthorityHandler} from './broker-dispatch-authority-handler.js';
 import {createCoreNativeVerifierServer,type CoreNativeVerifierServerOptions}
   from '../security/core-native-verifier-server.js';
@@ -93,6 +95,8 @@ export class ProtectedDispatchWorkGate {
 export interface ProtectedBrokerDispatchServiceOptions {
   readonly host:string;readonly port:number;readonly authorityId:string;
   readonly privateKeyPem:string;
+  /** Required at the actual protected listener, optional in the public type only for legacy fixture migration. */
+  readonly recoveryWitness?:ProtectedRecoveryWitnessReadback;
   readonly database:Parameters<typeof createProtectedPostgresDispatchPool>[0];
   readonly tls:Omit<CoreNativeVerifierServerOptions,'handler'>;
   readonly credentials:ProtectedDispatchCredentialStore;
@@ -122,6 +126,8 @@ export async function startProtectedBrokerDispatchService(config:ProtectedBroker
   const {host,port,authorityId,privateKeyPem,database,tls,credentials,verifyProvenance,
     readProtectedBroker,verifyOwnerRevocation,verifyNativeDrain,nativeCompletion,permitMs,drainTimeoutMs}=config;
   const shutdownMs=config.shutdownTimeoutMs??15000;
+  const witness=config.recoveryWitness;
+  if(!(witness instanceof ProtectedRecoveryWitnessReadback)||witness.authorityId!==authorityId)throw Error('DISPATCH_SERVICE_RECOVERY_WITNESS_REQUIRED');
   if(typeof host!=='string'||isIP(host)===0||!Number.isInteger(port)||port<0||port>65535||
     !uuid.safeParse(authorityId).success||typeof verifyProvenance!=='function'||
     typeof readProtectedBroker!=='function'||typeof verifyOwnerRevocation!=='function'||
@@ -177,7 +183,7 @@ export async function startProtectedBrokerDispatchService(config:ProtectedBroker
   };
   try{
     const authority=new PostgresBrokerDispatchAuthority({pool:db.pool,authorityId,
-      privateKeyPem,verifyProvenance,readProtectedBroker,verifyOwnerRevocation,
+      privateKeyPem,verifyProvenance,readProtectedBroker,verifyOwnerRevocation,recoveryWitness:witness,
       verifyNativeDrain:async(request,signal)=>{
         if(signal?.aborted||await verifyNativeDrain(request,signal)!==true||signal?.aborted)return false;
         return verifySignedDrain(request,signal);
@@ -186,8 +192,8 @@ export async function startProtectedBrokerDispatchService(config:ProtectedBroker
     await authority.assertNativeCompletionPolicy(capabilities);
     const handler=createBrokerDispatchAuthorityHandler({authorityId,publicKeyPem,
       authority,authenticateBroker,requireMutualTls:true,
-      readProtectedBroker:(_principal,operation)=>readProtectedBroker(operation),
-      verifyOwnerRevocation});
+      readProtectedBroker:(_principal,operation)=>withLegacyAdmissionLocked(db.pool,witness,()=>readProtectedBroker(operation)),
+      verifyOwnerRevocation:request=>withLegacyAdmissionLocked(db.pool,witness,()=>verifyOwnerRevocation(request))});
     const listener=createCoreNativeVerifierServer({...tls,handler:(req,res)=>{
       void work.run(()=>handler(req,res)).catch(()=>{
         if(res.destroyed||res.headersSent){res.destroy();return}

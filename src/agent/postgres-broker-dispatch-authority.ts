@@ -1,5 +1,6 @@
 import {createPrivateKey,randomUUID,sign,type KeyObject} from 'node:crypto';
 import * as z from 'zod';
+import {assertLegacyAdmissionLocked,ProtectedRecoveryWitnessReadback} from '../security/recovery-provider-readback.js';
 import {ProtectedNativeCompletionReader,type ProtectedNativeCompletionConfig} from './protected-native-completion-reader.js';
 import type {BrokerDispatchRequest,DispatchClaim,DispatchReleaseRequest,
   DispatchRevokeRequest,ExternalBrokerDispatchAuthority,ProtectedBrokerEvidence,AuthenticatedDispatchCredential}
@@ -62,6 +63,7 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
   private readonly requireNativeCompletion:boolean;
   private readonly completion:ProtectedNativeCompletionReader|undefined;
   private readonly pool:DispatchStorePool;
+  private readonly recoveryWitness:ProtectedRecoveryWitnessReadback|undefined;
   private readonly provenance:IndependentProvenanceCheck;
   private readonly observe:(request:BrokerDispatchRequest)=>Promise<ProtectedBrokerEvidence|undefined>;
   private readonly verifyRevoke:(request:DispatchRevokeRequest)=>Promise<boolean>;
@@ -73,8 +75,11 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
     /** Zero pending DB claims alone is not proof that kernel processes drained. */
     verifyNativeDrain:(request:DispatchRevokeRequest,signal?:AbortSignal)=>Promise<boolean>;
     permitMs?:number;drainTimeoutMs?:number;requireCredentialFence?:boolean;
-    requireNativeCompletion?:boolean;nativeCompletion?:ProtectedNativeCompletionConfig}){
+    requireNativeCompletion?:boolean;nativeCompletion?:ProtectedNativeCompletionConfig;
+    recoveryWitness?:ProtectedRecoveryWitnessReadback}){
     this.authorityId=uuid.parse(config.authorityId);
+    if(config.recoveryWitness!==undefined&&(!(config.recoveryWitness instanceof ProtectedRecoveryWitnessReadback)||config.recoveryWitness.authorityId!==this.authorityId))fail('DISPATCH_RECOVERY_WITNESS_INVALID');
+    this.recoveryWitness=config.recoveryWitness;
     this.signingKey=createPrivateKey(config.privateKeyPem);
     if(this.signingKey.asymmetricKeyType!=='ed25519')fail('DISPATCH_STORE_SIGNER_INVALID');
     this.permitMs=config.permitMs??2000;this.drainMs=config.drainTimeoutMs??2000;
@@ -98,8 +103,8 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
       capabilities.length>128||new Set(capabilities).size!==capabilities.length)
       return fail('DISPATCH_STORE_NATIVE_COMPLETION_POLICY_REQUIRED');
     const reader=this.completion;
-    await this.trusted();
     await this.transaction(async tx=>{
+      await this.trusted();
       for(const capability of capabilities){
         if(!await reader.checkPolicy(tx.db,this.authorityId,capability))
           return fail('DISPATCH_STORE_NATIVE_COMPLETION_POLICY_REQUIRED');
@@ -148,9 +153,19 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
         settings.history_delete!==false||settings.history_truncate!==false||
         settings.grant_provision!==false||settings.owner_rewrite!==false)
         fail('DISPATCH_STORE_ROLE_OVERPRIVILEGED');
-      const authority=(await db.query('SELECT max_seen_ms FROM core_dispatch.authorities '+
+      const authority=(await db.query('SELECT max_seen_ms,to_jsonb(a) AS authority_row FROM core_dispatch.authorities a '+
         'WHERE authority_id=$1 FOR UPDATE',[this.authorityId])).rows[0];
       if(!authority)fail('DISPATCH_STORE_NOT_PROVISIONED');
+      const raw=authority?.authority_row;
+      if(!raw||typeof raw!=='object'||Array.isArray(raw))fail('DISPATCH_RECOVERY_SCHEMA_UNKNOWN');
+      const anchor=raw as Record<string,unknown>;
+      const v3=['lifecycle_store_id','lifecycle_sequence','lifecycle_head'].map(k=>Object.hasOwn(anchor,k));
+      if(v3.some(Boolean)&&!v3.every(Boolean))fail('DISPATCH_RECOVERY_SCHEMA_UNKNOWN');
+      if(v3.every(Boolean)){
+        if(!this.recoveryWitness)fail('DISPATCH_RECOVERY_WITNESS_REQUIRED');
+        if(anchor.lifecycle_store_id!==null||anchor.lifecycle_sequence!==null||anchor.lifecycle_head!==null)fail('LIFECYCLE_LEGACY_WRITER_NOT_ENROLLED');
+      }else if(this.recoveryWitness)fail('DISPATCH_RECOVERY_SCHEMA_REQUIRED');
+      if(this.recoveryWitness)await assertLegacyAdmissionLocked(db,this.recoveryWitness);
       let last=integer(authority?.max_seen_ms,1);
       const now=async()=>{
         const row=(await db.query('SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint AS now_ms')).rows[0];
@@ -159,6 +174,7 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
         last=time;return time;
       };
       const result=await fn({db,now});
+      if(this.recoveryWitness)await assertLegacyAdmissionLocked(db,this.recoveryWitness);
       await db.query('UPDATE core_dispatch.authorities SET max_seen_ms=$2 WHERE authority_id=$1',
         [this.authorityId,await now()]);
       committing=true;
@@ -240,8 +256,8 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
     authenticatedCredential?:AuthenticatedDispatchCredential):Promise<DispatchClaim>{
     const credential=this.credential(authenticatedCredential);
     const op=frozenRequest(value),broker=Object.freeze(brokerSchema.parse(evidence));nonceSchema.parse(nonce);
-    await this.trusted();await this.currentBroker(op,broker);
     return this.transaction(async tx=>{
+      await this.trusted();await this.currentBroker(op,broker);
       await this.grant(tx,op,broker);
       const previous=(await tx.db.query('SELECT request_id FROM core_dispatch.claims WHERE request_id=$1',
         [op.requestId])).rows[0];
@@ -270,8 +286,8 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
     const credential=this.credential(authenticatedCredential);
     const op=frozenRequest(value),broker=Object.freeze(brokerSchema.parse(evidence));
     uuid.parse(dispatchId);nonceSchema.parse(nonce);
-    await this.trusted();await this.currentBroker(op,broker);
     return this.transaction(async tx=>{
+      await this.trusted();await this.currentBroker(op,broker);
       await this.grant(tx,op,broker);
       const claim=(await tx.db.query('SELECT * FROM core_dispatch.claims WHERE request_id=$1 FOR UPDATE',
         [op.requestId])).rows[0];
@@ -308,8 +324,8 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
     const dispatchId=parsed.dispatchId,brokerId=parsed.brokerId;
     // Revoked credentials must still settle their own original claim; release
     // cannot reauthorize or erase it. The HTTP layer authenticates the Broker.
-    await this.trusted();
     await this.transaction(async tx=>{
+      await this.trusted();
       const claim=(await tx.db.query('SELECT * FROM core_dispatch.claims WHERE request_id=$1 FOR UPDATE',
         [op.requestId])).rows[0];
       if(!claim||claim.authority_id!==this.authorityId||claim.dispatch_id!==dispatchId||
@@ -339,13 +355,12 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
   async revokeAndDrain(value:DispatchRevokeRequest,nonce:string):Promise<DispatchClaim>{
     const op=Object.freeze(revokeSchema.parse(value));nonceSchema.parse(nonce);
     if(op.expectedGeneration>=Number.MAX_SAFE_INTEGER)fail('DISPATCH_STORE_GENERATION_EXHAUSTED');
-    await this.trusted();
-    let approved=false;
-    try{approved=await this.verifyRevoke(op)}catch{}
-    if(approved!==true)fail('DISPATCH_STORE_OWNER_APPROVAL_REQUIRED');
     // Persist the admission fence BEFORE waiting for a running Broker. No
     // uncertainty or drain timeout may roll this transition back to ACTIVE.
     await this.transaction(async tx=>{
+      await this.trusted();
+      let approved=false;try{approved=await this.verifyRevoke(op)}catch{}
+      if(approved!==true)fail('DISPATCH_STORE_OWNER_APPROVAL_REQUIRED');
       const row=(await tx.db.query('SELECT * FROM core_dispatch.grants '+
         'WHERE authority_id=$1 AND device_id=$2 FOR UPDATE',[this.authorityId,op.deviceId])).rows[0];
       if(!row||row.state!=='ACTIVE'||row.owner_id!==op.ownerId||row.device_epoch!==op.deviceEpoch||
@@ -367,17 +382,14 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
     if(!this.requireNativeCompletion||!this.completion)
       fail('DISPATCH_STORE_NATIVE_COMPLETION_POLICY_REQUIRED');
     if(op.expectedGeneration>=Number.MAX_SAFE_INTEGER)fail('DISPATCH_STORE_GENERATION_EXHAUSTED');
-    await this.trusted();
-    let approved=false;
-    try{approved=await this.verifyRevoke(op)}catch{}
-    if(approved!==true)fail('DISPATCH_STORE_OWNER_APPROVAL_REQUIRED');
-    return this.finishRevoking(op,nonce);
+    return this.finishRevoking(op,nonce,true);
   }
-  private async finishRevoking(op:Readonly<DispatchRevokeRequest>,nonce:string):Promise<DispatchClaim>{
+  private async finishRevoking(op:Readonly<DispatchRevokeRequest>,nonce:string,recheckApproval=false):Promise<DispatchClaim>{
     const deadline=process.hrtime.bigint()+BigInt(this.drainMs)*1000000n;
     for(;;){
-      await this.trusted();
       const completed=await this.transaction(async tx=>{
+        await this.trusted();
+        if(recheckApproval){let approved=false;try{approved=await this.verifyRevoke(op)}catch{}if(approved!==true)fail('DISPATCH_STORE_OWNER_APPROVAL_REQUIRED');}
         const row=(await tx.db.query('SELECT * FROM core_dispatch.grants '+
           'WHERE authority_id=$1 AND device_id=$2 FOR UPDATE',[this.authorityId,op.deviceId])).rows[0];
         if(!row||row.state!=='REVOKING'||row.owner_id!==op.ownerId||row.device_epoch!==op.deviceEpoch||

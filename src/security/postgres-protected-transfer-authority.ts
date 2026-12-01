@@ -53,7 +53,7 @@ export class PostgresProtectedTransferAuthority implements ProtectedTransferAuth
   private async trusted(){const p=await this.config.verifyProvenance();if(!p||p.verified!==true||p.authorityId!==this.config.authorityId||!Number.isSafeInteger(p.validUntil)||p.validUntil<=Date.now())deny('TRANSFER_PG_PROVENANCE_UNVERIFIED');}
   private async tx<T>(scope:LargeTransferScope,f:(tx:Tx)=>Promise<T>):Promise<T>{
     scopeValid(scope);
-    await this.trusted();const db=await this.config.pool.connect();let active=false,committing=false,destroy=false;
+    const db=await this.config.pool.connect();let active=false,committing=false,destroy=false;
     try{
       await db.query('BEGIN');active=true;
       await db.query("SET LOCAL synchronous_commit='on'");await db.query("SET LOCAL statement_timeout='5000ms'");await db.query("SET LOCAL lock_timeout='3000ms'");
@@ -80,6 +80,7 @@ export class PostgresProtectedTransferAuthority implements ProtectedTransferAuth
       // Same transaction and row lock as V3. A null/restore anchor is NOT
       // permission: the independently signed witness must be UNANCHORED.
       if(witness)await assertLegacyAdmissionLocked(db,witness);
+      await this.trusted();
       let last=integer(locked?.max_seen_ms,1);
       const now=async()=>{const x=integer((await db.query('SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint AS ms')).rows[0]?.ms,1);if(x<last)deny('TRANSFER_PG_CLOCK_REWIND');last=x;return x;};
       await now();const result=await f({db,now});await this.trusted();
