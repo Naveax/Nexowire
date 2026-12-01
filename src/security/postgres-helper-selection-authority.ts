@@ -31,7 +31,7 @@ export interface HelperSelectionAuthorityConfig {
    * STOP/revoke. RELEASE verifies permanent drain of the exact lease, not a
    * timeout, socket disconnect, callback return or local PID check. READ and
    * BEGIN_RUNTIME validate the protected caller and current grant. */
-  verifyEvidence:(request:HelperAuthorityEvidenceRequest)=>Promise<boolean>;
+  verifyEvidence:(request:HelperAuthorityEvidenceRequest,signal?:AbortSignal)=>Promise<boolean>;
 }
 const deny=(code:string):never=>{throw Error(code);};
 const digest=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
@@ -90,7 +90,7 @@ export class PostgresHelperSelectionAuthority {
     return parsed.success&&JSON.stringify(parsed.data)===JSON.stringify(this.c.scope);
   }
   private async trusted(){
-    const p=await runLegacyObserver(()=>this.c.verifyProvenance());
+    const p=await runLegacyObserver(signal=>this.c.verifyProvenance(signal));
     if(p?.verified!==true||p.authorityId!==this.c.scope.authorityId||!Number.isSafeInteger(p.validUntil)||p.validUntil<=Date.now())
       deny('HELPER_AUTHORITY_PROVENANCE_UNVERIFIED');
   }
@@ -148,7 +148,7 @@ export class PostgresHelperSelectionAuthority {
     // A bounded external observation is mandatory. A late completion after
     // timeout cannot change this transaction or create a lease.
     let accepted:boolean;
-    try{accepted=await runLegacyObserver(()=>this.c.verifyEvidence(value),4000);}
+    try{accepted=await runLegacyObserver(signal=>this.c.verifyEvidence(value,signal),4000);}
     catch(error){if(error instanceof Error&&error.message==='LIFECYCLE_OBSERVER_TIMEOUT')return deny('HELPER_AUTHORITY_EVIDENCE_DENIED');throw error;}
     if(accepted!==true)deny('HELPER_AUTHORITY_EVIDENCE_DENIED');
   }

@@ -1,4 +1,5 @@
 import {createHash,createPublicKey,randomBytes,verify} from 'node:crypto';
+import {runCancellableReadOnlyObservation} from './recovery-legacy-admission.js';
 import type {HelperAuthorityEvidenceRequest} from './postgres-helper-selection-authority.js';
 
 const DOMAIN='nexowire.helper-selection-native-evidence.v1';
@@ -17,7 +18,7 @@ export interface SignedHelperEvidenceConfig {
   /** Transport to the already provisioned independent observer. The observer
    * must authenticate the actual native incarnation and evaluate every required
    * fact; a caller-supplied JSON assertion is not a proof. */
-  requestProof:(challenge:HelperEvidenceChallenge,request:HelperAuthorityEvidenceRequest)=>Promise<unknown>;
+  requestProof:(challenge:HelperEvidenceChallenge,request:HelperAuthorityEvidenceRequest,signal?:AbortSignal)=>Promise<unknown>;
   timeoutMs?:number;
 }
 export function helperEvidenceRequiredFacts(phase:Phase):readonly string[]{
@@ -43,13 +44,12 @@ export function createSignedHelperSelectionEvidenceVerifier(c:SignedHelperEviden
   if(key.asymmetricKeyType!=='ed25519'||typeof c.requestProof!=='function'||!Number.isSafeInteger(timeout)||timeout<250||timeout>3500)
     throw Error('HELPER_NATIVE_EVIDENCE_CONFIG_INVALID');
   const requestProof=c.requestProof;
-  return async(request:HelperAuthorityEvidenceRequest):Promise<boolean>=>{
-    let timer:ReturnType<typeof setTimeout>|undefined;
+  return async(request:HelperAuthorityEvidenceRequest,signal?:AbortSignal):Promise<boolean>=>{
     try{
       const started=Date.now(),monotonic=process.hrtime.bigint();
       const challenge:HelperEvidenceChallenge=Object.freeze({domain:DOMAIN,nonce:randomBytes(32).toString('hex'),requestSha256:requestHash(request),phase:request.phase});
-      const reply=await Promise.race([requestProof(challenge,request),new Promise<undefined>(resolve=>{timer=setTimeout(()=>resolve(undefined),timeout);})]);
-      if(process.hrtime.bigint()-monotonic>=BigInt(timeout)*1000000n||
+      const reply=await runCancellableReadOnlyObservation(active=>requestProof(challenge,request,active),timeout,signal);
+      if(signal?.aborted||process.hrtime.bigint()-monotonic>=BigInt(timeout)*1000000n||
          !own(reply,['payload','proof'])||typeof reply.payload!=='string'||Buffer.byteLength(reply.payload)>8192||
          typeof reply.proof!=='string'||! /^[A-Za-z0-9_-]{86}$/.test(reply.proof))return false;
       const proof=Buffer.from(reply.proof,'base64url');
@@ -63,6 +63,5 @@ export function createSignedHelperSelectionEvidenceVerifier(c:SignedHelperEviden
       const expected=REQUIRED[request.phase];
       return p.facts.length===expected.length&&expected.every((fact,i)=>(p.facts as unknown[])[i]===fact);
     }catch{return false;}
-    finally{if(timer)clearTimeout(timer);}
   };
 }

@@ -4,7 +4,7 @@ import {createHash,createPublicKey,randomBytes,verify,X509Certificate} from 'nod
 import {request} from 'node:https';
 import {checkServerIdentity} from 'node:tls';
 import type {DispatchStoreConnection,DispatchStorePool} from '../agent/postgres-broker-dispatch-authority.js';
-import type {Head,Scope,Transition,IndependentRecoveryBoundary,EffectAck} from './recovery-anchored-authority-review.js';
+import type {Head,Scope,Transition,IndependentRecoveryBoundary,EffectAck} from './recovery-authority-contract.js';
 
 const DOMAIN='nexowire.lifecycle.witness.readback.v1';
 const MUTATION_DOMAIN='nexowire.lifecycle.witness.transition.v1';

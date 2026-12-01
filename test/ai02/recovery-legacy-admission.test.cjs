@@ -24,3 +24,30 @@ test('timeout aborts, destroys connection, discards late observer and denies lat
 test('late rejected observer is handled, no unhandled rejection or permit',async()=>{let fail;const p=new Promise((_,r)=>fail=r);await assert.rejects(runLegacyObserver(()=>p,10),/TIMEOUT/);fail(Error('late'));await new Promise(r=>setTimeout(r,10));});
 test('rollback failure destroys, never returns observed result',async()=>{const f=fixture();f.failRollback();await assert.rejects(withLegacyAdmissionLocked(f.pool,f.w,async()=>true),/rollback failed/);assert.equal(f.log.at(-1),'release:true');});
 test('independent requests are not mistaken for same-chain recursive observers',async()=>{const a=fixture(),b=fixture();const results=await Promise.all([withLegacyAdmissionLocked(a.pool,a.w,async()=>1),withLegacyAdmissionLocked(b.pool,b.w,async()=>2)]);assert.deepEqual(results,[1,2]);});
+
+test('already aborted parent refuses callback and pool access',async()=>{
+ const f=fixture(),parent=new AbortController();parent.abort();
+ await assert.rejects(withLegacyAdmissionLocked(f.pool,f.w,async()=>assert.fail('callback'),500,parent.signal),/OBSERVER_CANCELLED/);
+ assert.equal(f.connects(),0);
+});
+test('parent cancellation propagates to nested transport; ignored abort cannot return success',async()=>{
+ const {runCancellableReadOnlyObservation}=compile('recovery-legacy-admission.ts',{'./recovery-provider-readback.js':readback});
+ const parent=new AbortController();let child,enter,finish;
+ const entered=new Promise(r=>enter=r),held=new Promise(r=>finish=r);
+ const result=runLegacyObserver(signal=>runCancellableReadOnlyObservation(async active=>{child=active;enter();await held;return true;},3000,signal),3000,parent.signal);
+ await entered;parent.abort();await assert.rejects(result,/OBSERVER_CANCELLED/);assert.equal(child.aborted,true);
+ finish();await new Promise(r=>setImmediate(r));
+});
+test('nested timeout aborts actual callback signal and discards its late success',async()=>{
+ const {runCancellableReadOnlyObservation}=compile('recovery-legacy-admission.ts',{'./recovery-provider-readback.js':readback});
+ let child,finish;const held=new Promise(r=>finish=r);
+ const result=runCancellableReadOnlyObservation(async active=>{child=active;await held;return true;},20);
+ await assert.rejects(result,/OBSERVER_TIMEOUT/);assert.equal(child.aborted,true);finish();
+});
+test('parent abort while holding common lock destroys connection; no successful status',async()=>{
+ const f=fixture(),parent=new AbortController();let child,enter,finish;
+ const entered=new Promise(r=>enter=r),held=new Promise(r=>finish=r);
+ const result=withLegacyAdmissionLocked(f.pool,f.w,async active=>{child=active;enter();await held;return true;},5000,parent.signal);
+ await entered;parent.abort();await assert.rejects(result,/OBSERVER_CANCELLED/);assert.equal(child.aborted,true);
+ assert.equal(f.log.at(-1),'release:true');assert.equal(f.reads(),1);finish();
+});

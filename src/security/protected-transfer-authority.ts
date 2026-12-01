@@ -184,7 +184,7 @@ export interface ProtectedTransferPrincipal {role:Role;scope:LargeTransferScope}
 export function createProtectedTransferAuthorityServer(config:{
   tls:Pick<ServerOptions,'key'|'cert'|'ca'>;authorityId:string;authorityPrivateKeyPem:string;
   resolvePrincipal:(certificateSha256:string,credential:string)=>Promise<ProtectedTransferPrincipal|undefined>;
-  verifyIndependentProvenance:()=>Promise<boolean>;
+  verifyIndependentProvenance:(signal?:AbortSignal)=>Promise<boolean>;
   backend:ProtectedTransferAuthorityBackend;
 }){
   if(!config.tls.key||!config.tls.cert||!config.tls.ca||!str(config.authorityId,128)||typeof config.resolvePrincipal!=='function'||typeof config.verifyIndependentProvenance!=='function'||!config.backend||!['assertGrant','acquire','assertCurrent','proveWriteNoEffect','verifyFinal','commitPublished','recoverPublished','recoverNativeReceipt','commitRecoveredPublication','claimNativeEffect','settleNativeEffect','cancelTransfer'].every(k=>typeof (config.backend as unknown as Record<string,unknown>)[k]==='function'))return fail('TRANSFER_AUTHORITY_SERVER_CONFIG_INVALID');

@@ -66,13 +66,13 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
   private readonly pool:DispatchStorePool;
   private readonly recoveryWitness:ProtectedRecoveryWitnessReadback|undefined;
   private readonly provenance:IndependentProvenanceCheck;
-  private readonly observe:(request:BrokerDispatchRequest)=>Promise<ProtectedBrokerEvidence|undefined>;
-  private readonly verifyRevoke:(request:DispatchRevokeRequest)=>Promise<boolean>;
+  private readonly observe:(request:BrokerDispatchRequest,signal?:AbortSignal)=>Promise<ProtectedBrokerEvidence|undefined>;
+  private readonly verifyRevoke:(request:DispatchRevokeRequest,signal?:AbortSignal)=>Promise<boolean>;
   private readonly verifyDrain:(request:DispatchRevokeRequest,signal?:AbortSignal)=>Promise<boolean>;
   constructor(config:{pool:DispatchStorePool;authorityId:string;privateKeyPem:string;
     verifyProvenance:IndependentProvenanceCheck;
-    readProtectedBroker:(request:BrokerDispatchRequest)=>Promise<ProtectedBrokerEvidence|undefined>;
-    verifyOwnerRevocation:(request:DispatchRevokeRequest)=>Promise<boolean>;
+    readProtectedBroker:(request:BrokerDispatchRequest,signal?:AbortSignal)=>Promise<ProtectedBrokerEvidence|undefined>;
+    verifyOwnerRevocation:(request:DispatchRevokeRequest,signal?:AbortSignal)=>Promise<boolean>;
     /** Zero pending DB claims alone is not proof that kernel processes drained. */
     verifyNativeDrain:(request:DispatchRevokeRequest,signal?:AbortSignal)=>Promise<boolean>;
     permitMs?:number;drainTimeoutMs?:number;requireCredentialFence?:boolean;
@@ -115,14 +115,14 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
   }
   private async trusted():Promise<void>{
     let p;
-    try{p=await runLegacyObserver(()=>this.provenance())}catch{return fail('DISPATCH_STORE_PROVENANCE_UNAVAILABLE')}
+    try{p=await runLegacyObserver(signal=>this.provenance(signal))}catch{return fail('DISPATCH_STORE_PROVENANCE_UNAVAILABLE')}
     if(!p||p.verified!==true||p.authorityId!==this.authorityId||
       !Number.isSafeInteger(p.validUntil)||p.validUntil<=Date.now())
       fail('DISPATCH_STORE_PROVENANCE_UNVERIFIED');
   }
   private async currentBroker(op:BrokerDispatchRequest,expected:ProtectedBrokerEvidence):Promise<void>{
     let observed;
-    try{observed=brokerSchema.safeParse(await runLegacyObserver(()=>this.observe(op)))}
+    try{observed=brokerSchema.safeParse(await runLegacyObserver(signal=>this.observe(op,signal)))}
     catch{return fail('DISPATCH_STORE_BROKER_UNAVAILABLE')}
     if(!observed.success||observed.data.brokerId!==expected.brokerId||
       observed.data.ownerEpoch!==op.scope.ownerEpoch||
@@ -358,7 +358,7 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
     // uncertainty or drain timeout may roll this transition back to ACTIVE.
     await this.transaction(async tx=>{
       await this.trusted();
-      let approved=false;try{approved=await runLegacyObserver(()=>this.verifyRevoke(op))}catch{}
+      let approved=false;try{approved=await runLegacyObserver(signal=>this.verifyRevoke(op,signal))}catch{}
       if(approved!==true)fail('DISPATCH_STORE_OWNER_APPROVAL_REQUIRED');
       const row=(await tx.db.query('SELECT * FROM core_dispatch.grants '+
         'WHERE authority_id=$1 AND device_id=$2 FOR UPDATE',[this.authorityId,op.deviceId])).rows[0];
@@ -388,7 +388,7 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
     for(;;){
       const completed=await this.transaction(async tx=>{
         await this.trusted();
-        if(recheckApproval){let approved=false;try{approved=await runLegacyObserver(()=>this.verifyRevoke(op))}catch{}if(approved!==true)fail('DISPATCH_STORE_OWNER_APPROVAL_REQUIRED');}
+        if(recheckApproval){let approved=false;try{approved=await runLegacyObserver(signal=>this.verifyRevoke(op,signal))}catch{}if(approved!==true)fail('DISPATCH_STORE_OWNER_APPROVAL_REQUIRED');}
         const row=(await tx.db.query('SELECT * FROM core_dispatch.grants '+
           'WHERE authority_id=$1 AND device_id=$2 FOR UPDATE',[this.authorityId,op.deviceId])).rows[0];
         if(!row||row.state!=='REVOKING'||row.owner_id!==op.ownerId||row.device_epoch!==op.deviceEpoch||

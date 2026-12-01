@@ -192,8 +192,8 @@ export async function startProtectedBrokerDispatchService(config:ProtectedBroker
     await authority.assertNativeCompletionPolicy(capabilities);
     const handler=createBrokerDispatchAuthorityHandler({authorityId,publicKeyPem,
       authority,authenticateBroker,requireMutualTls:true,
-      readProtectedBroker:(_principal,operation)=>withLegacyAdmissionLocked(db.pool,witness,()=>readProtectedBroker(operation)),
-      verifyOwnerRevocation:request=>withLegacyAdmissionLocked(db.pool,witness,()=>verifyOwnerRevocation(request))});
+      readProtectedBroker:(_principal,operation)=>withLegacyAdmissionLocked(db.pool,witness,signal=>readProtectedBroker(operation,signal)),
+      verifyOwnerRevocation:request=>withLegacyAdmissionLocked(db.pool,witness,signal=>verifyOwnerRevocation(request,signal))});
     const listener=createCoreNativeVerifierServer({...tls,handler:(req,res)=>{
       void work.run(()=>handler(req,res)).catch(()=>{
         if(res.destroyed||res.headersSent){res.destroy();return}

@@ -117,12 +117,12 @@ export async function startProtectedTransferAndCoreServices(config:ProtectedTran
   try{
     readPool=createProtectedPostgresDispatchPool(selection.database);
     const pool=readPool.pool;
-    if(await withLegacyAdmissionLocked(pool,witness,()=>transfer.server.verifyIndependentProvenance())!==true)throw Error('TRANSFER_AUTHORITY_PROVENANCE_UNVERIFIED');
-    const p=await withLegacyAdmissionLocked(pool,witness,()=>selection.authority.verifyProvenance());
+    if(await withLegacyAdmissionLocked(pool,witness,signal=>transfer.server.verifyIndependentProvenance(signal))!==true)throw Error('TRANSFER_AUTHORITY_PROVENANCE_UNVERIFIED');
+    const p=await withLegacyAdmissionLocked(pool,witness,signal=>selection.authority.verifyProvenance(signal));
     if(!p||p.verified!==true||p.authorityId!==scope.authorityId||!Number.isSafeInteger(p.validUntil)||p.validUntil<=Date.now())
       throw Error('HELPER_AUTHORITY_PROVENANCE_UNVERIFIED');
     await service.backend.assertGrant(startupScope);
-    await withLegacyAdmissionLocked(pool,witness,()=>assertHelperSelectionStartup(pool,scope));
+    await withLegacyAdmissionLocked(pool,witness,signal=>assertHelperSelectionStartup(pool,scope,signal));
     const helperDrain=composeHelperSelectionRevokeDrain({pool:readPool.pool,scope,nativeEvidence,
       verifyExistingNativeDrain:config.verifyTransferRuntimeDrain});
     helper=createPostgresHelperSelectionService({...selection,nativeEvidence});
@@ -130,9 +130,9 @@ export async function startProtectedTransferAndCoreServices(config:ProtectedTran
     coreService=await startProtectedBrokerDispatchService({...core,recoveryWitness:witness,
       verifyNativeDrain:(request:RevokeRequest,signal?:AbortSignal)=>service.composeDrain(async bound=>
         !signal?.aborted&&bound.ownerId===request.ownerId&&bound.deviceId===request.deviceId&&
-        await verifyCoreDrain(request,signal)===true&&!signal?.aborted&&await helperDrain(request,signal)===true&&!signal?.aborted)(request),
+        await verifyCoreDrain(request,signal)===true&&!signal?.aborted&&await helperDrain(request,signal)===true&&!signal?.aborted)(request,signal),
     });
-    if(await withLegacyAdmissionLocked(pool,witness,()=>transfer.server.verifyIndependentProvenance())!==true)throw Error('TRANSFER_AUTHORITY_PROVENANCE_UNVERIFIED');
+    if(await withLegacyAdmissionLocked(pool,witness,signal=>transfer.server.verifyIndependentProvenance(signal))!==true)throw Error('TRANSFER_AUTHORITY_PROVENANCE_UNVERIFIED');
     const transferAddress=await listen(service.server,transferHost,transferPort);
     const helperAddress=await listen(helper.server,selectionHost,selectionPort);
     service.server.on('error',()=>{void close().catch(()=>{});});

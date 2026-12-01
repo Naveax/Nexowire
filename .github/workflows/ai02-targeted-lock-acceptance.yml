@@ -1,0 +1,60 @@
+name: AI-02 Targeted Offline Authority Lock Acceptance
+on:
+  push:
+    branches:
+      - agent/nx-02-targeted-lock-acceptance-20261201
+permissions:
+  contents: read
+jobs:
+  exact-lock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - name: Exact old regression plus new preflight and cancellation
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git rev-parse HEAD
+          test "$(git hash-object sql/helper-selection-lifecycle-review.sql)" = 09a18ac5f64d282b5964740edddd6ad5d65cd866
+          test "$(git hash-object src/security/recovery-anchored-authority-review.ts)" = 417a1265dd6097ffedd01286aa58c07a2bbc0257
+          test "$(git hash-object test/mcp/ai07-postgres-transfer-authority.test.ts)" = 56d0504fd36473db49e7f678bbafdc6f23f1907b
+          test "$(git hash-object test/ai02/recovery-witness-mutation.integration.cjs)" = ce99d644e18fe75971b34469dd52f7b7b088f47c
+          test "$(git hash-object test/ai02/recovery-legacy-lock-pg.test.ts)" = 29af64933cd45e632ba0edcc1829cbf67ad6bb20
+          env -u NEXOWIRE_PG_DISPATCH_INTEGRATION node --import tsx --test test/mcp/ai07-postgres-transfer-authority.test.ts test/ai02/transfer-provenance-preflight.test.ts | tee "$RUNNER_TEMP/nx02-preflight.tap"
+          grep -Fx '# pass 6' "$RUNNER_TEMP/nx02-preflight.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx02-preflight.tap"
+          node --test test/ai02/recovery-legacy-admission.test.cjs test/ai02/recovery-boundary-evidence.test.cjs | tee "$RUNNER_TEMP/nx02-observation.tap"
+          grep -Fx '# pass 28' "$RUNNER_TEMP/nx02-observation.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx02-observation.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx02-observation.tap"
+      - name: Real disposable PostgreSQL lock only (no legacy PG suite)
+        shell: bash
+        env:
+          NX02_LEGACY_LOCK_REAL_PG_FIXTURE: '1'
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          node --import tsx --test test/ai02/recovery-legacy-lock-pg.test.ts | tee "$RUNNER_TEMP/nx02-lock.tap"
+          grep -F 'REAL_PG_LEGACY_LOCK 3 PASS; migration/physical acceptance NOT_RUN' "$RUNNER_TEMP/nx02-lock.tap"
+          grep -Fx '# pass 1' "$RUNNER_TEMP/nx02-lock.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx02-lock.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx02-lock.tap"
+      - name: Unchanged witness transport and full typecheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test test/ai02/recovery-witness-mutation.integration.cjs | tee "$RUNNER_TEMP/nx02-witness.tap"
+          npm run typecheck

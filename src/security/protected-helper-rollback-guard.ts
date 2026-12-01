@@ -1,4 +1,5 @@
 import {createPublicKey,verify} from 'node:crypto';
+import {runCancellableReadOnlyObservation} from './recovery-legacy-admission.js';
 import type {HelperAuthorityEvidenceRequest} from './postgres-helper-selection-authority.js';
 import type {HelperEvidenceChallenge,SignedHelperEvidenceConfig} from './signed-helper-selection-evidence.js';
 import {createPostgresHelperSelectionService} from './protected-helper-selection-service.js';
@@ -18,7 +19,7 @@ export interface HelperRollbackGuardConfig {
   observerPublicKeyPem:string;
   /** Independent reviewed runtime and baseline, not derived from reply. */
   approved:ApprovedHelperRollbackReview;
-  requestProof:(challenge:HelperEvidenceChallenge,request:HelperAuthorityEvidenceRequest)=>Promise<unknown>;
+  requestProof:(challenge:HelperEvidenceChallenge,request:HelperAuthorityEvidenceRequest,signal?:AbortSignal)=>Promise<unknown>;
 }
 /** Separate AI-02 witness must retain the approved quiesced durable-state
  * baseline across admission and commit. Never restore/copy state. Signed
@@ -35,16 +36,16 @@ export function bindHelperRollbackGuard(native:SignedHelperEvidenceConfig,guard:
      !Number.isSafeInteger(approved.sqliteRecords)||approved.sqliteRecords<0)throw Error('HELPER_ROLLBACK_REVIEW_PIN_REQUIRED');
   const review=Object.freeze({...approved,runtime:Object.freeze({...r}),helperPin:Object.freeze({...p})});
   const observe=guard.requestProof,requestNative=native.requestProof;
-  return Object.freeze({...native,async requestProof(challenge:HelperEvidenceChallenge,request:HelperAuthorityEvidenceRequest){
-    if(request.request?.operation!=='rollback'||(request.phase!=='BEGIN_DEPLOYMENT'&&request.phase!=='COMMIT'))return requestNative(challenge,request);
+  return Object.freeze({...native,async requestProof(challenge:HelperEvidenceChallenge,request:HelperAuthorityEvidenceRequest,signal?:AbortSignal){
+    signal?.throwIfAborted();
+    if(request.request?.operation!=='rollback'||(request.phase!=='BEGIN_DEPLOYMENT'&&request.phase!=='COMMIT'))return requestNative(challenge,request,signal);
     if(request.request.desired?.sha256!==review.helperPin.sha256||request.request.desired?.signerSha256!==review.helperPin.signerSha256)
       throw Error('HELPER_ROLLBACK_GUARD_DENIED');
     const started=Date.now(),mono=process.hrtime.bigint(),timeout=Math.min(native.timeoutMs??3000,3000);
-    let timer:ReturnType<typeof setTimeout>|undefined;
+
     try{
-      const pair=await Promise.race([Promise.all([observe(challenge,request),requestNative(challenge,request)]),
-        new Promise<undefined>(resolve=>{timer=setTimeout(()=>resolve(undefined),timeout);})]);
-      if(!pair||process.hrtime.bigint()-mono>=BigInt(timeout)*1000000n)throw Error('HELPER_ROLLBACK_GUARD_DENIED');
+      const pair=await runCancellableReadOnlyObservation(active=>Promise.all([observe(challenge,request,active),requestNative(challenge,request,active)]),timeout,signal);
+      if(signal?.aborted||process.hrtime.bigint()-mono>=BigInt(timeout)*1000000n)throw Error('HELPER_ROLLBACK_GUARD_DENIED');
       const [reply,nativeReply]=pair;
       if(!exact(reply,['payload','proof'])||typeof reply.payload!=='string'||Buffer.byteLength(reply.payload)>8192||
         typeof reply.proof!=='string'||!/^[A-Za-z0-9_-]{86}$/.test(reply.proof))throw Error('HELPER_ROLLBACK_GUARD_DENIED');
@@ -67,7 +68,7 @@ export function bindHelperRollbackGuard(native:SignedHelperEvidenceConfig,guard:
          checked.succeeded+checked.failed!==review.sqliteRecords||checked.unknown!==0||checked.inProgress!==0||
          checked.releaseAnchorAdvanced!==false||checked.productionRollbackAuthorized!==false)throw Error('HELPER_ROLLBACK_GUARD_DENIED');
       return nativeReply;
-    }finally{if(timer)clearTimeout(timer);}
+    }catch{throw Error('HELPER_ROLLBACK_GUARD_DENIED');}
   }});
 }
 /** Explicit composed service, requires both independent issuers. */

@@ -16,13 +16,14 @@ export function bindTransferClaimDrainEvidence(pool:DispatchStorePool,authorityI
   if(typeof pool?.connect!=='function'||!authorityId||typeof native?.requestProof!=='function')
     throw Error('TRANSFER_HELPER_DRAIN_CONFIG_INVALID');
   const requestProof=native.requestProof;
-  return Object.freeze({...native,async requestProof(challenge:HelperEvidenceChallenge,request:HelperAuthorityEvidenceRequest){
+  return Object.freeze({...native,async requestProof(challenge:HelperEvidenceChallenge,request:HelperAuthorityEvidenceRequest,signal?:AbortSignal){
+    signal?.throwIfAborted();
     if(request.scope.authorityId!==authorityId)throw Error('TRANSFER_HELPER_DRAIN_SCOPE_MISMATCH');
-    if(!['RELEASE','BEGIN_DEPLOYMENT','COMMIT'].includes(request.phase))return requestProof(challenge,request);
+    if(!['RELEASE','BEGIN_DEPLOYMENT','COMMIT'].includes(request.phase))return requestProof(challenge,request,signal);
     const started=process.hrtime.bigint();
     let db:DispatchStoreConnection|undefined,begun=false,destroy=false;
     try{
-      db=await pool.connect();
+      db=await pool.connect();signal?.throwIfAborted();
       await db.query('BEGIN READ ONLY');begun=true;
       await db.query("SET LOCAL statement_timeout='1500ms'");
       await db.query("SET LOCAL lock_timeout='750ms'");
@@ -32,8 +33,9 @@ export function bindTransferClaimDrainEvidence(pool:DispatchStorePool,authorityI
       await db.query('ROLLBACK');begun=false;
     }catch(error){destroy=true;throw error;}
     finally{if(db){if(begun&&!destroy)try{await db.query('ROLLBACK');}catch{destroy=true;}db.release(destroy);}}
+    signal?.throwIfAborted();
     if(process.hrtime.bigint()-started>=BigInt(native.timeoutMs??3000)*1000000n)throw Error('TRANSFER_HELPER_DRAIN_DEADLINE');
-    return requestProof(challenge,request);
+    return requestProof(challenge,request,signal);
   }});
 }
 
@@ -53,8 +55,8 @@ export function createPostgresProtectedTransferService(config:{
   const database=createProtectedPostgresDispatchPool(config.database);
   try{
     const backend=new PostgresProtectedTransferAuthority({...config.authority,pool:database.pool});
-    const server=createProtectedTransferAuthorityServer({...config.server,backend,verifyIndependentProvenance:()=>
-      withLegacyAdmissionLocked(database.pool,witness,()=>config.server.verifyIndependentProvenance())});
+    const server=createProtectedTransferAuthorityServer({...config.server,backend,verifyIndependentProvenance:parent=>
+      withLegacyAdmissionLocked(database.pool,witness,signal=>config.server.verifyIndependentProvenance(signal),5000,parent)});
     return {server,backend,bindSelectionEvidence(native:SignedHelperEvidenceConfig){return bindTransferClaimDrainEvidence(database.pool,config.authority.authorityId,native);},composeDrain(verifyNativeDrain:Parameters<typeof composeTransferDrainObserver>[0]['verifyNativeDrain']){
       return composeTransferDrainObserver({pool:database.pool,authorityId:config.authority.authorityId,verifyNativeDrain});
     },async close(){

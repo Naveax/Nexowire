@@ -4,7 +4,7 @@ import {createHash,createPublicKey,randomBytes,verify,type KeyObject} from 'node
 import {ProtectedRecoveryWitnessReadback} from './recovery-provider-readback.js';
 import {runLegacyObserver,assertOutsideLegacyObserver} from './recovery-legacy-admission.js';
 import type {DispatchStoreConnection} from '../agent/postgres-broker-dispatch-authority.js';
-import type {Head,Scope,IndependentRecoveryBoundary} from './recovery-anchored-authority-review.js';
+import type {Head,Scope,IndependentRecoveryBoundary} from './recovery-authority-contract.js';
 
 const writers=['PRELOGIN_AGENT','NATIVE_AGENT','SYSTEM_HUB','BROKER','HELPER_RUNTIME','HELPER_DEPLOYMENT',
   'MANUAL','SCHEDULER_FORWARD','SCHEDULER_RELEASE','TRANSFER_SOURCE','TRANSFER_TARGET','CORE_WRITER','OWNER_DIRECTORY'] as const;
