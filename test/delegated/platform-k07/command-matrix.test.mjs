@@ -35,7 +35,22 @@ test('developer commands have unique, non-claiming platform classifications', as
 test('Node requirement and build script are source-backed', async () => {
   const pkg = JSON.parse(await read('package.json'));
   assert.equal(pkg.engines.node, '>=22');
-  assert.equal(pkg.scripts.build, 'tsc -p tsconfig.json');
+  const isolation = 'node --import tsx scripts/release-review-isolation.ts';
+  const expectedBuild = [`${isolation} clean`, 'tsc -p tsconfig.release.json', `${isolation} check`];
+  const verifyBuild = (scripts) => {
+    assert.deepEqual(scripts.build.split(' && '), expectedBuild);
+    assert.equal(scripts.prepack, `${isolation} check`);
+  };
+  verifyBuild(pkg.scripts);
+  for (const build of [
+    'tsc -p tsconfig.json',
+    expectedBuild.slice(1).join(' && '),
+    expectedBuild.slice(0, -1).join(' && '),
+    [expectedBuild[0], 'tsc -p tsconfig.json', expectedBuild[2]].join(' && '),
+    [...expectedBuild].reverse().join(' && '),
+    expectedBuild.join(' ; '),
+  ]) assert.throws(() => verifyBuild({ ...pkg.scripts, build }), { code: 'ERR_ASSERTION' });
+  assert.throws(() => verifyBuild({ ...pkg.scripts, prepack: '' }), { code: 'ERR_ASSERTION' });
   assert.ok(pkg.bin.nexowire.includes('dist/src/cli.js'));
 });
 
