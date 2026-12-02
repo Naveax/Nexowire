@@ -148,10 +148,14 @@ def main():
    for d in (x['dev'],x['target']):sql(admin,f"SET ROLE nx_lifecycle_sql_owner; SELECT helper_selection.assert_recovery_writer_drained({q(x['a'])},{q(d)})")
    ok('both endpoints drain after exact reconciliation only')
    n=seed(outcome='NO_EFFECT');bad=trans(n,pl={**plan(n),'offset':1});sql(recon,stage(bad),'PENDING_JOB_NO_EFFECT_DIVERGED');unchanged(n);apply(n,trans(n));ok('NO_EFFECT preserves offset stage receipt and state')
-   w=seed(state='CANCELLED',epoch=2,claim_epoch=1,lease_hash='c'*64);apply(w,trans(w));ok('cancelled APPLIED write preserves cancelled state and rotated lease/epoch')
+   w=seed(epoch=2,claim_epoch=1,lease_hash='c'*64);apply(w,trans(w));ok('ACTIVE APPLIED write preserves rotated lease/epoch')
    p=seed(kind='publish');pl=plan(p);bad=trans(p,pl={**pl,'finalCommit':{**pl['finalCommit'],'requestId':uid()}});sql(recon,stage(bad),'PENDING_JOB_PUBLICATION_DIVERGED');unchanged(p);apply(p,trans(p,pl=pl));ok('publication exact original receipt and commit fields only (synthetic SQL evidence)')
    n=seed(kind='publish',outcome='NO_EFFECT');apply(n,trans(n));ok('NO_EFFECT publication retains existing stage and no final receipt')
-   p=seed(kind='publish',state='CANCELLED');sql(recon,stage(trans(p)),'PENDING_JOB_PUBLICATION_DIVERGED');unchanged(p);ok('cancelled APPLIED publication remains frozen')
+   for kind in ('write','publish'):
+    for outcome in ('APPLIED','NO_EFFECT'):
+     p=seed(kind=kind,state='CANCELLED',outcome=outcome);before=head(p['a']);sql(recon,stage(trans(p)),'PENDING_JOB_ROW_DENIED');unchanged(p);assert head(p['a'])==before
+     for d in (p['dev'],p['target']):sql(admin,f"SET ROLE nx_lifecycle_sql_owner; SELECT helper_selection.assert_recovery_writer_drained({q(p['a'])},{q(d)})",'LIFECYCLE_WRITER_DRAIN_REQUIRED')
+   ok('all CANCELLED outcomes and both endpoint blockers remain immutable')
    e=seed(empty=True);apply(e,trans(e));assert json.loads(raw('jobs','id',e['job']))['stage_created'];ok('zero byte original write preserves exact zero offset and creates stage')
    print(f'REAL_PG_PENDING_JOB_CAS {passed} PASS; synthetic SQL proof inputs; production provider/native effect NOT_RUN',flush=True)
   finally:

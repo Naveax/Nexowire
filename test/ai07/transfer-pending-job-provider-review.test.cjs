@@ -128,14 +128,14 @@ test('APPLIED original write and both signed fences reconcile only job progress 
  const f=await fixture(t),p=poolFor(f.record);const r=await f.run(p);assert.equal(r.status,'PENDING_JOB_RECORDED_FROZEN');assert.equal(p.stages(),1);assert.equal(p.commits(),1);assert.equal(JSON.parse(p.record().job).confirmed_offset,3);assert.equal(JSON.parse(p.record().job).pending_id,null);assert.equal(p.record().claim,f.record.claim);assert.equal(f.actions.filter(a=>a==='APPEND_FROZEN_PENDING_JOB').length,1);
 });
 test('NO_EFFECT leaves durable fields unchanged; empty write has stage creation only',async t=>{
- for(const mode of [{outcome:'NO_EFFECT'},{empty:true},{state:'CANCELLED',rotated:true}]){
+ for(const mode of [{outcome:'NO_EFFECT'},{empty:true},{rotated:true}]){
   const f=await fixture(t,mode),p=poolFor(f.record);await f.run(p);const before=JSON.parse(f.record.job),after=JSON.parse(p.record().job);
   assert.deepEqual(after,{...before,pending_id:null,confirmed_offset:f.plan.offset,stage_created:f.plan.stageCreated,state:f.plan.state,final_receipt:null,final_commit:null});assert.equal(p.record().claim,f.record.claim);
  }
 });
-test('publication accepts exact original enrolled native signature and original commit; cancelled publication denies',async t=>{
+test('publication accepts exact original enrolled native signature and original commit',async t=>{
  const f=await fixture(t,{kind:'publish'}),p=poolFor(f.record);await f.run(p);const j=JSON.parse(p.record().job);assert.equal(j.state,'COMPLETE');assert.deepEqual(j.final_receipt,f.plan.finalReceipt);assert.deepEqual(j.final_commit,f.plan.finalCommit);
- for(const mode of [{kind:'publish',state:'CANCELLED'},{kind:'publish',badPublication:true}]){const x=await fixture(t,mode),p=poolFor(x.record);await assert.rejects(x.run(p),/PUBLICATION.*DENIED/);assert.equal(p.stages(),0);assert.ok(!x.actions.includes('PREPARE_FROZEN_PENDING_JOB'));}
+ const x=await fixture(t,{kind:'publish',badPublication:true}),bad=poolFor(x.record);await assert.rejects(x.run(bad),/PUBLICATION.*DENIED/);assert.equal(bad.stages(),0);assert.ok(!x.actions.includes('PREPARE_FROZEN_PENDING_JOB'));
 });
 test('publication requires exact archived authority response, separate signer and original commit ID',async t=>{
  for(const mode of [{missingArchive:true},{badArchiveSigner:true},{badArchiveRequest:true},{badArchivedCommit:true}]){
@@ -184,6 +184,13 @@ test('aborted operation and signing domain reuse deny before database or transpo
  const j=JSON.parse(f.record.job),c=JSON.parse(f.record.claim);await assert.rejects(reconcilePendingJob(p.pool,{...f.config,recoveryAckSpkiSha256:f.config.originalNativeSpkiSha256},j.id,c.request_id,consent),/SIGNER_SEPARATION/);assert.equal(p.stages(),0);assert.equal(f.actions.length,0);
 });
 
+test('CANCELLED job remains immutable for every outcome and intent',async t=>{
+ for(const kind of ['write','publish'])for(const outcome of ['APPLIED','NO_EFFECT']){
+  const f=await fixture(t,{kind,outcome,state:'CANCELLED'}),p=poolFor(f.record);
+  await assert.rejects(f.run(p),/PENDING_JOB_ORIGINAL_DENIED/);assert.equal(p.stages(),0);assert.equal(f.actions.length,0);
+ }
+});
+
 const realPG=process.env.NEXOWIRE_AI07_PENDING_REAL_PG==='1';
 test('real PostgreSQL plus authenticated pending job reconciliation and historical-only recovery',{skip:!realPG?'disposable non-root PostgreSQL fixture not requested':false,timeout:120000},async t=>{
  assert.notEqual(process.getuid(),0);assert.equal(process.env.GITHUB_ACTIONS,'true');assert.equal(process.env.RUNNER_ENVIRONMENT,'github-hosted');
@@ -198,7 +205,7 @@ test('real PostgreSQL plus authenticated pending job reconciliation and historic
   const conn={host:sock,port,database:'postgres',ssl:false,connectionTimeoutMillis:3000,max:2};
   admin=new Pool({...conn,user:'nx_fixture_admin'});recon=new Pool({...conn,user:'nx_fixture_reconcile'});
   const repo=join(__dirname,'../..');
-  const files={'sql/core-broker-dispatch-authority.sql':'a120585a92d7ab41bb2d1a3aaf5c0bc31f9ca74b','sql/helper-selection-authority.sql':'32338077c0cd85789f475b1a76e93ad4a1351863','sql/core-broker-dispatch-credentials.sql':'4cd511f8246025c7293202070527c66710b80a62','sql/core-broker-dispatch-credential-fence.sql':'6c847b5386312a2550318f68792822feb5a93192','sql/large-transfer-authority.sql':'ab495d8c34b10cdd04f88e5ad1b2d40fde8b082d','sql/helper-selection-lifecycle-review.sql':'09a18ac5f64d282b5964740edddd6ad5d65cd866','sql/legacy-terminal-cas-review.sql':'fb6746cb1a81ff4894033df6bb8d36be36c1bf5d','sql/transfer-pending-job-reconciliation-review.sql':'e179f62154f1e3c76c26be57c509c549b4e1b3c1'};
+  const files={'sql/core-broker-dispatch-authority.sql':'a120585a92d7ab41bb2d1a3aaf5c0bc31f9ca74b','sql/helper-selection-authority.sql':'32338077c0cd85789f475b1a76e93ad4a1351863','sql/core-broker-dispatch-credentials.sql':'4cd511f8246025c7293202070527c66710b80a62','sql/core-broker-dispatch-credential-fence.sql':'6c847b5386312a2550318f68792822feb5a93192','sql/large-transfer-authority.sql':'ab495d8c34b10cdd04f88e5ad1b2d40fde8b082d','sql/helper-selection-lifecycle-review.sql':'09a18ac5f64d282b5964740edddd6ad5d65cd866','sql/legacy-terminal-cas-review.sql':'fb6746cb1a81ff4894033df6bb8d36be36c1bf5d','sql/transfer-pending-job-reconciliation-review.sql':'1918c2d98f5b55d00140451fd946ae281580ed42'};
   const apply=async name=>{const bytes=readFileSync(join(repo,name));assert.equal(createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex'),files[name]);await admin.query(bytes.toString('utf8'));};
   for(const name of Object.keys(files).slice(0,5))await apply(name);
   await admin.query('CREATE ROLE nx_lifecycle_sql_owner NOLOGIN; CREATE ROLE nx_lifecycle_consume NOLOGIN; CREATE ROLE nx_lifecycle_reconcile NOLOGIN; CREATE ROLE nx_fixture_reconcile LOGIN; GRANT nx_lifecycle_reconcile TO nx_fixture_reconcile');
@@ -230,9 +237,9 @@ test('real PostgreSQL plus authenticated pending job reconciliation and historic
    for(const dev of r.devices){const db=await admin.connect();try{await db.query('BEGIN');await db.query('SET LOCAL ROLE nx_lifecycle_sql_owner');await db.query('SELECT helper_selection.assert_recovery_writer_drained($1,$2)',[r.authorityId,dev]);await db.query('ROLLBACK');}finally{db.release();}}
    return r;
   }
-  for(const mode of [{},{outcome:'NO_EFFECT',kind:'publish'},{state:'CANCELLED',rotated:true}]){
+  for(const mode of [{},{outcome:'NO_EFFECT',kind:'publish'},{rotated:true}]){
    const f=await seed(mode);assert.equal((await f.run({pool:recon})).status,'PENDING_JOB_RECORDED_FROZEN');await verified(f);assert.equal((await f.reconstruct({pool:recon})).reconstructed,false);
-   t.diagnostic('REAL_PG_PENDING_PROVIDER '+(mode.outcome??'APPLIED')+' '+(mode.state??mode.kind??'write')+' PASS');
+   t.diagnostic('REAL_PG_PENDING_PROVIDER '+(mode.outcome??'APPLIED')+' '+(mode.rotated?'rotated-lease':mode.kind??'write')+' PASS');
   }
   const publication=await seed({kind:'publish',lostAppend:true});await assert.rejects(publication.run({pool:recon}));assert.equal(publication.freeze(),true);assert.deepEqual(await read(publication),publication.record);
   let i=publication.actions.length;assert.equal((await publication.reconstruct({pool:recon})).reconstructed,true);await verified(publication);
@@ -246,5 +253,9 @@ test('real PostgreSQL plus authenticated pending job reconciliation and historic
   const deny=await seed({outcome:'NO_EFFECT',noFence:'TRANSFER_TARGET'});await assert.rejects(deny.run({pool:recon}),/FENCE_DENIED/);assert.deepEqual(await read(deny),deny.record);
   for(const dev of deny.record.devices){const db=await admin.connect();try{await db.query('BEGIN');await db.query('SET LOCAL ROLE nx_lifecycle_sql_owner');await assert.rejects(db.query('SELECT helper_selection.assert_recovery_writer_drained($1,$2)',[deny.record.authorityId,dev]),/LIFECYCLE_WRITER_DRAIN_REQUIRED/);await db.query('ROLLBACK');}finally{db.release();}}
   t.diagnostic('REAL_PG_PENDING_PROVIDER signed target denial retains both endpoint blockers PASS');
+  const cancelled=await seed({state:'CANCELLED'});
+  await assert.rejects(cancelled.run({pool:recon}),/PENDING_JOB_ORIGINAL_DENIED/);assert.equal(cancelled.actions.length,0);assert.deepEqual(await read(cancelled),cancelled.record);
+  for(const dev of cancelled.record.devices){const db=await admin.connect();try{await db.query('BEGIN');await db.query('SET LOCAL ROLE nx_lifecycle_sql_owner');await assert.rejects(db.query('SELECT helper_selection.assert_recovery_writer_drained($1,$2)',[cancelled.record.authorityId,dev]),/LIFECYCLE_WRITER_DRAIN_REQUIRED/);await db.query('ROLLBACK');}finally{db.release();}}
+  t.diagnostic('REAL_PG_PENDING_PROVIDER cancelled job unchanged and both endpoint blockers PASS');
  }finally{await recon?.end();await admin?.end();if(started)pg('pg_ctl','-D',data,'-m','immediate','-w','stop');rmSync(root,{recursive:true,force:true});}
 });

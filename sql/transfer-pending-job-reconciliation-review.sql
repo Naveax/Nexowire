@@ -2,30 +2,6 @@
 -- Install AFTER legacy-terminal-cas-review.sql on an isolated review cluster.
 -- Authentication and durable provider prepare/append are service prerequisites.
 BEGIN;
-CREATE OR REPLACE FUNCTION transfer_authority.guard_job_history() RETURNS trigger
- LANGUAGE plpgsql SET search_path=pg_catalog AS $$
-BEGIN
- IF TG_OP='DELETE' THEN RAISE EXCEPTION 'TRANSFER_JOB_HISTORY_DELETE_DENIED'; END IF;
- -- Exception is only for the dedicated anchored pending-job stage. The
- -- separately installed INVOKER writer guard checks the full mutation.
- IF current_user='nx_lifecycle_sql_owner' AND OLD.state='CANCELLED'
-    AND NEW.state='CANCELLED' AND OLD.pending_id IS NOT NULL AND NEW.pending_id IS NULL
-    AND pg_has_role(session_user,'nx_lifecycle_reconcile','MEMBER')
-    AND NOT pg_has_role(session_user,'nx_lifecycle_consume','MEMBER') THEN RETURN NEW; END IF;
- IF (NEW.id,NEW.authority_id,NEW.owner_id,NEW.project_id,NEW.source_device_id,NEW.target_device_id,NEW.target_path_key,NEW.binding)
-    IS DISTINCT FROM
-    (OLD.id,OLD.authority_id,OLD.owner_id,OLD.project_id,OLD.source_device_id,OLD.target_device_id,OLD.target_path_key,OLD.binding)
- OR NEW.epoch<OLD.epoch OR NEW.confirmed_offset<OLD.confirmed_offset
- OR (NEW.epoch=OLD.epoch AND NEW.lease_hash<>OLD.lease_hash)
- OR (OLD.stage_created AND NOT NEW.stage_created)
- OR (OLD.state<>'ACTIVE' AND NEW IS DISTINCT FROM OLD)
- OR (OLD.final_receipt IS NOT NULL AND NEW.final_receipt IS DISTINCT FROM OLD.final_receipt)
- OR (OLD.final_commit IS NOT NULL AND NEW.final_commit IS DISTINCT FROM OLD.final_commit)
- THEN RAISE EXCEPTION 'TRANSFER_JOB_HISTORY_REWRITE_DENIED'; END IF;
- RETURN NEW;
-END;
-$$;
-
 -- Ordinary INSERT/DELETE and ordinary UPDATE retain the original definer
 -- fence. Only the non-login SQL owner, reached via the exact stage function,
 -- can take the narrow UPDATE branch. No caller-supplied bypass flag.
@@ -45,11 +21,10 @@ BEGIN
  OR pg_has_role(session_user,'nx_lifecycle_consume','MEMBER') THEN RAISE EXCEPTION 'PENDING_JOB_ROLE_DENIED'; END IF;
  SELECT lifecycle_store_id INTO a FROM core_dispatch.authorities WHERE authority_id=OLD.authority_id FOR UPDATE;
  IF NOT FOUND OR a IS NULL OR OLD.pending_id IS NULL OR NEW.pending_id IS NOT NULL
- OR OLD.state NOT IN ('ACTIVE','CANCELLED')
+ OR OLD.state IS DISTINCT FROM 'ACTIVE'
  OR (to_jsonb(NEW)-ARRAY['pending_id','confirmed_offset','stage_created','state','final_receipt','final_commit'])
     IS DISTINCT FROM (to_jsonb(OLD)-ARRAY['pending_id','confirmed_offset','stage_created','state','final_receipt','final_commit'])
  OR NEW.confirmed_offset<OLD.confirmed_offset OR (OLD.stage_created AND NOT NEW.stage_created)
- OR (OLD.state='CANCELLED' AND NEW.state<>'CANCELLED')
  OR OLD.final_receipt IS NOT NULL OR OLD.final_commit IS NOT NULL
  THEN RAISE EXCEPTION 'PENDING_JOB_UPDATE_DENIED'; END IF;
  SELECT * INTO c FROM transfer_authority.claims WHERE request_id=OLD.pending_id AND job_id=OLD.id FOR UPDATE;
@@ -128,7 +103,7 @@ BEGIN
  THEN RAISE EXCEPTION 'PENDING_JOB_ANCHOR_DENIED'; END IF;
  SELECT * INTO j FROM transfer_authority.jobs WHERE id=jid AND authority_id=aid FOR UPDATE;
  IF NOT FOUND OR row_to_json(j)::text IS DISTINCT FROM original_job OR j.pending_id IS DISTINCT FROM rid
- OR j.state NOT IN ('ACTIVE','CANCELLED') OR j.final_receipt IS NOT NULL OR j.final_commit IS NOT NULL
+ OR j.state IS DISTINCT FROM 'ACTIVE' OR j.final_receipt IS NOT NULL OR j.final_commit IS NOT NULL
  THEN RAISE EXCEPTION 'PENDING_JOB_ROW_DENIED'; END IF;
  SELECT * INTO c FROM transfer_authority.claims WHERE job_id=jid AND request_id=rid FOR UPDATE;
  IF NOT FOUND OR row_to_json(c)::text IS DISTINCT FROM original_claim OR c.legacy_terminal IS NULL OR c.state NOT IN ('APPLIED','NO_EFFECT')
