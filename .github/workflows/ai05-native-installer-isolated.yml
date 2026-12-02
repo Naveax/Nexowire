@@ -23,7 +23,13 @@ jobs:
           $ErrorActionPreference='Stop'
           if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'EXACT_HEAD_MISMATCH' }
           $exe=Join-Path $env:RUNNER_TEMP 'Nexowire-Native-Installer.exe'
-          & ./scripts/build-windows-native-installer.ps1 -OutputPath $exe
+          $cancel=Join-Path $env:RUNNER_TEMP 'Nexowire-Native-Installer-Cancel-Fixture.exe'
+          & ./scripts/build-windows-native-installer.ps1 -OutputPath $exe -FixtureOutputPath $cancel
+          $sha=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $markers=@(& $cancel $exe $sha)
+          if ($LASTEXITCODE -ne 0 -or $markers.Count -ne 4 -or @($markers | Where-Object {$_ -notmatch '^PASS native_'}).Count -ne 0) { throw 'NATIVE_CANCEL_FIXTURE_FAILED' }
+          $markers
+          $env:NX_AI05_NATIVE_INSTALLER_FIXTURE_EXE=$exe
           & ./test/fixtures/windows-native-installer-review.ps1 -Installer $exe
           node --test test/ai05/native-installer-release-review.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
