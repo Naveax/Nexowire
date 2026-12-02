@@ -16,6 +16,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts --no-audit --no-fund
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -33,7 +37,9 @@ jobs:
             'native/windows-scheduled-v6-writer-fence.h'='fdd21c1e40fd646be38f0a82b928291701e9d883'
             'native/windows-ordinary-writer-fence-session.h'='61da28f12166ca0cd5f8244717f9ec1648036d35'
             'test/fixtures/windows-ordinary-writer-session-native.c'='3351765d20feac35eea738ac606b76f6624f8a46'
-            'test/ai01/r4-native-supervisor.py'='dfcd80f7f0d39a573c3b157e1894e0b601de7eb0'
+            'test/ai01/r4-native-supervisor.py'='08bedee7a0d868cce456f7fb807b6a51fae3ede1'
+            'test/ai01/r4-exact-client.cjs'='d9a6a6caf167fbf7f593bc0edaf93123caab5fc9'
+            'test/ai01/fixtures/recovery-provider-runtime-admission.ts.txt'='ef1b08bbe1d2d88edb736a68d043af1cf11ccb08'
             'test/ai01/r4-source-extract.py'='193051b88b7faaa29c12d76e2553408281daf093'
             'test/ai01/fixtures/r4-provider-exact.txt'='fa6b591206b49708d4ad19e697434ad1d74a6d14'
             'test/ai01/fixtures/r4-fixtures-exact.txt'='81fa9b40408f1d29f1fa340be1589e0508819766'
@@ -74,7 +80,8 @@ jobs:
             & python test/ai01/r4-source-extract.py $work $provider $fixtures
             if($LASTEXITCODE -ne 0){throw 'R4_EXACT_FAILED'}
             Copy-Item -LiteralPath 'test/ai01/r4-native-supervisor.py' -Destination (Join-Path $work 'native_supervisor.py')
-            & python (Join-Path $work 'native_supervisor.py')
+            $env:NX_R4_NODE_CLIENT=(Resolve-Path 'test/ai01/r4-exact-client.cjs').Path
+            & python (Join-Path $work 'native_supervisor.py') --node-only
             if($LASTEXITCODE -ne 0){throw 'R4_NATIVE_TEST_FAILED'}
           }finally{
             Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop

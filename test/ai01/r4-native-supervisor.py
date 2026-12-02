@@ -270,9 +270,44 @@ class NativeR4(DurableTests):
         self.assertEqual(read(self.j),before);self.assertEqual(self.signed,0)
         print('NX_R4_CASE pre_cancel_no_reservation_or_settlement PASS',flush=True)
 
+    def node_call(self,v,settlement=None,pre_cancel=False):
+        import json
+        from test_provider import keypin
+        def ep(k,path):
+            return {**keypin(k),'endpoint':f'https://127.0.0.1:{self.server.server_port}{path}','caPem':(self.p/'ca.pem').read_text(),'clientCertificatePem':(self.p/'client.pem').read_text(),'clientKeyPem':(self.p/'client.key').read_text(),'serverSpkiSha256':self.pin,'timeoutMs':2500}
+        wp=ep(self.witnesskey,'/v1/lifecycle/readback')
+        ack=ep(self.ackkey,'/v1/lifecycle/ack')
+        config={'authorityId':self.j.a,'storeId':self.j.s,**{k:x for k,x in wp.items() if k not in ('publicKeyPem','spkiSha256')},'witnessPublicKeyPem':wp['publicKeyPem'],'witnessSpkiSha256':wp['spkiSha256'],'recoveryAckSpkiSha256':ack['spkiSha256']}
+        # Directory/ACK/participant configuration is constructor-only in this
+        # ordinary writer test; no requests to those endpoint paths are made.
+        data={'witness':config,'registration':self.rr,'issuer':keypin(self.issuer),'directory':ep(self.dirkey,'/v1/lifecycle/owner-directory'),'ack':ack,'participants':{k:ep(self.dirkey if k=='OWNER_DIRECTORY' else key,'/v1/lifecycle/writer-evidence') for k,key in self.writerkeys.items()},'ackRegistration':{'serviceIdentity':self.ack['ackServiceIdentity'],'registrationReceiptSha256':self.ack['ackRegistrationReceiptSha256'],'custodyReceiptSha256':self.ack['ackCustodyReceiptSha256']},'durableOperations':{'tenantId':self.s['tenantId'],'fileIdentitySha256':self.nativefile,'writer':ep(self.witnesskey,'/v1/lifecycle/ordinary-writer'),'issuance':ep(self.witnesskey,'/v1/lifecycle/ack-issuance')},'operation':{k:v[k] for k in ('writer','operationId','operationNonce','intentSha256','head')},'settlement':None if settlement is None else {k:settlement[k] for k in ('reservationSha256','outcome','terminalEvidenceSha256')},'preCancel':pre_cancel}
+        proc=subprocess.run(['node',os.environ['NX_R4_NODE_CLIENT']],input=json.dumps(data),text=True,capture_output=True,timeout=12)
+        self.assertEqual(proc.returncode,0,proc.stderr)
+        return json.loads(proc.stdout)
+    def test_client_exact_ai02_six_roles(self):
+        for role in ROLES:
+            v=self.scope(role);self.open_native(v)
+            self.native.command('RESERVE_SENT');self.native.phase='RESERVE_SENT'
+            r=self.node_call(v);self.assertEqual(r,{'status':'PENDING','reservationSha256':dh(v),'effectAuthorized':False})
+            self.native.command('RESERVE_STATUS');self.native.phase='PENDING'
+            self.assertEqual(read(self.j)[2]['ordinaryWriter']['status'],'PENDING')
+            p=self.terminal_request(v);s=self.node_call(v,p)
+            self.assertEqual(s,{'status':'SETTLED','reservationSha256':dh(v),'effectAuthorized':False})
+            self.native.command('SETTLE_STATUS',p);self.native.phase='SETTLED'
+            self.assertEqual(read(self.j)[2]['ordinaryWriter']['status'],'SETTLED')
+            self.close_native('OS_CLOSED_SETTLED_STATUS_ONLY')
+        self.assertEqual(self.signed,12)
+        print('NX_R4_CASE exact_ai02_client_all_six_held_roles PASS',flush=True)
+    def test_client_exact_ai02_pre_cancel(self):
+        v=self.scope('MANUAL');before=read(self.j);self.open_native(v)
+        self.assertEqual(self.node_call(v,pre_cancel=True),{'cancelled':True})
+        self.close_native('OS_CLOSED_UNKNOWN')
+        self.assertEqual(read(self.j),before);self.assertEqual(self.signed,0)
+        print('NX_R4_CASE exact_ai02_client_pre_cancel_no_rpc PASS',flush=True)
+
 if __name__=='__main__':
     import sys
-    prefixes=('test_freshness_',) if '--freshness-only' in sys.argv else ('test_native_','test_freshness_')
+    prefixes=('test_client_',) if '--node-only' in sys.argv else (('test_freshness_',) if '--freshness-only' in sys.argv else ('test_native_','test_freshness_','test_client_'))
     names=[n for n in NativeR4.__dict__ if n.startswith(prefixes)]
     result=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(NativeR4(n) for n in names))
     raise SystemExit(not result.wasSuccessful())

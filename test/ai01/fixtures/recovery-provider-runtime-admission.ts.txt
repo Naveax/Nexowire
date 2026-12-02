@@ -1,0 +1,286 @@
+// Prepared authenticated provider integration. No issuer, mutation, listener,
+// migration, effect, release, or activation entrypoint. The service-side API
+// and independent custody/persistence require separate operator acceptance.
+import {createHash,createPublicKey,randomBytes,verify,X509Certificate,type KeyObject} from 'node:crypto';
+import {request} from 'node:https';
+import {checkServerIdentity} from 'node:tls';
+import type {Head,Scope,EffectAck,Transition,IndependentRecoveryBoundary} from './recovery-authority-contract.js';
+import type {DispatchStoreConnection,DispatchStorePool} from '../agent/postgres-broker-dispatch-authority.js';
+import {ProtectedRecoveryWitnessReadback,createRecoveryCommitReadback} from './recovery-provider-readback.js';
+import {ProtectedRecoveryBoundaryEvidence,type RecoveryBoundaryEvidenceConfig,type RecoveryEvidenceChallenge,type SignedRecoveryProof} from './recovery-boundary-evidence.js';
+import {assertOutsideLegacyObserver} from './recovery-legacy-admission.js';
+import type {ProtectedTransferServicesStartup} from './protected-transfer-services-startup.js';
+
+const sha=(v:string|Uint8Array)=>createHash('sha256').update(v).digest('hex');
+const hex=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{64}$/.test(v);
+const uuid=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v)&&v!=='00000000-0000-0000-0000-000000000000';
+const sequence=(v:unknown):v is string=>typeof v==='string'&&/^(0|[1-9][0-9]{0,18})$/.test(v)&&BigInt(v)<=9223372036854775807n;
+const positive=(v:unknown):v is string=>sequence(v)&&v!=='0';
+const deny=(reason:string):never=>{throw Error('RECOVERY_RUNTIME_'+reason);};
+const parse=(v:string):unknown=>{try{return JSON.parse(v) as unknown;}catch{return deny('FORMAT_DENIED');}};
+const object=(v:unknown):Record<string,unknown>=>v!==null&&typeof v==='object'&&!Array.isArray(v)?v as Record<string,unknown>:deny('FORMAT_DENIED');
+const fields=(v:Record<string,unknown>,k:readonly string[])=>{if(Object.keys(v).length!==k.length||!k.every(x=>Object.hasOwn(v,x)))deny('FORMAT_DENIED');};
+function sorted(v:unknown):unknown{return Array.isArray(v)?v.map(sorted):v!==null&&typeof v==='object'?Object.fromEntries(Object.entries(v).sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,x])=>[k,sorted(x)])):v;}
+const json=(v:unknown)=>JSON.stringify(sorted(v));
+const same=(a:unknown,b:unknown)=>json(a)===json(b);
+const digest=(v:unknown)=>sha(json(v));
+function fresh(v:Record<string,unknown>,max=Date.now()+5000):number{const now=Date.now(),i=v.issuedMs,e=v.expiresMs;if(typeof i!=='number'||typeof e!=='number'||!Number.isSafeInteger(i)||!Number.isSafeInteger(e)||i>now||e<=now||e>max||e-i>5000) return deny('FRESHNESS_DENIED');return e;}
+const writers=['PRELOGIN_AGENT','NATIVE_AGENT','SYSTEM_HUB','BROKER','HELPER_RUNTIME','HELPER_DEPLOYMENT','MANUAL','SCHEDULER_FORWARD','SCHEDULER_RELEASE','TRANSFER_SOURCE','TRANSFER_TARGET','CORE_WRITER','OWNER_DIRECTORY'] as const;
+type Writer=typeof writers[number];
+const scopeIds=['authorityId','storeId','ownerAccountId','deviceId','installationLineageId','resourceId','bootId','sessionEpoch','authorizationId','attemptId','requestId'] as const;
+const scopeHashes=['directoryHead','transactionSha256','challenge','requestSha256','bindingSha256','signerSpkiSha256'] as const;
+const signedScopeFields=[...scopeIds,...scopeHashes,'ownerEpoch','generation','purpose','deadlineMs'];
+const registrationIds=['directoryId','restoreEpoch','installationId','enrollmentId','grantOwnerId','deviceEpoch'] as const;
+const registeredScopeFields=['authorityId','storeId','ownerAccountId','ownerEpoch','directoryHead','deviceId','installationLineageId','resourceId','bootId','sessionEpoch','generation'] as const;
+export type RecoveryRuntimeRegistration=Readonly<Pick<Scope,typeof registeredScopeFields[number]>&{directoryId:string;directoryGeneration:string;restoreEpoch:string;registrationSha256:string;installationId:string;enrollmentId:string;grantOwnerId:string;deviceEpoch:string}>;
+export type PublicSigner=Readonly<{publicKeyPem:string;spkiSha256:string}>;
+export type RecoveryProviderEndpoint=Readonly<PublicSigner&{endpoint:string;caPem:string;clientCertificatePem:string;clientKeyPem:string;serverSpkiSha256:string;timeoutMs?:number}>;
+export type OrdinaryWriterOperation=Readonly<{writer:Writer;operationId:string;operationNonce:string;intentSha256:string;head:Head}>;
+export type OrdinaryWriterSettlement=Readonly<{reservationSha256:string;outcome:'APPLIED'|'NO_EFFECT';terminalEvidenceSha256:string}>;
+export interface RecoveryRuntimeProviderConfig {
+  registration:RecoveryRuntimeRegistration;
+  evidence:RecoveryBoundaryEvidenceConfig;
+  originalSigner:PublicSigner;
+  directory:RecoveryProviderEndpoint;
+  participants:Readonly<Record<Writer,RecoveryProviderEndpoint>>;
+  ack:RecoveryProviderEndpoint;
+  ackRegistration:Readonly<{serviceIdentity:string;registrationReceiptSha256:string;custodyReceiptSha256:string}>;
+  // Explicit independently enrolled configuration; never inferred from owner/device IDs.
+  durableOperations?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:RecoveryProviderEndpoint;issuance:RecoveryProviderEndpoint}>;
+}
+function publicKey(p:PublicSigner):KeyObject{
+  if(!p||!hex(p.spkiSha256)||typeof p.publicKeyPem!=='string'||!/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/.test(p.publicKeyPem))return deny('PUBLIC_PIN_DENIED');
+  const k=createPublicKey(p.publicKeyPem);if(k.type!=='public'||k.asymmetricKeyType!=='ed25519'||sha(k.export({type:'spki',format:'der'}))!==p.spkiSha256)return deny('PUBLIC_PIN_DENIED');return k;
+}
+function verifiedEnvelope(raw:unknown,key:KeyObject){
+  const env=object(raw);fields(env,['payload','signature']);
+  if(typeof env.payload!=='string'||env.payload.length>32768||!/^[A-Za-z0-9_-]+$/.test(env.payload)||typeof env.signature!=='string'||!/^[A-Za-z0-9_-]{86}$/.test(env.signature))return deny('SIGNATURE_DENIED');
+  const bytes=Buffer.from(env.payload,'base64url'),sig=Buffer.from(env.signature,'base64url');
+  if(bytes.toString('base64url')!==env.payload||sig.toString('base64url')!==env.signature||sig.length!==64||!verify(null,bytes,key,sig))return deny('SIGNATURE_DENIED');
+  const p=object(parse(bytes.toString('utf8')));if(!bytes.equals(Buffer.from(json(p))))return deny('CANONICAL_DENIED');
+  return {value:p,envelope:Object.freeze({payload:env.payload,signature:env.signature})};
+}
+// A remote signer is a pinned transport, never a locally supplied signing
+// callback. This transport accepts only bounded request-bound signed replies.
+function channel(config:RecoveryProviderEndpoint,path:string,domain:string,r:RecoveryRuntimeRegistration){
+  const c=Object.freeze({...config}),key=publicKey(c),url=new URL(c.endpoint),timeout=c.timeoutMs??2200;
+  if(url.protocol!=='https:'||url.username||url.password||url.search||url.hash||url.pathname!==path||!hex(c.serverSpkiSha256)||c.serverSpkiSha256===c.spkiSha256||!Number.isSafeInteger(timeout)||timeout<100||timeout>2500||!c.caPem?.includes('BEGIN CERTIFICATE')||!c.clientCertificatePem?.includes('BEGIN CERTIFICATE')||!c.clientKeyPem?.includes('PRIVATE KEY-----'))deny('ENDPOINT_DENIED');
+  return async(action:string,payload:unknown,signal?:AbortSignal)=>{
+    signal?.throwIfAborted();
+    const req={domain,action,authorityId:r.authorityId,storeId:r.storeId,nonce:randomBytes(32).toString('hex'),payload};
+    const raw=Buffer.from(json(req));if(raw.length>32768)deny('SIZE_DENIED');const started=process.hrtime.bigint();
+    const body=await new Promise<Buffer>((resolve,reject)=>{
+      let http:ReturnType<typeof request>|undefined,timer:ReturnType<typeof setTimeout>|undefined,done=false;
+      const finish=(error?:string,bytes?:Buffer)=>{if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',cancel);if(error){http?.destroy();reject(Error('RECOVERY_RUNTIME_'+error));}else resolve(bytes!);};
+      const cancel=()=>finish('CANCELLED');signal?.addEventListener('abort',cancel,{once:true});if(signal?.aborted){cancel();return;}
+      try{
+        http=request(url,{method:'POST',agent:false,minVersion:'TLSv1.3',maxVersion:'TLSv1.3',rejectUnauthorized:true,ca:c.caPem,cert:c.clientCertificatePem,key:c.clientKeyPem,
+          checkServerIdentity(host,cert){const err=checkServerIdentity(host,cert);if(err)return err;try{if(!cert.raw||sha(new X509Certificate(cert.raw).publicKey.export({type:'spki',format:'der'}))!==c.serverSpkiSha256)return Error('RECOVERY_RUNTIME_TLS_PIN_DENIED');}catch{return Error('RECOVERY_RUNTIME_TLS_PIN_DENIED');}},
+          headers:{'content-type':'application/json','content-length':raw.length,connection:'close'}},res=>{
+          const n=Number(res.headers['content-length']);if(done||res.statusCode!==200||res.headers['content-type']!=='application/json'||res.headers['transfer-encoding']||res.headers['content-encoding']||!Number.isSafeInteger(n)||n<1||n>32768){res.destroy();finish('HTTP_DENIED');return;}
+          const parts:Buffer[]=[];let size=0;res.on('data',(chunk:Buffer)=>{size+=chunk.length;if(size>n){res.destroy();finish('SIZE_DENIED');}else parts.push(chunk);});
+          res.once('error',()=>finish('UNKNOWN'));res.once('aborted',()=>finish('UNKNOWN'));res.once('end',()=>res.complete&&size===n?finish(undefined,Buffer.concat(parts)):finish('UNKNOWN'));
+        });http.once('error',()=>finish('UNKNOWN'));timer=setTimeout(()=>finish('TIMEOUT'),timeout);http.end(raw);
+      }catch{finish('UNKNOWN');}
+    });
+    const late=()=>signal?.aborted||process.hrtime.bigint()-started>=BigInt(timeout)*1000000n;
+    if(late())deny('LATE');const {value:p,envelope:receipt}=verifiedEnvelope(parse(body.toString('utf8')),key);
+    fields(p,['domain','action','authorityId','storeId','nonce','requestSha256','issuedMs','expiresMs','result']);
+    if(p.domain!==domain||p.action!==action||p.authorityId!==r.authorityId||p.storeId!==r.storeId||p.nonce!==req.nonce||p.requestSha256!==sha(raw)||late())deny('BINDING_DENIED');
+    const expiresMs=fresh(p);return {value:object(p.result),expiresMs,receipt};
+  };
+}
+const admissionDomain='nexowire.lifecycle.runtime-admission.v1';
+const proofDomain='nexowire.lifecycle.boundary.provider.v1';
+const approvalFields=['decision','scopeSha256','envelopeSha256','bindingSha256','directoryId','directoryGeneration','restoreEpoch','registrationSha256','installationId','enrollmentId','ownerAccountId','ownerEpoch','directoryHead','grantOwnerId','deviceEpoch','ackSpkiSha256','ackServiceIdentity','ackRegistrationReceiptSha256','ackCustodyReceiptSha256','issuedMs','expiresMs'];
+
+/** New original authorization format proposal; requires AI03 issuer/service
+ * agreement. Scope envelope digest is derived from raw bytes, never signed
+ * self-reference. Admission returns verified evidence, not an effect grant. */
+export class ProtectedRecoveryRuntimeAdmission {
+  readonly #r:RecoveryRuntimeRegistration;
+  readonly #w:ProtectedRecoveryWitnessReadback;
+  readonly #verifier:ProtectedRecoveryBoundaryEvidence;
+  readonly #issuer:KeyObject;
+  readonly #issuerPin:string;
+  readonly #ackPin:string;
+  readonly #ackRegistration:RecoveryRuntimeProviderConfig['ackRegistration'];
+  readonly #directory:ReturnType<typeof channel>;
+  readonly #directoryProof:ReturnType<typeof channel>;
+  readonly #ack:ReturnType<typeof channel>;
+  readonly #writers:Readonly<Record<Writer,ReturnType<typeof channel>>>;
+  readonly #writerKeys:Readonly<Record<Writer,KeyObject>>;
+  readonly #directoryKey:KeyObject;
+  readonly #ackPublic:PublicSigner;
+  readonly #durable?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:ReturnType<typeof channel>;issuance:ReturnType<typeof channel>}>;
+  constructor(c:RecoveryRuntimeProviderConfig){
+    const r=Object.freeze({...c.registration}),e=c.evidence,ack=Object.freeze({...c.ackRegistration});
+    for(const k of [...registrationIds,'authorityId','storeId','ownerAccountId','deviceId','installationLineageId','resourceId','bootId','sessionEpoch'] as const)if(!uuid(r[k]))deny('REGISTRATION_DENIED');
+    if(!positive(r.ownerEpoch)||!positive(r.generation)||!positive(r.directoryGeneration)||!hex(r.registrationSha256)||!hex(r.directoryHead)||!r||typeof ack.serviceIdentity!=='string'||!/^[A-Za-z0-9_.:@/-]{1,128}$/.test(ack.serviceIdentity)||!hex(ack.registrationReceiptSha256)||!hex(ack.custodyReceiptSha256))deny('REGISTRATION_DENIED');
+    if(!(e.witness instanceof ProtectedRecoveryWitnessReadback)||e.authorityId!==r.authorityId||e.storeId!==r.storeId||e.directoryId!==r.directoryId||e.installationId!==r.installationId||e.enrollmentId!==r.enrollmentId||!e.witness.matchesSignerRegistration(e.restoreWitnessSpkiSha256,e.recoveryAckSpkiSha256))deny('WITNESS_PIN_DENIED');
+    this.#issuer=publicKey(c.originalSigner);this.#issuerPin=c.originalSigner.spkiSha256;this.#ackPin=c.ack.spkiSha256;
+    const reserved=[c.directory.spkiSha256,this.#issuerPin,e.restoreWitnessSpkiSha256,this.#ackPin];
+    if(!reserved.every(hex)||new Set(reserved).size!==reserved.length||c.directory.spkiSha256!==e.directory.spkiSha256||this.#issuerPin!==e.originalAuthorizationSignerSpkiSha256||this.#ackPin!==e.recoveryAckSpkiSha256)deny('SIGNER_SEPARATION_DENIED');
+    fields(object(c.participants),writers);const clients={} as Record<Writer,ReturnType<typeof channel>>,keys={} as Record<Writer,KeyObject>;
+    const pins=[...reserved];for(const w of writers){const x=c.participants[w];if(x.spkiSha256!==e.participants[w]?.spkiSha256||(w==='OWNER_DIRECTORY'?x.spkiSha256!==reserved[0]:reserved.includes(x.spkiSha256)))deny('WRITER_PIN_DENIED');if(w!=='OWNER_DIRECTORY')pins.push(x.spkiSha256);keys[w]=publicKey(x);clients[w]=channel(x,'/v1/lifecycle/writer-evidence',proofDomain,r);}
+    if([c.directory,c.ack,...writers.map(w=>c.participants[w])].some(x=>pins.includes(x.serverSpkiSha256)))deny('TLS_SIGNER_SEPARATION_DENIED');
+    this.#r=r;this.#w=e.witness;this.#verifier=new ProtectedRecoveryBoundaryEvidence(e);this.#ackRegistration=ack;this.#writers=Object.freeze(clients);this.#writerKeys=Object.freeze(keys);this.#directoryKey=publicKey(c.directory);
+    this.#ackPublic=Object.freeze({publicKeyPem:c.ack.publicKeyPem,spkiSha256:c.ack.spkiSha256});
+    if(c.durableOperations!==undefined){
+      const d=c.durableOperations;
+      if(!uuid(d.tenantId)||!hex(d.fileIdentitySha256)||d.fileIdentitySha256==='0'.repeat(64)||
+        [d.writer,d.issuance].some(x=>x.spkiSha256!==e.restoreWitnessSpkiSha256||pins.includes(x.serverSpkiSha256)))deny('DURABLE_CONFIG_DENIED');
+      this.#durable=Object.freeze({tenantId:d.tenantId,fileIdentitySha256:d.fileIdentitySha256,
+        writer:channel(d.writer,'/v1/lifecycle/ordinary-writer','nexowire.lifecycle.ordinary-writer.provider.v1',r),
+        issuance:channel(d.issuance,'/v1/lifecycle/ack-issuance','nexowire.lifecycle.consume-ack-issuance.provider.v1',r)});
+    }
+    this.#directory=channel(c.directory,'/v1/lifecycle/owner-directory',admissionDomain,r);this.#directoryProof=channel(c.directory,'/v1/lifecycle/owner-directory',proofDomain,r);this.#ack=channel(c.ack,'/v1/lifecycle/ack',admissionDomain,r);
+  }
+  #scope(raw:Uint8Array):Scope{
+    if(!(raw instanceof Uint8Array)||raw.byteLength<32||raw.byteLength>8192)return deny('AUTHORIZATION_SIZE_DENIED');const bytes=Buffer.from(raw),env=object(parse(bytes.toString('utf8')));
+    if(!bytes.equals(Buffer.from(json(env))))deny('AUTHORIZATION_CANONICAL_DENIED');const p=verifiedEnvelope(env,this.#issuer).value;fields(p,['domain','scope']);if(p.domain!=='nexowire.recovery.original-authorization.v1')deny('AUTHORIZATION_DOMAIN_DENIED');
+    const s=object(p.scope);fields(s,signedScopeFields);if(!scopeIds.every(k=>uuid(s[k]))||!scopeHashes.every(k=>hex(s[k]))||!positive(s.ownerEpoch)||!positive(s.generation)||!['rollback','coordinated-uninstall'].includes(String(s.purpose))||s.signerSpkiSha256!==this.#issuerPin||!registeredScopeFields.every(k=>s[k]===this.#r[k])||typeof s.deadlineMs!=='number'||!Number.isSafeInteger(s.deadlineMs)||s.deadlineMs<=Date.now()||s.deadlineMs>Date.now()+30000)deny('AUTHORIZATION_SCOPE_DENIED');
+    return Object.freeze({...s,envelopeSha256:sha(bytes)}) as unknown as Scope;
+  }
+  #assertWitness(s:Scope,v:Awaited<ReturnType<ProtectedRecoveryWitnessReadback['current']>>){if(v.authorityId!==s.authorityId||v.storeId!==s.storeId||v.state!=='COMMITTED'||!v.head||!sequence(v.head.sequence)||!hex(v.head.hash)||v.ownerAccountId!==s.ownerAccountId||v.ownerEpoch!==s.ownerEpoch||v.directoryHead!==s.directoryHead||v.expiresMs<=Date.now())deny('WITNESS_DIVERGED');}
+  #registrationValue(){return {directoryId:this.#r.directoryId,directoryGeneration:this.#r.directoryGeneration,restoreEpoch:this.#r.restoreEpoch,registrationSha256:this.#r.registrationSha256,installationId:this.#r.installationId,enrollmentId:this.#r.enrollmentId,grantOwnerId:this.#r.grantOwnerId,deviceEpoch:this.#r.deviceEpoch};}
+  #ackIdentity(){return {ackSpkiSha256:this.#ackPin,ackServiceIdentity:this.#ackRegistration.serviceIdentity,ackRegistrationReceiptSha256:this.#ackRegistration.registrationReceiptSha256,ackCustodyReceiptSha256:this.#ackRegistration.custodyReceiptSha256};}
+  async #admit(raw:Uint8Array,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();if(!(raw instanceof Uint8Array)||raw.byteLength<32||raw.byteLength>8192)return deny('AUTHORIZATION_SIZE_DENIED');const bytes=Buffer.from(raw),s=this.#scope(bytes);const before=await this.#w.current();this.#assertWitness(s,before);signal?.throwIfAborted();
+    const reply=await this.#directory('VERIFY_ORIGINAL_AUTHORIZATION',{authorization:bytes.toString('base64url'),scope:s},signal),v=reply.value;fields(v,approvalFields);
+    const expected={decision:'ADMISSION_EVIDENCE_ONLY',scopeSha256:digest(s),envelopeSha256:s.envelopeSha256,bindingSha256:s.bindingSha256,...this.#registrationValue(),ownerAccountId:s.ownerAccountId,ownerEpoch:s.ownerEpoch,directoryHead:s.directoryHead,...this.#ackIdentity()};
+    for(const [k,x] of Object.entries(expected))if(v[k]!==x)deny('DIRECTORY_ADMISSION_DENIED');const expiresMs=fresh(v,Math.min(reply.expiresMs,s.deadlineMs));
+    const after=await this.#w.current();this.#assertWitness(s,after);if(!same(before.head,after.head)||before.transitionSha256!==after.transitionSha256||expiresMs<=Date.now()||signal?.aborted)deny('ADMISSION_DIVERGED');
+    return {scope:s,head:after.head!,transitionSha256:after.transitionSha256,expiresMs,admissionReceipt:reply.receipt};
+  }
+  async admit(raw:Uint8Array,signal?:AbortSignal):Promise<Scope>{return (await this.#admit(raw,signal)).scope;}
+  // Never return a signature usable as an EffectAck. This is only a
+  // nonce-bound proof that the registered remote signing domain answered.
+  async readAckCustody(raw:Uint8Array,signal?:AbortSignal){const {scope,head,transitionSha256,expiresMs,admissionReceipt}=await this.#admit(raw,signal);
+    // The separate signer cannot extend the earlier directory approval. Pass
+    // its exact authenticated receipt and deadline, bind both in the reply.
+    const admissionReceiptSha256=digest(admissionReceipt),admissionExpiresMs=expiresMs;
+    const reply=await this.#ack('ATTEST_SIGNER_CUSTODY',{scopeSha256:digest(scope),head,admissionReceipt,admissionReceiptSha256,admissionExpiresMs,...this.#ackIdentity()},signal),v=reply.value;
+    fields(v,['decision','scopeSha256','head','admissionReceiptSha256','admissionExpiresMs','ackSpkiSha256','ackServiceIdentity','ackRegistrationReceiptSha256','ackCustodyReceiptSha256','issuedMs','expiresMs']);
+    const expected={decision:'CUSTODY_ATTESTATION_ONLY',scopeSha256:digest(scope),head,admissionReceiptSha256,admissionExpiresMs,...this.#ackIdentity()};for(const [k,x] of Object.entries(expected))if(!same(v[k],x))deny('ACK_CUSTODY_DENIED');const expiry=fresh(v,Math.min(reply.expiresMs,expiresMs));
+    const after=await this.#w.current();this.#assertWitness(scope,after);if(!same(after.head,head)||after.transitionSha256!==transitionSha256||expiry<=Date.now()||signal?.aborted)deny('ACK_CUSTODY_DIVERGED');
+    return Object.freeze({status:'ACK_SIGNER_ATTESTATION_MATCHED' as const,signerSpkiSha256:this.#ackPin,providerCustodyVerified:false as const,effectAuthorized:false as const});
+  }
+  /** Existing verifier authenticates every inner signed proof; local transport
+   * also binds independent registration and response freshness. No writer
+   * callback acquires a second DB connection or gets a database handle. */
+  async verifyLocked(db:DispatchStoreConnection,raw:Uint8Array,scope:Scope,head:Head,signal?:AbortSignal):ReturnType<IndependentRecoveryBoundary['verifyLocked']>{
+    signal?.throwIfAborted();if(!(raw instanceof Uint8Array)||raw.byteLength<32||raw.byteLength>8192)return deny('AUTHORIZATION_SIZE_DENIED');const bytes=Buffer.from(raw),s=this.#scope(bytes);if(!same(s,scope))return deny('AUTHORIZATION_SCOPE_DENIED');
+    const admitted=await this.#admit(bytes,signal);if(!same(admitted.head,head))deny('ADMISSION_HEAD_DIVERGED');
+    const result=await this.#verifier.verifyLocked(db,s,head,async(challenge:RecoveryEvidenceChallenge,active:AbortSignal)=>{
+      const ac=new AbortController(),cancel=()=>ac.abort();active.addEventListener('abort',cancel,{once:true});signal?.addEventListener('abort',cancel,{once:true});if(active.aborted||signal?.aborted)cancel();
+      const payload={challenge,scope:s,authorizationEvidence:bytes.toString('base64url')};
+      try{
+        ac.signal.throwIfAborted();const [d,...ps]=await Promise.all([this.#directoryProof('READ_V3_DIRECTORY_PROOF',payload,ac.signal),...writers.map(writer=>this.#writers[writer]('READ_V3_WRITER_PROOF',{...payload,writer},ac.signal))]);ac.signal.throwIfAborted();
+        const proof=(reply:typeof d,key:KeyObject,writer?:Writer):SignedRecoveryProof=>{const p=verifiedEnvelope(reply.value,key);const x=p.value;if(x.nonce!==challenge.nonce||x.requestSha256!==digest(challenge)||x.scopeSha256!==challenge.scopeSha256||x.authorityId!==s.authorityId||x.storeId!==s.storeId)deny('PROOF_BINDING_DENIED');fresh(x,Math.min(reply.expiresMs,s.deadlineMs));if(writer===undefined){const reg=this.#registrationValue();for(const k of ['directoryId','directoryGeneration','restoreEpoch','registrationSha256','installationId','enrollmentId'] as const)if(x[k]!==reg[k])deny('PROOF_REGISTRATION_DENIED');}else if(x.writer!==writer)deny('PROOF_WRITER_DENIED');return p.envelope;};
+        const proofs={directory:proof(d,this.#directoryKey),participants:Object.freeze(ps.map((p,i)=>proof(p,this.#writerKeys[writers[i]!],writers[i]!)))};
+        if(admitted.expiresMs<=Date.now())deny('ADMISSION_EXPIRED');
+        ac.signal.throwIfAborted();return proofs;
+      }finally{active.removeEventListener('abort',cancel);signal?.removeEventListener('abort',cancel);ac.abort();}
+    });
+    signal?.throwIfAborted();
+    // Proof collection and the verifier's final witness read are asynchronous.
+    // A later fence must never extend the original independent admission.
+    const expiresMs=Math.min(result.expiresMs,admitted.expiresMs);
+    if(expiresMs<=Date.now())deny('ADMISSION_EXPIRED');
+    return Object.freeze({...result,expiresMs});
+  }
+  /** Historical status only on the SAME witness and caller-owned lock.
+   * Original owner/boot/epoch may be historical, but resource and lineage
+   * cannot be substituted. No restore, new append, thaw or ACK is exposed.
+   * Legacy terminal history remains in the independently accepted review lane
+   * pending actual provider API acceptance. */
+  async readFrozenHistoryLocked(db:DispatchStoreConnection,local:Head,operatorEvidence:Uint8Array,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();if(!(operatorEvidence instanceof Uint8Array)||operatorEvidence.byteLength<32||operatorEvidence.byteLength>8192)return deny('HISTORY_EVIDENCE_DENIED');
+    const h=Object.freeze({...local}),r=this.#r;const history=await this.#w.readFrozenLocked(db,r.authorityId,r.storeId,h,Buffer.from(operatorEvidence));
+    const s=history.transition.scope;if(s.authorityId!==r.authorityId||s.storeId!==r.storeId||s.deviceId!==r.deviceId||s.installationLineageId!==r.installationLineageId||s.resourceId!==r.resourceId||history.state!=='FROZEN'||signal?.aborted)deny('HISTORY_SCOPE_DENIED');
+    const current=await this.#w.current();if(current.authorityId!==r.authorityId||current.storeId!==r.storeId||current.state!=='FROZEN'||!same(current.head,history.head)||current.transitionSha256!==digest(['nexowire.lifecycle.pending.v1',history.transition])||current.ownerAccountId!==r.ownerAccountId||current.ownerEpoch!==r.ownerEpoch||current.directoryHead!==r.directoryHead||current.expiresMs<=Date.now()||signal?.aborted)deny('HISTORY_CURRENT_OWNER_DIVERGED');
+    return Object.freeze({status:'FROZEN_HISTORY_MATCHED_NO_MUTATION' as const,history,effectAuthorized:false as const});
+  }
+  #ordinaryScope(input:OrdinaryWriterOperation){
+    if(!this.#durable)return deny('DURABLE_PROVIDER_REQUIRED');
+    const op=object(parse(json(input)));fields(op,['writer','operationId','operationNonce','intentSha256','head']);
+    const head=object(op.head);fields(head,['sequence','hash']);
+    if(!writers.includes(op.writer as Writer)||!uuid(op.operationId)||!hex(op.operationNonce)||op.operationNonce==='0'.repeat(64)||!hex(op.intentSha256)||op.intentSha256==='0'.repeat(64)||!sequence(head.sequence)||!hex(head.hash))deny('ORDINARY_SCOPE_DENIED');
+    const r=this.#r;
+    const registered=Object.fromEntries([...registeredScopeFields,'directoryId','directoryGeneration','restoreEpoch','registrationSha256'].map(k=>[k,r[k as keyof RecoveryRuntimeRegistration]]));
+    return {...registered,tenantId:this.#durable.tenantId,fileIdentitySha256:this.#durable.fileIdentitySha256,...op};
+  }
+  /** R4 durable receipts only. Native effect/release remains independently gated.
+   * Lost response is UNKNOWN; never retry automatically or synthesize settlement. */
+  async reserveOrdinaryWriter(input:OrdinaryWriterOperation,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();const scope=this.#ordinaryScope(input);
+    const {value:v}=await this.#durable!.writer('RESERVE_ORDINARY_WRITER',{scope},signal);
+    fields(v,['status','reservationSha256','effectAuthorized']);
+    if(v.status!=='PENDING'||v.reservationSha256!==digest(scope)||v.effectAuthorized!==false)deny('ORDINARY_RESERVATION_DENIED');
+    signal?.throwIfAborted();
+    return Object.freeze({status:'PENDING' as const,reservationSha256:digest(scope),effectAuthorized:false as const});
+  }
+  async settleOrdinaryWriter(input:OrdinaryWriterOperation,settlement:OrdinaryWriterSettlement,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();const scope=this.#ordinaryScope(input),v=object(parse(json(settlement)));
+    fields(v,['reservationSha256','outcome','terminalEvidenceSha256']);
+    if(v.reservationSha256!==digest(scope)||!['APPLIED','NO_EFFECT'].includes(String(v.outcome))||!hex(v.terminalEvidenceSha256)||v.terminalEvidenceSha256==='0'.repeat(64))deny('ORDINARY_SETTLEMENT_DENIED');
+    const {value:x}=await this.#durable!.writer('SETTLE_ORDINARY_WRITER',{scope,...v},signal);
+    fields(x,['status','reservationSha256','effectAuthorized']);
+    if(x.status!=='SETTLED'||x.reservationSha256!==v.reservationSha256||x.effectAuthorized!==false)deny('ORDINARY_SETTLEMENT_DENIED');
+    signal?.throwIfAborted();
+    return Object.freeze({status:'SETTLED' as const,reservationSha256:digest(scope),effectAuthorized:false as const});
+  }
+  /** Explicit issuance attempt for isolated acceptance/audit only. This is a
+   * mutation, not readback: the server owns independent PG lock and durable
+   * one-use reservation. No cached inspectCommittedConsume result accepted.
+   * Do not wire to production or return signed ACK bytes to native callers. */
+  async requestCommittedAckForAudit(raw:Uint8Array,input:Transition,expected:EffectAck,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();if(!this.#durable)return deny('DURABLE_PROVIDER_REQUIRED');
+    const scope=this.#scope(raw),t=object(parse(json(input))),ack=object(parse(json(expected)));
+    fields(t,['kind','scope','leaseId','previous','next']);fields(ack,['domain','scope','leaseId','head','state','issuedMs','expiresMs']);
+    const prev=object(t.previous),next=object(t.next);fields(prev,['sequence','hash']);fields(next,['sequence','hash']);
+    if(t.kind!=='CONSUME'||!uuid(t.leaseId)||!same(t.scope,scope)||!sequence(prev.sequence)||!sequence(next.sequence)||!hex(prev.hash)||!hex(next.hash)||BigInt(next.sequence)!==BigInt(prev.sequence)+1n||next.hash!==digest(['nexowire.lifecycle.transition.v1',prev.sequence,prev.hash,next.sequence,['CONSUME',scope,t.leaseId]])||
+      ack.domain!=='nexowire.recovery.consume-ack.v1'||ack.state!=='CONSUMED'||!same(ack.scope,scope)||ack.leaseId!==t.leaseId||!same(ack.head,next))deny('ISSUANCE_CONSUME_SCOPE_DENIED');
+    const expiry=fresh(ack,scope.deadlineMs);
+    const {value:v}=await this.#durable.issuance('ISSUE_COMMITTED_ACK',{transition:t,ack},signal);
+    fields(v,['status','ack','issuanceSha256']);
+    if(v.status!=='ACK_ISSUED_ONCE'||!hex(v.issuanceSha256))deny('ISSUANCE_RECEIPT_DENIED');
+    const signed=verifiedEnvelope(v.ack,publicKey(this.#ackPublic));
+    if(!same(signed.value,ack))deny('ISSUANCE_ACK_DENIED');
+    this.#w.verifyAckSignature(Buffer.from(signed.envelope.payload,'base64url'),Buffer.from(signed.envelope.signature,'base64url'),this.#ackPublic.publicKeyPem,ack as unknown as EffectAck);
+    signal?.throwIfAborted();if(expiry<=Date.now())deny('ISSUANCE_ACK_EXPIRED');
+    return Object.freeze({status:'ACK_ISSUED_ONCE_AUDIT_ONLY' as const,issuanceSha256:v.issuanceSha256,effectAuthorized:false as const});
+  }
+  /** Observe the original committed CONSUME using a fresh service-owned PG
+   * transaction and the existing authenticated witness readback. This is
+   * status, not a reservation or signed consent. The future issuer must
+   * independently hold the common PG lock across its own durable reservation;
+   * this completed observation must never be used as a cached permit. */
+  async inspectCommittedConsume(pool:DispatchStorePool,raw:Uint8Array,input:Transition,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();
+    const scope=this.#scope(raw),t=object(parse(json(input)));
+    fields(t,['kind','scope','leaseId','previous','next']);
+    if(t.kind!=='CONSUME'||!uuid(t.leaseId)||!same(t.scope,scope))deny('ISSUANCE_CONSUME_SCOPE_DENIED');
+    const transition=t as unknown as Transition;
+    await createRecoveryCommitReadback(pool,this.#w).readback(transition);
+    signal?.throwIfAborted();if(scope.deadlineMs<=Date.now())deny('ISSUANCE_CONSUME_EXPIRED');
+    return Object.freeze({status:'COMMITTED_CONSUME_MATCHED_NO_ISSUANCE' as const,transitionSha256:digest(['nexowire.lifecycle.pending.v1',transition]),head:Object.freeze({...transition.next}),issuanceReserved:false as const,effectAuthorized:false as const});
+  }
+  /** Signature verification only; NOT native effect verification. The real
+   * remote signer must persist one-use issuance in the existing witness record
+   * before signing; never reissue after a lost reply. No signer route here. */
+  verifyAckForAudit(bytes:Uint8Array,signature:Uint8Array,publicKeyPem:string,expected:EffectAck){
+    if(!registeredScopeFields.every(k=>expected.scope[k]===this.#r[k])||expected.scope.signerSpkiSha256!==this.#issuerPin||!hex(expected.scope.envelopeSha256))deny('ACK_SCOPE_DENIED');this.#w.verifyAckSignature(bytes,signature,publicKeyPem,expected);return Object.freeze({status:'ACK_SIGNATURE_MATCHED_NOT_EFFECT_AUTHORIZATION' as const,effectAuthorized:false as const});
+  }
+  /** Validate existing three-listener configuration without opening pools or
+   * listeners. Do not replace existing provenance or transfer callbacks. */
+  assertComposition(c:ProtectedTransferServicesStartup){const r=this.#r,s=c.selection.authority.scope;
+    if(c.core.authorityId!==r.authorityId||c.transfer.authority.authorityId!==r.authorityId||c.transfer.server.authorityId!==r.authorityId||s.authorityId!==r.authorityId||s.deviceId!==r.deviceId||s.ownerId!==r.grantOwnerId||s.deviceEpoch!==r.deviceEpoch||s.sessionEpoch!==r.sessionEpoch||String(s.ownerEpoch)!==r.ownerEpoch||String(s.generation)!==r.generation||c.startupScope.ownerId!==r.grantOwnerId||c.startupScope.targetDeviceId!==r.deviceId||c.transfer.authority.recoveryWitness!==this.#w||c.selection.authority.legacyWitness!==this.#w||c.core.recoveryWitness!==this.#w)deny('COMPOSITION_SCOPE_DENIED');
+  }
+}
+/** Preparation only. Actual startup factory and all old checks remain intact.
+ * The provider persistence and native supervision gates are still external. */
+export async function prepareProtectedRecoveryRuntimeComposition(c:ProtectedTransferServicesStartup,provider:ProtectedRecoveryRuntimeAdmission,raw:Uint8Array,signal?:AbortSignal){
+  assertOutsideLegacyObserver();if(!(provider instanceof ProtectedRecoveryRuntimeAdmission))deny('PROVIDER_REQUIRED');provider.assertComposition(c);const custody=await provider.readAckCustody(raw,signal);provider.assertComposition(c);signal?.throwIfAborted();return Object.freeze({status:'PROVIDER_COMPOSITION_EVIDENCE_MATCHED' as const,custody,runtimeAuthorized:false as const,activationAuthorized:false as const,releaseAuthorized:false as const,effectAuthorized:false as const});
+}
