@@ -35,6 +35,8 @@ const registeredScopeFields=['authorityId','storeId','ownerAccountId','ownerEpoc
 export type RecoveryRuntimeRegistration=Readonly<Pick<Scope,typeof registeredScopeFields[number]>&{directoryId:string;directoryGeneration:string;restoreEpoch:string;registrationSha256:string;installationId:string;enrollmentId:string;grantOwnerId:string;deviceEpoch:string}>;
 export type PublicSigner=Readonly<{publicKeyPem:string;spkiSha256:string}>;
 export type RecoveryProviderEndpoint=Readonly<PublicSigner&{endpoint:string;caPem:string;clientCertificatePem:string;clientKeyPem:string;serverSpkiSha256:string;timeoutMs?:number}>;
+export type OrdinaryWriterOperation=Readonly<{writer:Writer;operationId:string;operationNonce:string;intentSha256:string;head:Head}>;
+export type OrdinaryWriterSettlement=Readonly<{reservationSha256:string;outcome:'APPLIED'|'NO_EFFECT';terminalEvidenceSha256:string}>;
 export interface RecoveryRuntimeProviderConfig {
   registration:RecoveryRuntimeRegistration;
   evidence:RecoveryBoundaryEvidenceConfig;
@@ -43,6 +45,8 @@ export interface RecoveryRuntimeProviderConfig {
   participants:Readonly<Record<Writer,RecoveryProviderEndpoint>>;
   ack:RecoveryProviderEndpoint;
   ackRegistration:Readonly<{serviceIdentity:string;registrationReceiptSha256:string;custodyReceiptSha256:string}>;
+  // Explicit independently enrolled configuration; never inferred from owner/device IDs.
+  durableOperations?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:RecoveryProviderEndpoint;issuance:RecoveryProviderEndpoint}>;
 }
 function publicKey(p:PublicSigner):KeyObject{
   if(!p||!hex(p.spkiSha256)||typeof p.publicKeyPem!=='string'||!/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/.test(p.publicKeyPem))return deny('PUBLIC_PIN_DENIED');
@@ -107,6 +111,8 @@ export class ProtectedRecoveryRuntimeAdmission {
   readonly #writers:Readonly<Record<Writer,ReturnType<typeof channel>>>;
   readonly #writerKeys:Readonly<Record<Writer,KeyObject>>;
   readonly #directoryKey:KeyObject;
+  readonly #ackPublic:PublicSigner;
+  readonly #durable?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:ReturnType<typeof channel>;issuance:ReturnType<typeof channel>}>;
   constructor(c:RecoveryRuntimeProviderConfig){
     const r=Object.freeze({...c.registration}),e=c.evidence,ack=Object.freeze({...c.ackRegistration});
     for(const k of [...registrationIds,'authorityId','storeId','ownerAccountId','deviceId','installationLineageId','resourceId','bootId','sessionEpoch'] as const)if(!uuid(r[k]))deny('REGISTRATION_DENIED');
@@ -119,6 +125,15 @@ export class ProtectedRecoveryRuntimeAdmission {
     const pins=[...reserved];for(const w of writers){const x=c.participants[w];if(x.spkiSha256!==e.participants[w]?.spkiSha256||(w==='OWNER_DIRECTORY'?x.spkiSha256!==reserved[0]:reserved.includes(x.spkiSha256)))deny('WRITER_PIN_DENIED');if(w!=='OWNER_DIRECTORY')pins.push(x.spkiSha256);keys[w]=publicKey(x);clients[w]=channel(x,'/v1/lifecycle/writer-evidence',proofDomain,r);}
     if([c.directory,c.ack,...writers.map(w=>c.participants[w])].some(x=>pins.includes(x.serverSpkiSha256)))deny('TLS_SIGNER_SEPARATION_DENIED');
     this.#r=r;this.#w=e.witness;this.#verifier=new ProtectedRecoveryBoundaryEvidence(e);this.#ackRegistration=ack;this.#writers=Object.freeze(clients);this.#writerKeys=Object.freeze(keys);this.#directoryKey=publicKey(c.directory);
+    this.#ackPublic=Object.freeze({publicKeyPem:c.ack.publicKeyPem,spkiSha256:c.ack.spkiSha256});
+    if(c.durableOperations!==undefined){
+      const d=c.durableOperations;
+      if(!uuid(d.tenantId)||!hex(d.fileIdentitySha256)||d.fileIdentitySha256==='0'.repeat(64)||
+        [d.writer,d.issuance].some(x=>x.spkiSha256!==e.restoreWitnessSpkiSha256||pins.includes(x.serverSpkiSha256)))deny('DURABLE_CONFIG_DENIED');
+      this.#durable=Object.freeze({tenantId:d.tenantId,fileIdentitySha256:d.fileIdentitySha256,
+        writer:channel(d.writer,'/v1/lifecycle/ordinary-writer','nexowire.lifecycle.ordinary-writer.provider.v1',r),
+        issuance:channel(d.issuance,'/v1/lifecycle/ack-issuance','nexowire.lifecycle.consume-ack-issuance.provider.v1',r)});
+    }
     this.#directory=channel(c.directory,'/v1/lifecycle/owner-directory',admissionDomain,r);this.#directoryProof=channel(c.directory,'/v1/lifecycle/owner-directory',proofDomain,r);this.#ack=channel(c.ack,'/v1/lifecycle/ack',admissionDomain,r);
   }
   #scope(raw:Uint8Array):Scope{
@@ -186,6 +201,56 @@ export class ProtectedRecoveryRuntimeAdmission {
     const s=history.transition.scope;if(s.authorityId!==r.authorityId||s.storeId!==r.storeId||s.deviceId!==r.deviceId||s.installationLineageId!==r.installationLineageId||s.resourceId!==r.resourceId||history.state!=='FROZEN'||signal?.aborted)deny('HISTORY_SCOPE_DENIED');
     const current=await this.#w.current();if(current.authorityId!==r.authorityId||current.storeId!==r.storeId||current.state!=='FROZEN'||!same(current.head,history.head)||current.transitionSha256!==digest(['nexowire.lifecycle.pending.v1',history.transition])||current.ownerAccountId!==r.ownerAccountId||current.ownerEpoch!==r.ownerEpoch||current.directoryHead!==r.directoryHead||current.expiresMs<=Date.now()||signal?.aborted)deny('HISTORY_CURRENT_OWNER_DIVERGED');
     return Object.freeze({status:'FROZEN_HISTORY_MATCHED_NO_MUTATION' as const,history,effectAuthorized:false as const});
+  }
+  #ordinaryScope(input:OrdinaryWriterOperation){
+    if(!this.#durable)return deny('DURABLE_PROVIDER_REQUIRED');
+    const op=object(parse(json(input)));fields(op,['writer','operationId','operationNonce','intentSha256','head']);
+    const head=object(op.head);fields(head,['sequence','hash']);
+    if(!writers.includes(op.writer as Writer)||!uuid(op.operationId)||!hex(op.operationNonce)||op.operationNonce==='0'.repeat(64)||!hex(op.intentSha256)||op.intentSha256==='0'.repeat(64)||!sequence(head.sequence)||!hex(head.hash))deny('ORDINARY_SCOPE_DENIED');
+    const r=this.#r;
+    const registered=Object.fromEntries([...registeredScopeFields,'directoryId','directoryGeneration','restoreEpoch','registrationSha256'].map(k=>[k,r[k as keyof RecoveryRuntimeRegistration]]));
+    return {...registered,tenantId:this.#durable.tenantId,fileIdentitySha256:this.#durable.fileIdentitySha256,...op};
+  }
+  /** R4 durable receipts only. Native effect/release remains independently gated.
+   * Lost response is UNKNOWN; never retry automatically or synthesize settlement. */
+  async reserveOrdinaryWriter(input:OrdinaryWriterOperation,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();const scope=this.#ordinaryScope(input);
+    const {value:v}=await this.#durable!.writer('RESERVE_ORDINARY_WRITER',{scope},signal);
+    fields(v,['status','reservationSha256','effectAuthorized']);
+    if(v.status!=='PENDING'||v.reservationSha256!==digest(scope)||v.effectAuthorized!==false)deny('ORDINARY_RESERVATION_DENIED');
+    signal?.throwIfAborted();
+    return Object.freeze({status:'PENDING' as const,reservationSha256:digest(scope),effectAuthorized:false as const});
+  }
+  async settleOrdinaryWriter(input:OrdinaryWriterOperation,settlement:OrdinaryWriterSettlement,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();const scope=this.#ordinaryScope(input),v=object(parse(json(settlement)));
+    fields(v,['reservationSha256','outcome','terminalEvidenceSha256']);
+    if(v.reservationSha256!==digest(scope)||!['APPLIED','NO_EFFECT'].includes(String(v.outcome))||!hex(v.terminalEvidenceSha256)||v.terminalEvidenceSha256==='0'.repeat(64))deny('ORDINARY_SETTLEMENT_DENIED');
+    const {value:x}=await this.#durable!.writer('SETTLE_ORDINARY_WRITER',{scope,...v},signal);
+    fields(x,['status','reservationSha256','effectAuthorized']);
+    if(x.status!=='SETTLED'||x.reservationSha256!==v.reservationSha256||x.effectAuthorized!==false)deny('ORDINARY_SETTLEMENT_DENIED');
+    signal?.throwIfAborted();
+    return Object.freeze({status:'SETTLED' as const,reservationSha256:digest(scope),effectAuthorized:false as const});
+  }
+  /** Explicit issuance attempt for isolated acceptance/audit only. This is a
+   * mutation, not readback: the server owns independent PG lock and durable
+   * one-use reservation. No cached inspectCommittedConsume result accepted.
+   * Do not wire to production or return signed ACK bytes to native callers. */
+  async requestCommittedAckForAudit(raw:Uint8Array,input:Transition,expected:EffectAck,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();if(!this.#durable)return deny('DURABLE_PROVIDER_REQUIRED');
+    const scope=this.#scope(raw),t=object(parse(json(input))),ack=object(parse(json(expected)));
+    fields(t,['kind','scope','leaseId','previous','next']);fields(ack,['domain','scope','leaseId','head','state','issuedMs','expiresMs']);
+    const prev=object(t.previous),next=object(t.next);fields(prev,['sequence','hash']);fields(next,['sequence','hash']);
+    if(t.kind!=='CONSUME'||!uuid(t.leaseId)||!same(t.scope,scope)||!sequence(prev.sequence)||!sequence(next.sequence)||!hex(prev.hash)||!hex(next.hash)||BigInt(next.sequence)!==BigInt(prev.sequence)+1n||next.hash!==digest(['nexowire.lifecycle.transition.v1',prev.sequence,prev.hash,next.sequence,['CONSUME',scope,t.leaseId]])||
+      ack.domain!=='nexowire.recovery.consume-ack.v1'||ack.state!=='CONSUMED'||!same(ack.scope,scope)||ack.leaseId!==t.leaseId||!same(ack.head,next))deny('ISSUANCE_CONSUME_SCOPE_DENIED');
+    const expiry=fresh(ack,scope.deadlineMs);
+    const {value:v}=await this.#durable.issuance('ISSUE_COMMITTED_ACK',{transition:t,ack},signal);
+    fields(v,['status','ack','issuanceSha256']);
+    if(v.status!=='ACK_ISSUED_ONCE'||!hex(v.issuanceSha256))deny('ISSUANCE_RECEIPT_DENIED');
+    const signed=verifiedEnvelope(v.ack,publicKey(this.#ackPublic));
+    if(!same(signed.value,ack))deny('ISSUANCE_ACK_DENIED');
+    this.#w.verifyAckSignature(Buffer.from(signed.envelope.payload,'base64url'),Buffer.from(signed.envelope.signature,'base64url'),this.#ackPublic.publicKeyPem,ack as unknown as EffectAck);
+    signal?.throwIfAborted();if(expiry<=Date.now())deny('ISSUANCE_ACK_EXPIRED');
+    return Object.freeze({status:'ACK_ISSUED_ONCE_AUDIT_ONLY' as const,issuanceSha256:v.issuanceSha256,effectAuthorized:false as const});
   }
   /** Observe the original committed CONSUME using a fresh service-owned PG
    * transaction and the existing authenticated witness readback. This is

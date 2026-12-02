@@ -1,0 +1,42 @@
+name: AI-02 R4 Atomic Issuance Integration
+on:
+  push:
+    branches:
+      - agent/nx-02-r4-atomic-issuance-20261202
+permissions:
+  contents: read
+jobs:
+  isolated-r4-pg:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: npm ci --ignore-scripts
+      - name: Exact R4 with actual issuer PostgreSQL lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          archive=test/ai02/fixtures/ai03-r4-exact.zip
+          echo "5aaf71c610a1d98026141068fa38bf3e25cd526db834aa6fd54c410a938ab140  $archive" | sha256sum -c -
+          unzip -q "$archive" -d "$work"
+          (cd "$work" && sha256sum -c R4-SHA256SUMS.txt)
+          python -m pip install -r "$work/requirements.txt" 'psycopg[binary]==3.2.10'
+          test "$(git hash-object src/security/recovery-provider-readback.ts)" = 0219487c675ad15bebad848f2ea94d663237a88b
+          PYTHONPATH="$work:$PWD/test/ai02" python test/ai02/r4-atomic-integration.py | tee "$RUNNER_TEMP/r4-pg.txt"
+          test "$(grep -c ' PASS$' "$RUNNER_TEMP/r4-pg.txt")" = 12
+          npm run typecheck
