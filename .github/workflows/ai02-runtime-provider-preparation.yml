@@ -30,7 +30,7 @@ jobs:
           test "$(git hash-object src/security/recovery-boundary-evidence.ts)" = f24b47baf3a7c0867ecd1aa98be893c0d9317155
           test "$(git hash-object src/security/recovery-legacy-admission.ts)" = 6b8b930cc6c5d82b5eedb9bbc0d0a9461783a1e2
           node --test test/ai02/recovery-provider-runtime-admission.test.cjs | tee "$RUNNER_TEMP/nx02-runtime-provider.tap"
-          grep -Fx '# pass 20' "$RUNNER_TEMP/nx02-runtime-provider.tap"
+          grep -Fx '# pass 24' "$RUNNER_TEMP/nx02-runtime-provider.tap"
           grep -Fx '# fail 0' "$RUNNER_TEMP/nx02-runtime-provider.tap"
           grep -Fx '# skipped 0' "$RUNNER_TEMP/nx02-runtime-provider.tap"
           npm run typecheck

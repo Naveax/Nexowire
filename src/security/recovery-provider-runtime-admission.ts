@@ -163,10 +163,17 @@ export class ProtectedRecoveryRuntimeAdmission {
       try{
         ac.signal.throwIfAborted();const [d,...ps]=await Promise.all([this.#directoryProof('READ_V3_DIRECTORY_PROOF',payload,ac.signal),...writers.map(writer=>this.#writers[writer]('READ_V3_WRITER_PROOF',{...payload,writer},ac.signal))]);ac.signal.throwIfAborted();
         const proof=(reply:typeof d,key:KeyObject,writer?:Writer):SignedRecoveryProof=>{const p=verifiedEnvelope(reply.value,key);const x=p.value;if(x.nonce!==challenge.nonce||x.requestSha256!==digest(challenge)||x.scopeSha256!==challenge.scopeSha256||x.authorityId!==s.authorityId||x.storeId!==s.storeId)deny('PROOF_BINDING_DENIED');fresh(x,Math.min(reply.expiresMs,s.deadlineMs));if(writer===undefined){const reg=this.#registrationValue();for(const k of ['directoryId','directoryGeneration','restoreEpoch','registrationSha256','installationId','enrollmentId'] as const)if(x[k]!==reg[k])deny('PROOF_REGISTRATION_DENIED');}else if(x.writer!==writer)deny('PROOF_WRITER_DENIED');return p.envelope;};
-        return {directory:proof(d,this.#directoryKey),participants:Object.freeze(ps.map((p,i)=>proof(p,this.#writerKeys[writers[i]!],writers[i]!)))};
+        const proofs={directory:proof(d,this.#directoryKey),participants:Object.freeze(ps.map((p,i)=>proof(p,this.#writerKeys[writers[i]!],writers[i]!)))};
+        if(admitted.expiresMs<=Date.now())deny('ADMISSION_EXPIRED');
+        ac.signal.throwIfAborted();return proofs;
       }finally{active.removeEventListener('abort',cancel);signal?.removeEventListener('abort',cancel);ac.abort();}
     });
-    signal?.throwIfAborted();return result;
+    signal?.throwIfAborted();
+    // Proof collection and the verifier's final witness read are asynchronous.
+    // A later fence must never extend the original independent admission.
+    const expiresMs=Math.min(result.expiresMs,admitted.expiresMs);
+    if(expiresMs<=Date.now())deny('ADMISSION_EXPIRED');
+    return Object.freeze({...result,expiresMs});
   }
   /** Historical status only on the SAME witness and caller-owned lock.
    * Original owner/boot/epoch may be historical, but resource and lineage
