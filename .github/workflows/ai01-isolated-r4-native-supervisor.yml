@@ -65,6 +65,9 @@ jobs:
             $fixtures=Join-Path $work 'fixtures.txt'
             $git=(Get-Command git.exe).Source
             $env:NX_NATIVE_FENCE_FIXTURE=$exe
+            $env:TEMP=$work
+            $env:TMP=$work
+            $env:TMPDIR=$work
             $env:PATH='C:\Program Files\Git\usr\bin;'+$env:PATH
             & python -c "import pathlib,subprocess,sys;[(pathlib.Path(p).write_bytes(subprocess.check_output([sys.argv[1],'cat-file','blob',b]))) for p,b in zip(sys.argv[2::2],sys.argv[3::2])]" $git $provider $pins['test/ai01/fixtures/r4-provider-exact.txt'] $fixtures $pins['test/ai01/fixtures/r4-fixtures-exact.txt']
             if($LASTEXITCODE -ne 0){throw 'GIT_READ_FAILED'}
