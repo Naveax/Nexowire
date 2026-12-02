@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {bindRecoveryEvidence,type RecoveryEvidenceBinding} from '../src/security/recovery-evidence-binding.js';
 import type {Head,Scope,WriterFence} from '../src/security/recovery-authority-contract.js';
 import type {RecoveryEvidenceChallenge} from '../src/security/recovery-boundary-evidence.js';
-import {reviewPreloginRecoveryCommitment,preloginNativeAssignmentInventorySha256,preloginNativeDrainObservationSha256,reviewPreloginNativeDrainBinding,type PreloginNativeDrainObservation,type PreloginNativeTaskBinding,type PreloginNativeAssignmentDrain} from '../src/security/windows-prelogin-native-drain-review.js';
+import {reviewPreloginRecoveryCommitment,preloginNativeAssignmentInventorySha256,preloginNativeDrainObservationSha256,reviewPreloginNativeDrainBinding,type PreloginNativeDrainObservation,type PreloginNativeTaskBinding,type PreloginNativeAssignmentDrain} from './ai01/windows-prelogin-native-drain-review.js';
 
 // Structural binding fixtures only; no signed provider or native drain is
 // simulated as production acceptance. The locked wrapper uses AI02's verifier.

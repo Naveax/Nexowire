@@ -3,10 +3,10 @@
 // transition or activation. Native observer inputs are not trusted merely
 // because this module can parse them.
 import {createHash} from 'node:crypto';
-import {bindRecoveryEvidence,type RecoveryEvidenceBinding} from './recovery-evidence-binding.js';
-import type {DispatchStoreConnection} from '../agent/postgres-broker-dispatch-authority.js';
-import type {Head,Scope,WriterFence} from './recovery-authority-contract.js';
-import type {ProtectedRecoveryBoundaryEvidence,RecoveryEvidenceChallenge,AuthenticatedBoundaryEvidence} from './recovery-boundary-evidence.js';
+import {bindRecoveryEvidence,type RecoveryEvidenceBinding} from '../../src/security/recovery-evidence-binding.js';
+import type {DispatchStoreConnection} from '../../src/agent/postgres-broker-dispatch-authority.js';
+import type {Head,Scope,WriterFence} from '../../src/security/recovery-authority-contract.js';
+import type {ProtectedRecoveryBoundaryEvidence,RecoveryEvidenceChallenge,AuthenticatedBoundaryEvidence} from '../../src/security/recovery-boundary-evidence.js';
 
 export type PreloginNativeTaskBinding=Readonly<{
   taskName:'Nexowire Prelogin Agent';
@@ -169,7 +169,7 @@ export async function reviewPreloginNativeDrainLocked(
   // Require the actual protected verifier implementation, not a caller
   // object's verifyLocked-shaped method. In-process protected service trust
   // remains required; this is not a sandbox against hostile JavaScript.
-  const {ProtectedRecoveryBoundaryEvidence:Verifier}=await import('./recovery-boundary-evidence.js');
+  const {ProtectedRecoveryBoundaryEvidence:Verifier}=await import('../../src/security/recovery-boundary-evidence.js');
   if(!(boundary instanceof Verifier))deny('PROVIDER_UNAVAILABLE');
   let captured:Readonly<{challenge:RecoveryEvidenceChallenge;observation:PreloginNativeDrainObservation}>|undefined;
   const fence=await Verifier.prototype.verifyLocked.call(boundary,db,frozenScope,frozenHead,async(challenge,signal)=>{
