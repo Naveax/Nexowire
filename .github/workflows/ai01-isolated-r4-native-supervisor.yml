@@ -31,9 +31,9 @@ jobs:
           $pins=@{
             'native/windows-scheduled-v6-custody.c'='a4941f6b4b0c9dfdb331230a6c8b03c2323e00a9'
             'native/windows-scheduled-v6-writer-fence.h'='fdd21c1e40fd646be38f0a82b928291701e9d883'
-            'native/windows-ordinary-writer-fence-session.h'='5f3ee7fbac8f124ee5cb13cd64a76858a5bd3210'
-            'test/fixtures/windows-ordinary-writer-session-native.c'='38cc60d28d83d05a67485e7ea5c23e8b8de5e97a'
-            'test/ai01/r4-native-supervisor.py'='47f124312f81774480d94103fd8f83d28ad6c2bd'
+            'native/windows-ordinary-writer-fence-session.h'='61da28f12166ca0cd5f8244717f9ec1648036d35'
+            'test/fixtures/windows-ordinary-writer-session-native.c'='3351765d20feac35eea738ac606b76f6624f8a46'
+            'test/ai01/r4-native-supervisor.py'='dfcd80f7f0d39a573c3b157e1894e0b601de7eb0'
             'test/ai01/r4-source-extract.py'='193051b88b7faaa29c12d76e2553408281daf093'
             'test/ai01/fixtures/r4-provider-exact.txt'='fa6b591206b49708d4ad19e697434ad1d74a6d14'
             'test/ai01/fixtures/r4-fixtures-exact.txt'='81fa9b40408f1d29f1fa340be1589e0508819766'
@@ -74,7 +74,7 @@ jobs:
             & python test/ai01/r4-source-extract.py $work $provider $fixtures
             if($LASTEXITCODE -ne 0){throw 'R4_EXACT_FAILED'}
             Copy-Item -LiteralPath 'test/ai01/r4-native-supervisor.py' -Destination (Join-Path $work 'native_supervisor.py')
-            & python (Join-Path $work 'native_supervisor.py') --freshness-only
+            & python (Join-Path $work 'native_supervisor.py')
             if($LASTEXITCODE -ne 0){throw 'R4_NATIVE_TEST_FAILED'}
           }finally{
             Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop

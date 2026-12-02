@@ -46,24 +46,34 @@ int wmain(int argc,wchar_t **argv){
   NX_ORDINARY_SESSION session={0};
   if(!nx_ordinary_begin(&session,argv[2],sha,&id,&b))return 8;
   reply("HELD");
-  wchar_t line[256],op[32],scope[65],nonce[65],intent[65],extra[2];
-  while(fgetws(line,256,stdin)){
+  wchar_t line[352],op[32],scope[65],nonce[65],intent[65],outcome[16],evidence[65],extra[2];
+  while(fgetws(line,352,stdin)){
     if(!wcscmp(line,L"CLOSE\n")){
       BOOL settled=session.phase==NX_ORDINARY_SETTLED;
       nx_ordinary_close(&session);
       reply(settled?"OS_CLOSED_SETTLED_STATUS_ONLY":"OS_CLOSED_UNKNOWN");
       return 0;
     }
-    if(swscanf_s(line,L"%31ls %64ls %64ls %64ls %1ls",op,(unsigned)32,scope,(unsigned)65,nonce,(unsigned)65,intent,(unsigned)65,extra,(unsigned)2)!=4){
+    int fields=swscanf_s(line,L"%31ls %64ls %64ls %64ls %15ls %64ls %1ls",op,(unsigned)32,
+      scope,(unsigned)65,nonce,(unsigned)65,intent,(unsigned)65,outcome,(unsigned)16,evidence,(unsigned)65,extra,(unsigned)2);
+    if((fields!=4&&fields!=6)||!wcschr(line,L'\n')){
       nx_ordinary_close(&session);reply("DENIED_UNKNOWN");return 9;
     }
-    NX_ORDINARY_BINDING check={0};BOOL ok=binding(scope,nonce,intent,&check);
+    NX_ORDINARY_BINDING check={0};NX_ORDINARY_TERMINAL term={0};
+    BOOL ok=binding(scope,nonce,intent,&check);
+    if(fields==6){
+      if(!wcscmp(outcome,L"NO_EFFECT"))term.outcome=NX_ORDINARY_NO_EFFECT;
+      else if(!wcscmp(outcome,L"APPLIED"))term.outcome=NX_ORDINARY_APPLIED;
+      else ok=FALSE;
+      ok=ok&&decode(evidence,term.evidence,32);
+    }
     if(ok){
-      if(!wcscmp(op,L"CHECK"))ok=nx_ordinary_match(&session,&check);
-      else if(!wcscmp(op,L"RESERVE_SENT"))ok=nx_ordinary_sent(&session,&check,FALSE);
-      else if(!wcscmp(op,L"RESERVE_STATUS"))ok=nx_ordinary_observed(&session,&check,FALSE);
-      else if(!wcscmp(op,L"SETTLE_SENT"))ok=nx_ordinary_sent(&session,&check,TRUE);
-      else if(!wcscmp(op,L"SETTLE_STATUS"))ok=nx_ordinary_observed(&session,&check,TRUE);
+      if(fields==4&&!wcscmp(op,L"CHECK"))ok=nx_ordinary_match(&session,&check);
+      else if(fields==4&&!wcscmp(op,L"RESERVE_SENT"))ok=nx_ordinary_sent(&session,&check,NULL);
+      else if(fields==4&&!wcscmp(op,L"RESERVE_STATUS"))ok=nx_ordinary_observed(&session,&check,NULL);
+      else if(fields==6&&!wcscmp(op,L"SETTLE_SENT"))ok=nx_ordinary_sent(&session,&check,&term);
+      else if(fields==6&&!wcscmp(op,L"SETTLE_STATUS"))ok=nx_ordinary_observed(&session,&check,&term);
+      else if(fields==6&&!wcscmp(op,L"CHECK_TERMINAL"))ok=nx_ordinary_terminal_match(&session,&check,&term);
       else ok=FALSE;
     }
     if(!ok){nx_ordinary_close(&session);reply("DENIED_UNKNOWN");return 10;}

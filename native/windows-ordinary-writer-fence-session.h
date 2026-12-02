@@ -12,9 +12,17 @@ typedef enum NX_ORDINARY_PHASE {
 typedef struct NX_ORDINARY_BINDING {
   BYTE scope[32],operation_nonce[32],intent[32];
 } NX_ORDINARY_BINDING;
+typedef enum NX_ORDINARY_OUTCOME {
+  NX_ORDINARY_NO_EFFECT=1,NX_ORDINARY_APPLIED=2
+} NX_ORDINARY_OUTCOME;
+typedef struct NX_ORDINARY_TERMINAL {
+  NX_ORDINARY_OUTCOME outcome;
+  BYTE evidence[32];
+} NX_ORDINARY_TERMINAL;
 typedef struct NX_ORDINARY_SESSION {
   NX_LOCAL_WRITER_FENCE fence;
   NX_ORDINARY_BINDING binding;
+  NX_ORDINARY_TERMINAL terminal;
   NX_ORDINARY_PHASE phase;
 } NX_ORDINARY_SESSION;
 
@@ -35,24 +43,43 @@ static BOOL nx_ordinary_match(NX_ORDINARY_SESSION *s,const NX_ORDINARY_BINDING *
   }
   return TRUE;
 }
-/* Call BEFORE sending any potentially mutating RPC. A failed result may
- * not be reclassified NO_EFFECT just because no reply arrived. */
-static BOOL nx_ordinary_sent(NX_ORDINARY_SESSION *s,const NX_ORDINARY_BINDING *b,BOOL settlement){
-  if(!nx_ordinary_match(s,b))return FALSE;
-  if(s->phase!=(settlement?NX_ORDINARY_PENDING:NX_ORDINARY_HELD)){
-    s->phase=NX_ORDINARY_UNKNOWN;return FALSE;
-  }
-  s->phase=settlement?NX_ORDINARY_SETTLE_SENT:NX_ORDINARY_RESERVE_SENT;return TRUE;
+static BOOL nx_ordinary_terminal_valid(const NX_ORDINARY_TERMINAL *t){
+  return t&&(t->outcome==NX_ORDINARY_NO_EFFECT||t->outcome==NX_ORDINARY_APPLIED)&&nx_ordinary_nonzero(t->evidence);
 }
-/* Local bookkeeping ONLY, after the external protected verifier checks
- * exact signature, nonce, scope, receipt, freshness and terminal evidence.
- * Neither phase is a positive production effect grant. */
-static BOOL nx_ordinary_observed(NX_ORDINARY_SESSION *s,const NX_ORDINARY_BINDING *b,BOOL settlement){
+/* Native binding is supplementary to independent terminal proof verification.
+ * The bytes and outcome cannot change between submission and readback. */
+static BOOL nx_ordinary_terminal_match(NX_ORDINARY_SESSION *s,const NX_ORDINARY_BINDING *b,
+    const NX_ORDINARY_TERMINAL *t){
   if(!nx_ordinary_match(s,b))return FALSE;
-  if(s->phase!=(settlement?NX_ORDINARY_SETTLE_SENT:NX_ORDINARY_RESERVE_SENT)){
+  if((s->phase!=NX_ORDINARY_SETTLE_SENT&&s->phase!=NX_ORDINARY_SETTLED)||
+     !nx_ordinary_terminal_valid(t)||s->terminal.outcome!=t->outcome||
+     memcmp(s->terminal.evidence,t->evidence,32)){
     s->phase=NX_ORDINARY_UNKNOWN;return FALSE;
   }
-  s->phase=settlement?NX_ORDINARY_SETTLED:NX_ORDINARY_PENDING;return TRUE;
+  return TRUE;
+}
+/* Call BEFORE sending any potentially mutating RPC. Terminal evidence must
+ * already have been independently verified; native comparison alone is
+ * never evidence that APPLIED/NO_EFFECT actually occurred. */
+static BOOL nx_ordinary_sent(NX_ORDINARY_SESSION *s,const NX_ORDINARY_BINDING *b,
+    const NX_ORDINARY_TERMINAL *t){
+  if(!nx_ordinary_match(s,b))return FALSE;
+  if(s->phase!=(t?NX_ORDINARY_PENDING:NX_ORDINARY_HELD)||
+     (t&&!nx_ordinary_terminal_valid(t))){
+    s->phase=NX_ORDINARY_UNKNOWN;return FALSE;
+  }
+  if(t)s->terminal=*t;
+  s->phase=t?NX_ORDINARY_SETTLE_SENT:NX_ORDINARY_RESERVE_SENT;return TRUE;
+}
+/* Local bookkeeping ONLY after authenticated R4 exact reply verification.
+ * No positive effect grant or lease release. */
+static BOOL nx_ordinary_observed(NX_ORDINARY_SESSION *s,const NX_ORDINARY_BINDING *b,
+    const NX_ORDINARY_TERMINAL *t){
+  if(t?!nx_ordinary_terminal_match(s,b,t):!nx_ordinary_match(s,b))return FALSE;
+  if(s->phase!=(t?NX_ORDINARY_SETTLE_SENT:NX_ORDINARY_RESERVE_SENT)){
+    s->phase=NX_ORDINARY_UNKNOWN;return FALSE;
+  }
+  s->phase=t?NX_ORDINARY_SETTLED:NX_ORDINARY_PENDING;return TRUE;
 }
 /* Native handle cleanup is NOT settlement or external thaw. Do not reset
  * this context to EMPTY. After ambiguous transport, even a new process

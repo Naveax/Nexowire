@@ -24,8 +24,9 @@ class Native:
         self.reader=threading.Thread(target=lambda:[self.q.put(x.rstrip('\r\n')) for x in self.p.stdout],daemon=True);self.reader.start()
         if self.q.get(timeout=5)!='HELD':raise AssertionError('native acquisition failed')
         self.phase='HELD'
-    def command(self,op):
-        self.p.stdin.write(op+' '+' '.join(self.key)+'\n');self.p.stdin.flush()
+    def command(self,op,terminal=None):
+        fields=self.key if terminal is None else (*self.key,terminal['outcome'],terminal['terminalEvidenceSha256'])
+        self.p.stdin.write(op+' '+' '.join(fields)+'\n');self.p.stdin.flush()
         assert self.q.get(timeout=4)=='MATCHED_STATUS_ONLY',op
     def check(self,v):
         need(self.p.poll() is None and self.v==v and self.key==(dh(v),v['operationNonce'],v['intentSha256']))
@@ -70,14 +71,16 @@ class NativeR4(DurableTests):
                     # No fixture effect entrypoint exists. Independently compare
                     # exact terminal observation bytes, not caller-supplied hash.
                     need(outer.terminal is not None and outer.terminal['scopeSha256']==dh(v) and p['outcome']=='NO_EFFECT' and p['reservationSha256']==dh(v) and p['terminalEvidenceSha256']==dh(outer.terminal))
+                    outer.native.command('CHECK_TERMINAL',p)
                     base.update(reservationSha256=p['reservationSha256'],outcome=p['outcome'],terminalEvidenceSha256=p['terminalEvidenceSha256'])
                 e.ordinary_writer_evidence=outer.env(base,outer.writerkeys[v['writer']])
-                self.active=v
+                self.active=v;self.terminal_packet=p if act=='SETTLE_ORDINARY_WRITER' else None
                 try:yield e
-                finally:self.active=None
+                finally:self.active=None;self.terminal_packet=None
             def sign(self,raw):
                 need(self.active is not None)
                 outer.native.check(self.active)
+                if self.terminal_packet is not None:outer.native.command('CHECK_TERMINAL',self.terminal_packet)
                 # Independent process verifies the actual exclusive byte lock
                 # remains held when R4 signs its post-commit reply.
                 need(outer.compete()==2)
@@ -155,11 +158,12 @@ class NativeR4(DurableTests):
         # Fixture has no application or effect entrypoint. Only exact
         # NO_EFFECT observations may be signed; no positive production grant.
         self.terminal={'domain':'nexowire.lab.native-no-effect.v1','scopeSha256':dh(v),'operationNonce':v['operationNonce'],'intentSha256':v['intentSha256'],'fileIdentitySha256':v['fileIdentitySha256'],'outcome':'NO_EFFECT','effectAuthorized':False}
-        self.native.command('SETTLE_SENT');self.native.phase='SETTLE_SENT'
-        return {'scope':v,'reservationSha256':dh(v),'outcome':'NO_EFFECT','terminalEvidenceSha256':dh(self.terminal)}
+        packet={'scope':v,'reservationSha256':dh(v),'outcome':'NO_EFFECT','terminalEvidenceSha256':dh(self.terminal)}
+        self.native.command('SETTLE_SENT',packet);self.native.phase='SETTLE_SENT'
+        return packet
     def settle(self,p,lose=False):
         r=self.rpc('SETTLE_ORDINARY_WRITER',p,lose=lose)
-        if r is not None:self.native.command('SETTLE_STATUS');self.native.phase='SETTLED'
+        if r is not None:self.native.command('SETTLE_STATUS',p);self.native.phase='SETTLED'
         return r
     def test_native_all_six_writer_reserve_settle(self):
         for role in ROLES:
@@ -209,6 +213,22 @@ class NativeR4(DurableTests):
     def test_native_foreign_nonce(self):self.negative_terminal('foreign_nonce')
     def test_native_foreign_intent(self):self.negative_terminal('foreign_intent')
 
+    def test_native_terminal_digest_cannot_change_in_held_session(self):
+        v=self.scope('MANUAL');self.open_native(v);self.reserve(v)
+        packet=self.terminal_request(v)
+        # Send a conflicting terminal digest to the same actual held context.
+        # No provider settlement request is sent after the local denial.
+        line='CHECK_TERMINAL '+' '.join((*self.native.key,packet['outcome'],h('substitute terminal')))+'\n'
+        self.native.p.stdin.write(line);self.native.p.stdin.flush()
+        self.assertEqual(self.native.q.get(timeout=4),'DENIED_UNKNOWN')
+        self.assertEqual(self.native.p.wait(timeout=5),10)
+        self.native.cleanup();self.native=None
+        self.assertEqual(self.compete(),0)
+        self.assertEqual(read(self.j)[2]['ordinaryWriter']['scope'],v)
+        self.assertEqual(read(self.j)[2]['ordinaryWriter']['status'],'PENDING')
+        self.assertEqual(self.signed,1)
+        print('NX_R4_CASE held_terminal_digest_substitution_denied PASS',flush=True)
+
     def cancelled_or_timed_out_after_commit(self,cancel):
         v=self.scope('SCHEDULER_FORWARD');self.open_native(v)
         self.native.command('RESERVE_SENT');self.native.phase='RESERVE_SENT'
@@ -252,7 +272,7 @@ class NativeR4(DurableTests):
 
 if __name__=='__main__':
     import sys
-    prefix='test_freshness_' if '--freshness-only' in sys.argv else 'test_native_'
-    names=[n for n in NativeR4.__dict__ if n.startswith(prefix)]
+    prefixes=('test_freshness_',) if '--freshness-only' in sys.argv else ('test_native_','test_freshness_')
+    names=[n for n in NativeR4.__dict__ if n.startswith(prefixes)]
     result=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(NativeR4(n) for n in names))
     raise SystemExit(not result.wasSuccessful())
