@@ -1,0 +1,44 @@
+name: AI-07 R4 Pending Runtime Negative Acceptance
+on:
+  push:
+    branches:
+      - agent/nx-07-r4-pending-runtime-acceptance-20261202
+permissions:
+  contents: read
+jobs:
+  r4-readback-real-pg:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: npm ci --ignore-scripts
+      - run: python3 -m pip install cryptography==46.0.4
+      - name: Exact R4 custody and unchanged accepted client
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse HEAD
+          test "$(git hash-object test/ai07/transfer-pending-job-provider-review.cjs)" = 7876249525944e3b46cc25d48695fc99674f2a54
+          test "$(git hash-object test/ai02/legacy-terminal-provider-review.cjs)" = 73ca57c1062d0cf49fad235dd9c8884a38763524
+          test "$(git hash-object test/ai02/legacy-terminal-cas-orchestration-review.cjs)" = 86faa062b1cc577f8766b70f8cfe545c8c74aeac
+          test "$(git hash-object sql/transfer-pending-job-reconciliation-review.sql)" = 1918c2d98f5b55d00140451fd946ae281580ed42
+          cd test/ai07/fixtures/ai03-r4-exact
+          sha256sum -c SHA256SUMS.txt
+      - name: Real PostgreSQL lock and exact R4 persisted readback denial
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          node --import tsx test/ai07/r4-pending-runtime-integration.cjs | tee "$RUNNER_TEMP/r4-pending-runtime.log"
+          grep -Fx 'R4_REAL_PG_CLIENT_NEGATIVE 3 PASS; actual R4 readback only; R5 mutation/lost-COMMIT/witness-ahead NOT_RUN' "$RUNNER_TEMP/r4-pending-runtime.log"
