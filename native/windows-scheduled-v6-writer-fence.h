@@ -54,4 +54,17 @@ done:
   if(!ok)nx_v6_close_local_writer_fence(&f);
   return ok;
 }
+/* The production supervisor must use the independently enrolled volume and
+ * file ID, not just a mutable name with identical bytes. */
+static BOOL nx_v6_try_enrolled_local_writer_fence(const wchar_t *p,const BYTE expected[32],
+    const FILE_ID_INFO *identity,NX_LOCAL_WRITER_FENCE *out){
+  if(!identity||!out||out->locked||out->held.file)return FALSE;
+  if(!nx_v6_try_local_writer_fence(p,expected,out))return FALSE;
+  if(out->held.id.VolumeSerialNumber!=identity->VolumeSerialNumber||
+     memcmp(out->held.id.FileId.Identifier,identity->FileId.Identifier,16)){
+    nx_v6_close_local_writer_fence(out);
+    return FALSE;
+  }
+  return TRUE;
+}
 #endif

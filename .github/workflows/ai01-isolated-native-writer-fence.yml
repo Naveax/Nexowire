@@ -1,0 +1,63 @@
+name: AI-01 isolated native writer fence acceptance
+on:
+  push:
+    branches: ['agent/nx-01-native-writer-fence-acceptance-20261202']
+permissions:
+  contents: read
+concurrency:
+  group: ai01-writer-fence-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  local-native-fence:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Compile and execute only disposable NTFS fixture
+        shell: powershell
+        env:
+          EXPECTED_HEAD: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse HEAD).Trim() -cne $env:EXPECTED_HEAD){throw 'HEAD_MISMATCH'}
+          $pins=@{
+            'native/windows-scheduled-v6-custody.c'='a4941f6b4b0c9dfdb331230a6c8b03c2323e00a9'
+            'native/windows-scheduled-v6-writer-fence.h'='fdd21c1e40fd646be38f0a82b928291701e9d883'
+            'test/fixtures/windows-scheduled-v6-writer-fence-native.c'='0882f05555ce74da5c763d10b11e9c053d834e74'
+          }
+          foreach($p in $pins.Keys){
+            if((git hash-object $p).Trim() -cne $pins[$p]){throw "BLOB_MISMATCH $p"}
+            Write-Host "$p $($pins[$p]) $((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash)"
+          }
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(-not $vs){throw 'MSVC_NOT_FOUND'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $work=Join-Path $env:RUNNER_TEMP ('nx-writer-fence-'+[guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $work | Out-Null
+          try{
+            $source=(Resolve-Path 'test/fixtures/windows-scheduled-v6-writer-fence-native.c').Path
+            $exe=Join-Path $work 'fixture.exe'
+            $obj=Join-Path $work 'fixture.obj'
+            $cmd='"'+$vc+'" >nul && cl.exe /nologo /W4 /WX /O2 /utf-8 /Fo:"'+$obj+'" /Fe:"'+$exe+'" "'+$source+'" bcrypt.lib'
+            & cmd.exe /d /s /c ('"'+$cmd+'"')
+            if($LASTEXITCODE -ne 0){throw 'NATIVE_BUILD_FAILED'}
+            Write-Host "NX_FENCE_BUILD_PASS $((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash)"
+            $descriptor=Join-Path $work 'descriptor.bin'
+            [IO.File]::WriteAllBytes($descriptor,[Text.Encoding]::ASCII.GetBytes('disposable fixture only'))
+            $sha=(Get-FileHash -LiteralPath $descriptor -Algorithm SHA256).Hash.ToLowerInvariant()
+            $output=@(& $exe $descriptor $sha)
+            $exit=$LASTEXITCODE
+            $output|ForEach-Object {Write-Host $_}
+            if($exit -ne 0){throw "NATIVE_RUNTIME_FAILED $exit"}
+            $expected=@('wrong_enrolled_file_id_denied','exact_enrolled_file_id_held','raw_lock_violation_same_and_cross_process','normal_close_reacquisition','abrupt_exit_os_lock_released_no_authority_inferred')
+            $actual=@($output|Where-Object {$_ -match '^NX_FENCE_CASE '}|ForEach-Object {$_ -replace '^NX_FENCE_CASE (.+) PASS$','$1'})
+            if($actual.Count -ne $expected.Count -or (Compare-Object $expected $actual)){throw 'CASE_INVENTORY_MISMATCH'}
+            if(@($output|Where-Object {$_ -ceq 'NX_LOCAL_WRITER_FENCE_FIXTURE PASS local_exclusion_only=true production_authorized=false'}).Count -ne 1){throw 'FIXTURE_RECEIPT_MISSING'}
+          }finally{
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+            Write-Host 'NX_FENCE_CLEANUP_PASS'
+          }
