@@ -1,0 +1,29 @@
+name: AI-05 Native Installer Isolated Build
+on:
+  push:
+    branches: ['agent/nx-05-native-installer-20261202']
+permissions:
+  contents: read
+jobs:
+  native:
+    if: github.repository == 'Naveax/Nexowire' && github.ref == 'refs/heads/agent/nx-05-native-installer-20261202'
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact source native build and disposable fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'EXACT_HEAD_MISMATCH' }
+          $exe=Join-Path $env:RUNNER_TEMP 'Nexowire-Native-Installer.exe'
+          & ./scripts/build-windows-native-installer.ps1 -OutputPath $exe
+          & ./test/fixtures/windows-native-installer-review.ps1 -Installer $exe
+          node --test test/ai05/native-installer-release-review.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
