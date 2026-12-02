@@ -38,7 +38,11 @@ class IssuerPgGuard:
                     row=db.execute('SELECT helper_selection.lock_exact_consume_for_ack(%s::jsonb,%s::uuid,%s::bigint,%s::text)',args).fetchone()[0]
                     need(row=={'leaseId':t['leaseId'],'state':'ACTIVE','scope':t['scope'],'head':t['next']})
                     pid,xid=db.execute('SELECT pg_backend_pid(),pg_current_xact_id()::text').fetchone()
-                    return {'row':row,'pid':pid,'xid':xid,'consumeSha256':digest,'requestSha256':dh(q),'nonce':q['nonce']}
+                    # SQL_ASCII libpq may return text columns as bytes.
+                    # Keep exact XID decimal text; never coerce through float.
+                    if isinstance(xid,bytes):xid=xid.decode('ascii','strict')
+                    need(type(pid) is int and pid>0 and isinstance(xid,str) and xid.isascii() and xid.isdecimal())
+                    return {'row':row,'pid':str(pid),'xid':xid,'consumeSha256':digest,'requestSha256':dh(q),'nonce':q['nonce']}
                 v=observe();token=_current.set(v)
                 try:
                     # The actual R4 service acquires SQLite/external CAS here;
