@@ -1,0 +1,36 @@
+name: AI-02 Runtime Provider Preparation
+on:
+  push:
+    branches:
+      - agent/nx-02-runtime-provider-preparation-20261202
+permissions:
+  contents: read
+jobs:
+  isolated-runtime-provider:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - name: Exact new runtime provider tests and typecheck
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git rev-parse HEAD
+          test "$(git hash-object src/security/recovery-provider-readback.ts)" = 0219487c675ad15bebad848f2ea94d663237a88b
+          test "$(git hash-object src/security/recovery-boundary-evidence.ts)" = f24b47baf3a7c0867ecd1aa98be893c0d9317155
+          test "$(git hash-object src/security/recovery-legacy-admission.ts)" = 6b8b930cc6c5d82b5eedb9bbc0d0a9461783a1e2
+          node --test test/ai02/recovery-provider-runtime-admission.test.cjs | tee "$RUNNER_TEMP/nx02-runtime-provider.tap"
+          grep -Fx '# pass 20' "$RUNNER_TEMP/nx02-runtime-provider.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx02-runtime-provider.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx02-runtime-provider.tap"
+          npm run typecheck
