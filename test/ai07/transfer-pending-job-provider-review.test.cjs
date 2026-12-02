@@ -98,11 +98,13 @@ async function fixture(t,mode={}){
     if(mode.badDecision)result.decision='TERMINAL_STATUS_ONLY';
    }else if(action==='READ_PENDING_JOB_FENCE'){
     key=v.writer;const pl=clone(plan);if(mode.badOffset)pl.offset++;if(mode.badPublication)pl.finalReceipt={...pl.finalReceipt,proof:'A'.repeat(86)};if(mode.disagree&&key==='TRANSFER_TARGET')pl.offset++;
-    result={challengeSha256:digest(v.challenge),writer:v.writer,deviceId:v.deviceId,permanentlyFenced:mode.noFence!==v.writer,intentSha256:c0.intent_hash,offset:p.offset,length:p.length,sha256:p.sha256,beforeSha256:beforeHash,afterSha256:mode.changedNoEffect?hex(0):afterHash,noWriteOrPublication:outcome==='NO_EFFECT',plan:pl,nativeReceipt:mode.missingNative?null:nativeReceipt(pl),archivedCommit:originalArchive,expiresMs:Date.now()+3000};
+    const evidence={plan:pl,nativeReceipt:mode.missingNative?null:nativeReceipt(pl),archivedCommit:originalArchive};
+    result={challengeSha256:digest(v.challenge),writer:v.writer,deviceId:v.deviceId,permanentlyFenced:mode.noFence!==v.writer,intentSha256:c0.intent_hash,offset:p.offset,length:p.length,sha256:p.sha256,beforeSha256:beforeHash,afterSha256:mode.changedNoEffect?hex(0):afterHash,noWriteOrPublication:outcome==='NO_EFFECT',planSha256:digest(pl),nativeReceiptSha256:digest(evidence.nativeReceipt),archivedCommitSha256:digest(originalArchive),evidence:key==='TRANSFER_TARGET'||mode.sourceCarriesEvidence?evidence:null,expiresMs:Date.now()+3000};
+    if(mode.tamperedEvidence&&key==='TRANSFER_TARGET')result.evidence={...evidence,plan:{...pl,offset:pl.offset+1}};
     if(mode.wrongDevice===v.writer)result.deviceId=randomUUID();
    }else if(action==='PREPARE_FROZEN_PENDING_JOB'){
     assert.equal(pending,undefined);assert.equal(v.originalJob,record.job);assert.equal(v.originalClaim,record.claim);assert.equal(v.transition.nextHash,jobSuccessor(v.transition));assert.equal(v.transition.evidenceSha256,digest(v.proofs));
-    pending=clone(v.transition);history={transition:pending,originalJob:v.originalJob,originalClaim:v.originalClaim,plan:v.plan,challenge:v.challenge,proofs:v.proofs};result=receipt(pending,'FROZEN_PENDING');if(mode.lostPrepare){req.socket.destroy();return;}
+    pending=clone(v.transition);history={transition:pending,originalJob:v.originalJob,originalClaim:v.originalClaim,challenge:v.challenge,proofs:v.proofs};result=receipt(pending,'FROZEN_PENDING');if(mode.lostPrepare){req.socket.destroy();return;}
    }else if(action==='APPEND_FROZEN_PENDING_JOB'){
     assert.deepEqual(v.transition,pending);appended=clone(pending);head=next(appended);result=receipt(appended,'FROZEN_APPENDED');if(mode.lostAppend){req.socket.destroy();return;}
    }else if(action==='FREEZE_PENDING_JOB_UNKNOWN'){
@@ -110,6 +112,7 @@ async function fixture(t,mode={}){
    }else if(action==='READ_FROZEN_PENDING_JOB_HISTORY'){
     assert.ok(appended);result={...clone(history),snapshot:snapshot(),receipt:receipt(appended,'FROZEN_APPENDED')};
     if(mode.badHistory)result.originalJob=result.originalJob.replace('"confirmed_offset":0','"confirmed_offset":1');
+    if(mode.oversizedHistory)result.padding='x'.repeat(33000);
    }else throw Error('unexpected provider action '+action);
    const body={domain:q.domain,action,authorityId,storeId,nonce:q.nonce,requestSha256:sha(raw),issuedMs:Date.now(),expiresMs:Date.now()+4500,result};
    const env=signed(body,keys[mode.wrongSigner===action?'directory':key]),out=Buffer.from(JSON.stringify(env));res.writeHead(200,{'content-type':'application/json','content-length':out.length});res.end(out);
@@ -149,6 +152,12 @@ test('both endpoints, exact device, permanent fence and unchanged NO_EFFECT dura
  for(const [mode,re] of [[{noFence:'TRANSFER_SOURCE'},/FENCE_DENIED/],[{noFence:'TRANSFER_TARGET'},/FENCE_DENIED/],[{wrongDevice:'TRANSFER_TARGET'},/FENCE_DENIED/],[{disagree:true},/ENDPOINT_DISAGREEMENT/],[{outcome:'NO_EFFECT',changedNoEffect:true},/FENCE_DENIED/],[{wrongSigner:'READ_PENDING_JOB_FENCE'},/SIGNATURE_DENIED/]]){
   const f=await fixture(t,mode),p=poolFor(f.record);await assert.rejects(f.run(p),re);assert.equal(p.stages(),0);assert.ok(!f.actions.includes('PREPARE_FROZEN_PENDING_JOB'));
  }
+});
+test('compact independent digests are mandatory; oversize history retains transport limit and rolls back',async t=>{
+ for(const [mode,re] of [[{sourceCarriesEvidence:true},/EVIDENCE_SHAPE_DENIED/],[{tamperedEvidence:true},/EVIDENCE_DIGEST_DENIED/]]){
+  const f=await fixture(t,mode),p=poolFor(f.record);await assert.rejects(f.run(p),re);assert.equal(p.stages(),0);assert.deepEqual(p.record(),f.record);assert.ok(!f.actions.includes('PREPARE_FROZEN_PENDING_JOB'));
+ }
+ const f=await fixture(t,{kind:'publish',oversizedHistory:true}),p=poolFor(f.record);await assert.rejects(f.run(p),/HTTP_DENIED/);assert.equal(p.commits(),0);assert.equal(f.freeze(),true);assert.deepEqual(p.record(),f.record);
 });
 test('lost prepare remains frozen without SQL stage or automatic retry',async t=>{
  const f=await fixture(t,{lostPrepare:true}),p=poolFor(f.record);await assert.rejects(f.run(p));assert.equal(p.stages(),0);assert.equal(f.freeze(),true);assert.deepEqual(p.record(),f.record);assert.equal(f.actions.filter(a=>a==='PREPARE_FROZEN_PENDING_JOB').length,1);

@@ -131,20 +131,28 @@ async function proofsChecked(bundle,s,ch,o,historical){
  claimHistory(terminal.result,ch,o);
  const d=envelope(bundle.directory,s,'directory','VERIFY_PENDING_JOB_MUTATION',historical);
  directory(d.result,s,ch,'PENDING_JOB_MUTATION_ONLY',d.expiresMs,historical);
- let first,expires=Math.min(terminal.expiresMs,d.result.expiresMs),issued=Math.max(terminal.issuedMs,d.issuedMs);
+ let first,evidence,expires=Math.min(terminal.expiresMs,d.result.expiresMs),issued=Math.max(terminal.issuedMs,d.issuedMs);
  if(d.result.expiresMs<=d.issuedMs)deny('PENDING_JOB_PROOF_TIME_DENIED');
  if(terminal.requestSha256!==digest({domain,action:terminal.action,authorityId:s.a.authorityId,storeId:s.a.storeId,nonce:terminal.nonce,payload:{challenge:ch}}))deny('PENDING_JOB_TERMINAL_RECEIPT_DENIED');
  for(const [i,field] of ['source','target'].entries()){
   const v=envelope(bundle[field],s,sides[i],'READ_PENDING_JOB_FENCE',historical),p=v.result;
-  if(!exact(p,['challengeSha256','writer','deviceId','permanentlyFenced','intentSha256','offset','length','sha256','beforeSha256','afterSha256','noWriteOrPublication','plan','nativeReceipt','archivedCommit','expiresMs'])||p.challengeSha256!==digest(ch)||p.writer!==sides[i]||p.deviceId!==ch.devices[i]||p.permanentlyFenced!==true||p.intentSha256!==o.c.intent_hash||p.offset!==o.p.offset||p.length!==o.p.length||p.sha256!==o.p.sha256||!hash(p.beforeSha256)||!hash(p.afterSha256)||p.noWriteOrPublication!==(o.c.state==='NO_EFFECT')||!safe(p.expiresMs)||p.expiresMs>v.expiresMs||(!historical&&!fresh(p.expiresMs))||(o.c.state==='NO_EFFECT'&&p.beforeSha256!==p.afterSha256))deny('PENDING_JOB_FENCE_DENIED');
+  if(!exact(p,['challengeSha256','writer','deviceId','permanentlyFenced','intentSha256','offset','length','sha256','beforeSha256','afterSha256','noWriteOrPublication','planSha256','nativeReceiptSha256','archivedCommitSha256','evidence','expiresMs'])||p.challengeSha256!==digest(ch)||p.writer!==sides[i]||p.deviceId!==ch.devices[i]||p.permanentlyFenced!==true||p.intentSha256!==o.c.intent_hash||p.offset!==o.p.offset||p.length!==o.p.length||p.sha256!==o.p.sha256||!hash(p.beforeSha256)||!hash(p.afterSha256)||!hash(p.planSha256)||!hash(p.nativeReceiptSha256)||!hash(p.archivedCommitSha256)||p.noWriteOrPublication!==(o.c.state==='NO_EFFECT')||!safe(p.expiresMs)||p.expiresMs>v.expiresMs||(!historical&&!fresh(p.expiresMs))||(o.c.state==='NO_EFFECT'&&p.beforeSha256!==p.afterSha256))deny('PENDING_JOB_FENCE_DENIED');
   if(p.expiresMs<=v.issuedMs||v.requestSha256!==digest({domain,action:v.action,authorityId:s.a.authorityId,storeId:s.a.storeId,nonce:v.nonce,payload:{challenge:ch,writer:sides[i],deviceId:ch.devices[i]}}))deny('PENDING_JOB_FENCE_DENIED');
   issued=Math.max(issued,v.issuedMs);
-  const fact={beforeSha256:p.beforeSha256,afterSha256:p.afterSha256,plan:p.plan,nativeReceipt:p.nativeReceipt,archivedCommit:p.archivedCommit};
+  // Each independent endpoint attests the same three evidence digests.
+  // The actual artifacts are carried ONCE, by TARGET, to retain the exact
+  // AI02 32KiB transport limit. SOURCE must verify, not echo, the evidence.
+  const fact={beforeSha256:p.beforeSha256,afterSha256:p.afterSha256,planSha256:p.planSha256,nativeReceiptSha256:p.nativeReceiptSha256,archivedCommitSha256:p.archivedCommitSha256};
   if(first&&!same(first,fact))deny('PENDING_JOB_ENDPOINT_DISAGREEMENT');first=fact;expires=Math.min(expires,p.expiresMs);
+  if(i===0){if(p.evidence!==null)deny('PENDING_JOB_EVIDENCE_SHAPE_DENIED');}
+  else{
+   if(!exact(p.evidence,['plan','nativeReceipt','archivedCommit'])||digest(p.evidence.plan)!==p.planSha256||digest(p.evidence.nativeReceipt)!==p.nativeReceiptSha256||digest(p.evidence.archivedCommit)!==p.archivedCommitSha256)deny('PENDING_JOB_EVIDENCE_DIGEST_DENIED');
+   evidence=p.evidence;
+  }
  }
  if(issued>=expires)deny('PENDING_JOB_PROOF_TIME_DENIED');
- await checkPlan(first.plan,o,s,first.nativeReceipt,first.afterSha256,first.archivedCommit);
- return {plan:first.plan,expires};
+ await checkPlan(evidence.plan,o,s,evidence.nativeReceipt,first.afterSha256,evidence.archivedCommit);
+ return {plan:evidence.plan,expires};
 }
 function transition(r,o,ch,plan,bundle){
  const x={authorityId:r.authorityId,storeId:r.storeId,jobId:o.j.id,requestId:o.c.request_id,jobSha256:sha(r.job),claimSha256:sha(r.claim),terminalHead:o.t.nextHash,planSha256:sha(canonical(plan)),previousSequence:r.head.sequence,previousHash:r.head.hash,evidenceSha256:digest(bundle),ownerAccountId:ch.ownerAccountId,ownerEpoch:ch.ownerEpoch,directoryHead:ch.directoryHead,frozenWitnessSha256:ch.frozenWitnessSha256};
@@ -173,13 +181,13 @@ async function frozen(s,r,signal){
 }
 async function historical(s,r,jid,rid,signal){
  const x=await s.witness('READ_FROZEN_PENDING_JOB_HISTORY',{jobId:jid,requestId:rid,local:r.head,operatorEvidence:s.evidence},signal),v=x.value;
- if(!exact(v,['snapshot','transition','receipt','originalJob','originalClaim','plan','challenge','proofs'])||!raw(v.originalJob)||!raw(v.originalClaim))deny('PENDING_JOB_HISTORY_DENIED');
+ if(!exact(v,['snapshot','transition','receipt','originalJob','originalClaim','challenge','proofs'])||!raw(v.originalJob)||!raw(v.originalClaim))deny('PENDING_JOB_HISTORY_DENIED');
  const t=v.transition,f=snapshot(v.snapshot,s,x.expiresMs);
  if(!exact(t,[...first,...last,'nextHash'])||t.authorityId!==r.authorityId||t.storeId!==r.storeId||t.jobId!==jid||t.requestId!==rid||!seq(t.previousSequence)||BigInt(t.previousSequence)>=9223372036854775807n||!validHead(prev(t))||!hash(t.nextHash)||!uuid(t.ownerAccountId)||!pos(t.ownerEpoch)||!hash(t.directoryHead)||!hash(t.frozenWitnessSha256)||!same(f.head,next(t))||f.frozenWitnessSha256!==transitionDigest(t)||(!same(r.head,prev(t))&&!same(r.head,next(t))))deny('PENDING_JOB_HISTORY_DENIED');
  const before=record({...r,head:prev(t),job:v.originalJob,claim:v.originalClaim},s,jid,rid),o=original(before),ch=v.challenge;
  if(!ch||!hash(ch.nonce)||!hash(ch.operatorEvidenceSha256)||!same(ch,challenge(before,o,t,ch.nonce,ch.operatorEvidenceSha256)))deny('PENDING_JOB_HISTORY_DENIED');
  const checked=await proofsChecked(v.proofs,s,ch,o,true);
- if(!same(checked.plan,v.plan)||!same(t,transition(before,o,ch,checked.plan,v.proofs)))deny('PENDING_JOB_HISTORY_DENIED');
+ if(!same(t,transition(before,o,ch,checked.plan,v.proofs)))deny('PENDING_JOB_HISTORY_DENIED');
  receipt(v.receipt,t,'FROZEN_APPENDED');
  if(same(r.head,prev(t))){if(!same(r,before))deny('PENDING_JOB_HISTORY_DIVERGED');}else verifyAfter(r,before,t,checked.plan);
  return {t,before,plan:checked.plan,f};
@@ -204,7 +212,7 @@ async function reconcilePendingJob(pool,c,jid,rid,evidence,signal){
   const {plan,expires}=await proofsChecked(bundle,s,ch,o,false),after=await frozen(s,r,signal);
   if(!same(identity(f),identity(after))||!fresh(expires)||!fresh(f.expiresMs)||!same(r,await read(db,s,jid,rid)))deny('PENDING_JOB_PREPARE_DIVERGED');
   cancelled(signal);const t=transition(r,o,ch,plan,bundle);attempted=t;
-  receipt((await s.witness('PREPARE_FROZEN_PENDING_JOB',{transition:t,challenge:ch,proofs:bundle,plan,originalJob:r.job,originalClaim:r.claim,operatorEvidence:s.evidence},signal)).value,t,'FROZEN_PENDING');
+  receipt((await s.witness('PREPARE_FROZEN_PENDING_JOB',{transition:t,challenge:ch,proofs:bundle,originalJob:r.job,originalClaim:r.claim,operatorEvidence:s.evidence},signal)).value,t,'FROZEN_PENDING');
   await stage(db,r,t,plan);cancelled(signal);if(!fresh(expires))deny('PENDING_JOB_PROOF_EXPIRED');
   receipt((await s.witness('APPEND_FROZEN_PENDING_JOB',{transition:t},signal)).value,t,'FROZEN_APPENDED');
   const staged=await read(db,s,jid,rid);verifyAfter(staged,r,t,plan);
