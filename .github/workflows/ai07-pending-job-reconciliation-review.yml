@@ -37,12 +37,16 @@ jobs:
           initdb --version
           python3 test/ai07/run-pending-job-cas-review.py | tee "$RUNNER_TEMP/nx07-pending-pg.txt"
           grep -Fx 'REAL_PG_PENDING_JOB_CAS 19 PASS; synthetic SQL proof inputs; production provider/native effect NOT_RUN' "$RUNNER_TEMP/nx07-pending-pg.txt"
-      - name: Actual signed mTLS review and negative regressions
+      - name: Actual signed mTLS review, archive checks and real PG composition
         shell: bash
+        env:
+          NEXOWIRE_AI07_PENDING_REAL_PG: '1'
         run: |
           set -euo pipefail
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
           node --import tsx --test test/ai07/transfer-pending-job-provider-review.test.cjs | tee "$RUNNER_TEMP/nx07-pending-provider.tap"
-          grep -Fx '# tests 10' "$RUNNER_TEMP/nx07-pending-provider.tap"
-          grep -Fx '# pass 10' "$RUNNER_TEMP/nx07-pending-provider.tap"
+          grep -Fx '# tests 12' "$RUNNER_TEMP/nx07-pending-provider.tap"
+          grep -Fx '# pass 12' "$RUNNER_TEMP/nx07-pending-provider.tap"
           grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-pending-provider.tap"
           grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-pending-provider.tap"
+          test "$(grep -c '^# REAL_PG_PENDING_PROVIDER .* PASS$' "$RUNNER_TEMP/nx07-pending-provider.tap")" = 6

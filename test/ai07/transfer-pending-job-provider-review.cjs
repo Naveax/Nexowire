@@ -40,11 +40,11 @@ function unpack(e,key){
 function setup(c,evidence){
  if(!c||!uuid(c.authorityId)||!uuid(c.storeId)||!uuid(c.directoryId)||!pos(c.directoryGeneration)||!uuid(c.restoreEpoch)||!hash(c.registrationSha256)||!exact(c.participants,sides)||!(evidence instanceof Uint8Array)||evidence.byteLength<32||evidence.byteLength>8192)deny('PENDING_JOB_CONFIG_DENIED');
  const configs=[c.witness,c.directory,...sides.map(s=>c.participants[s])];
- const pins=[c.originalSignerSpkiSha256,c.recoveryAckSpkiSha256,c.originalNativeSpkiSha256,...configs.map(x=>x?.signerSpkiSha256)];
+ const pins=[c.originalSignerSpkiSha256,c.recoveryAckSpkiSha256,c.originalNativeSpkiSha256,c.originalTransferAuthoritySpkiSha256,...configs.map(x=>x?.signerSpkiSha256)];
  if(!pins.every(hash)||new Set(pins).size!==pins.length||configs.some(x=>pins.includes(x.serverSpkiSha256)))deny('PENDING_JOB_SIGNER_SEPARATION_DENIED');
- const nativeKey=signedKey(c.originalNativePublicKeyPem,c.originalNativeSpkiSha256);
+ const nativeKey=signedKey(c.originalNativePublicKeyPem,c.originalNativeSpkiSha256),transferKey=signedKey(c.originalTransferAuthorityPublicKeyPem,c.originalTransferAuthoritySpkiSha256);
  const keys={witness:signedKey(c.witness.publicKeyPem,c.witness.signerSpkiSha256),directory:signedKey(c.directory.publicKeyPem,c.directory.signerSpkiSha256),...Object.fromEntries(sides.map(s=>[s,signedKey(c.participants[s].publicKeyPem,c.participants[s].signerSpkiSha256)]))};
- return Object.freeze({a:Object.freeze({...c}),nativeKey,keys,evidence:Buffer.from(evidence).toString('base64url'),
+ return Object.freeze({a:Object.freeze({...c}),nativeKey,transferKey,keys,evidence:Buffer.from(evidence).toString('base64url'),
  witness:makeClient(c.witness,'/v1/lifecycle/transition',c.authorityId,c.storeId,domain),
  directory:makeClient(c.directory,'/v1/lifecycle/owner-directory',c.authorityId,c.storeId,domain),
  writers:Object.freeze(Object.fromEntries(sides.map(s=>[s,makeClient(c.participants[s],'/v1/lifecycle/writer-evidence',c.authorityId,c.storeId,domain)])))});
@@ -82,27 +82,43 @@ function envelope(e,s,key,action,historical){
  if(!exact(v,['domain','action','authorityId','storeId','nonce','requestSha256','issuedMs','expiresMs','result'])||v.domain!==domain||v.action!==action||v.authorityId!==s.a.authorityId||v.storeId!==s.a.storeId||!hash(v.nonce)||!hash(v.requestSha256)||!safe(v.issuedMs)||!safe(v.expiresMs)||v.issuedMs>Date.now()||v.expiresMs<=v.issuedMs||v.expiresMs-v.issuedMs>5000||(!historical&&!fresh(v.expiresMs)))deny('PENDING_JOB_ENVELOPE_DENIED');return v;
 }
 function directory(v,s,ch,decision,expiry,historical){
- if(!exact(v,['decision','challengeSha256','directoryId','directoryGeneration','restoreEpoch','registrationSha256','ownerAccountId','ownerEpoch','directoryHead','devices','originalNativeSpkiSha256','expiresMs'])||v.decision!==decision||v.challengeSha256!==digest(ch)||v.directoryId!==s.a.directoryId||v.directoryGeneration!==s.a.directoryGeneration||v.restoreEpoch!==s.a.restoreEpoch||v.registrationSha256!==s.a.registrationSha256||v.ownerAccountId!==ch.ownerAccountId||v.ownerEpoch!==ch.ownerEpoch||v.directoryHead!==ch.directoryHead||!same(v.devices,ch.devices)||v.originalNativeSpkiSha256!==s.a.originalNativeSpkiSha256||!safe(v.expiresMs)||v.expiresMs>expiry||(!historical&&!fresh(v.expiresMs)))deny('PENDING_JOB_DIRECTORY_DENIED');
+ if(!exact(v,['decision','challengeSha256','directoryId','directoryGeneration','restoreEpoch','registrationSha256','ownerAccountId','ownerEpoch','directoryHead','devices','originalNativeSpkiSha256','originalTransferAuthoritySpkiSha256','expiresMs'])||v.decision!==decision||v.challengeSha256!==digest(ch)||v.directoryId!==s.a.directoryId||v.directoryGeneration!==s.a.directoryGeneration||v.restoreEpoch!==s.a.restoreEpoch||v.registrationSha256!==s.a.registrationSha256||v.ownerAccountId!==ch.ownerAccountId||v.ownerEpoch!==ch.ownerEpoch||v.directoryHead!==ch.directoryHead||!same(v.devices,ch.devices)||v.originalNativeSpkiSha256!==s.a.originalNativeSpkiSha256||v.originalTransferAuthoritySpkiSha256!==s.a.originalTransferAuthoritySpkiSha256||!safe(v.expiresMs)||v.expiresMs>expiry||(!historical&&!fresh(v.expiresMs)))deny('PENDING_JOB_DIRECTORY_DENIED');
 }
 function claimHistory(v,ch,o){
  if(!exact(v,['challengeSha256','currentHead','terminal','receipt'])||v.challengeSha256!==digest(ch)||!same(v.currentHead,ch.head)||!same(v.terminal,o.t)||!exact(v.receipt,['state','transitionSha256','head'])||v.receipt.state!=='FROZEN_APPENDED'||v.receipt.transitionSha256!==legacy.transitionDigest(o.t)||!same(v.receipt.head,next(o.t)))deny('PENDING_JOB_TERMINAL_RECEIPT_DENIED');
  // This independent witness response attests the terminal receipt is an
  // ancestor of currentHead, not merely a local terminal-state observation.
 }
-async function checkPlan(plan,o,s,nativeReceipt,afterSha256){
+// Verify only an archived exact response of the accepted transfer wire.
+// Never call recover-commit/commit-recovered or reconstruct a lease token.
+function verifyArchivedCommit(a,o,s,plan){
+ const {b,p}=o;
+ if(!exact(a,['request','response'])||!raw(a.request)||!exact(a.response,['payload','proof'])||!raw(a.response.payload)||typeof a.response.proof!=='string'||!/^[A-Za-z0-9_-]{86}$/.test(a.response.proof))deny('PENDING_JOB_ARCHIVED_COMMIT_DENIED');
+ const sig=Buffer.from(a.response.proof,'base64url');
+ if(sig.length!==64||sig.toString('base64url')!==a.response.proof||!verify(null,Buffer.from(a.response.payload,'utf8'),s.transferKey,sig))deny('PENDING_JOB_ARCHIVED_COMMIT_SIGNATURE_DENIED');
+ const req=JSON.parse(a.request),r=JSON.parse(a.response.payload),d='nexowire.large-transfer-authority.v1';
+ const scope={ownerId:b.ownerId,projectId:b.projectId,sourceDeviceId:b.sourceDeviceId,targetDeviceId:b.targetDeviceId};
+ if(!exact(req,['domain','authorityId','role','scope','action','nonce','args'])||req.domain!==d||req.authorityId!==s.a.authorityId||req.role!=='hub'||!same(req.scope,scope)||!['recover-commit','commit-recovered'].includes(req.action)||!hash(req.nonce)||
+ !exact(r,['domain','authorityId','nonce','action','requestSha256','result'])||r.domain!==d||r.authorityId!==req.authorityId||r.nonce!==req.nonce||r.action!==req.action||r.requestSha256!==sha(a.request))deny('PENDING_JOB_ARCHIVED_COMMIT_DENIED');
+ if(req.action==='recover-commit'){
+  if(!same(req.args,{binding:b,intent:p})||!same(r.result,{receipt:plan.finalReceipt,commit:plan.finalCommit}))deny('PENDING_JOB_ARCHIVED_COMMIT_DENIED');
+ }else if(!same(req.args,{binding:b,intent:p,receipt:plan.finalReceipt})||!same(r.result,plan.finalCommit))deny('PENDING_JOB_ARCHIVED_COMMIT_DENIED');
+}
+async function checkPlan(plan,o,s,nativeReceipt,afterSha256,archivedCommit){
  const {j,c,b,p}=o;
  if(!exact(plan,['outcome','offset','stageCreated','state','finalReceipt','finalCommit'])||plan.outcome!==c.state||!safe(plan.offset)||typeof plan.stageCreated!=='boolean')deny('PENDING_JOB_PLAN_DENIED');
  if(c.state==='NO_EFFECT'){
-  if(plan.offset!==j.confirmed_offset||plan.stageCreated!==j.stage_created||plan.state!==j.state||plan.finalReceipt!==null||plan.finalCommit!==null||nativeReceipt!==null)deny('PENDING_JOB_NO_EFFECT_DENIED');return;
+  if(plan.offset!==j.confirmed_offset||plan.stageCreated!==j.stage_created||plan.state!==j.state||plan.finalReceipt!==null||plan.finalCommit!==null||nativeReceipt!==null||archivedCommit!==null)deny('PENDING_JOB_NO_EFFECT_DENIED');return;
  }
  if(p.kind==='write'){
-  if(plan.offset!==p.offset+p.length||plan.stageCreated!==true||plan.state!==j.state||plan.finalReceipt!==null||plan.finalCommit!==null)deny('PENDING_JOB_WRITE_DENIED');
+  if(plan.offset!==p.offset+p.length||plan.stageCreated!==true||plan.state!==j.state||plan.finalReceipt!==null||plan.finalCommit!==null||archivedCommit!==null)deny('PENDING_JOB_WRITE_DENIED');
  }else{
   const r=plan.finalReceipt,cm=plan.finalCommit;
   if(j.state!=='ACTIVE'||plan.offset!==p.offset||plan.stageCreated!==true||plan.state!=='COMPLETE'||!exact(r,['jobId','requestId','epoch','targetDeviceId','targetPath','size','sha256','proof'])||r.jobId!==b.id||r.requestId!==p.requestId||r.epoch!==p.epoch||r.targetDeviceId!==b.targetDeviceId||r.targetPath!==b.targetPath||r.size!==b.size||r.sha256!==b.sha256||!exact(cm,['jobId','requestId','epoch','sha256','commitId'])||cm.jobId!==b.id||cm.requestId!==p.requestId||cm.epoch!==p.epoch||cm.sha256!==b.sha256||!uuid(cm.commitId))deny('PENDING_JOB_PUBLICATION_DENIED');
   // Reuse the accepted native receipt verifier, not a replacement codec.
   const {verifyNativeTransferReceipt}=await import('../../src/agent/native-transfer-publisher.ts');
   if(!verifyNativeTransferReceipt(b,r,s.nativeKey))deny('PENDING_JOB_PUBLICATION_SIGNATURE_DENIED');
+  verifyArchivedCommit(archivedCommit,o,s,plan);
  }
  // Existing write ACK alone is not a signed durable receipt. Require the
  // exact historical native durable proof; absence is a hard denial.
@@ -115,14 +131,19 @@ async function proofsChecked(bundle,s,ch,o,historical){
  claimHistory(terminal.result,ch,o);
  const d=envelope(bundle.directory,s,'directory','VERIFY_PENDING_JOB_MUTATION',historical);
  directory(d.result,s,ch,'PENDING_JOB_MUTATION_ONLY',d.expiresMs,historical);
- let first,expires=Math.min(terminal.expiresMs,d.result.expiresMs);
+ let first,expires=Math.min(terminal.expiresMs,d.result.expiresMs),issued=Math.max(terminal.issuedMs,d.issuedMs);
+ if(d.result.expiresMs<=d.issuedMs)deny('PENDING_JOB_PROOF_TIME_DENIED');
+ if(terminal.requestSha256!==digest({domain,action:terminal.action,authorityId:s.a.authorityId,storeId:s.a.storeId,nonce:terminal.nonce,payload:{challenge:ch}}))deny('PENDING_JOB_TERMINAL_RECEIPT_DENIED');
  for(const [i,field] of ['source','target'].entries()){
   const v=envelope(bundle[field],s,sides[i],'READ_PENDING_JOB_FENCE',historical),p=v.result;
-  if(!exact(p,['challengeSha256','writer','deviceId','permanentlyFenced','intentSha256','offset','length','sha256','beforeSha256','afterSha256','noWriteOrPublication','plan','nativeReceipt','expiresMs'])||p.challengeSha256!==digest(ch)||p.writer!==sides[i]||p.deviceId!==ch.devices[i]||p.permanentlyFenced!==true||p.intentSha256!==o.c.intent_hash||p.offset!==o.p.offset||p.length!==o.p.length||p.sha256!==o.p.sha256||!hash(p.beforeSha256)||!hash(p.afterSha256)||p.noWriteOrPublication!==(o.c.state==='NO_EFFECT')||!safe(p.expiresMs)||p.expiresMs>v.expiresMs||(!historical&&!fresh(p.expiresMs))||(o.c.state==='NO_EFFECT'&&p.beforeSha256!==p.afterSha256))deny('PENDING_JOB_FENCE_DENIED');
-  const fact={beforeSha256:p.beforeSha256,afterSha256:p.afterSha256,plan:p.plan,nativeReceipt:p.nativeReceipt};
+  if(!exact(p,['challengeSha256','writer','deviceId','permanentlyFenced','intentSha256','offset','length','sha256','beforeSha256','afterSha256','noWriteOrPublication','plan','nativeReceipt','archivedCommit','expiresMs'])||p.challengeSha256!==digest(ch)||p.writer!==sides[i]||p.deviceId!==ch.devices[i]||p.permanentlyFenced!==true||p.intentSha256!==o.c.intent_hash||p.offset!==o.p.offset||p.length!==o.p.length||p.sha256!==o.p.sha256||!hash(p.beforeSha256)||!hash(p.afterSha256)||p.noWriteOrPublication!==(o.c.state==='NO_EFFECT')||!safe(p.expiresMs)||p.expiresMs>v.expiresMs||(!historical&&!fresh(p.expiresMs))||(o.c.state==='NO_EFFECT'&&p.beforeSha256!==p.afterSha256))deny('PENDING_JOB_FENCE_DENIED');
+  if(p.expiresMs<=v.issuedMs||v.requestSha256!==digest({domain,action:v.action,authorityId:s.a.authorityId,storeId:s.a.storeId,nonce:v.nonce,payload:{challenge:ch,writer:sides[i],deviceId:ch.devices[i]}}))deny('PENDING_JOB_FENCE_DENIED');
+  issued=Math.max(issued,v.issuedMs);
+  const fact={beforeSha256:p.beforeSha256,afterSha256:p.afterSha256,plan:p.plan,nativeReceipt:p.nativeReceipt,archivedCommit:p.archivedCommit};
   if(first&&!same(first,fact))deny('PENDING_JOB_ENDPOINT_DISAGREEMENT');first=fact;expires=Math.min(expires,p.expiresMs);
  }
- await checkPlan(first.plan,o,s,first.nativeReceipt,first.afterSha256);
+ if(issued>=expires)deny('PENDING_JOB_PROOF_TIME_DENIED');
+ await checkPlan(first.plan,o,s,first.nativeReceipt,first.afterSha256,first.archivedCommit);
  return {plan:first.plan,expires};
 }
 function transition(r,o,ch,plan,bundle){
@@ -196,7 +217,7 @@ async function reconcilePendingJob(pool,c,jid,rid,evidence,signal){
   await cleanup(db,commitAttempted);
   // Parent cancellation must not suppress best-effort independent freeze.
   // The remote service MUST retain pending on ambiguous replies itself.
-  if(attempted)try{await s.witness('FREEZE_PENDING_JOB_UNKNOWN',{transition:attempted});}catch{}
+  if(attempted)try{const x=(await s.witness('FREEZE_PENDING_JOB_UNKNOWN',{transition:attempted})).value;if(!exact(x,['state','transitionSha256','head'])||x.state!=='FROZEN_UNKNOWN'||x.transitionSha256!==transitionDigest(attempted)||(!same(x.head,prev(attempted))&&!same(x.head,next(attempted))))deny('PENDING_JOB_FREEZE_DENIED');}catch{/* still UNKNOWN; never return success */}
   throw e;
  }
 }
