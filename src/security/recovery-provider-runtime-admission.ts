@@ -4,9 +4,9 @@
 import {createHash,createPublicKey,randomBytes,verify,X509Certificate,type KeyObject} from 'node:crypto';
 import {request} from 'node:https';
 import {checkServerIdentity} from 'node:tls';
-import type {Head,Scope,EffectAck,IndependentRecoveryBoundary} from './recovery-authority-contract.js';
-import type {DispatchStoreConnection} from '../agent/postgres-broker-dispatch-authority.js';
-import {ProtectedRecoveryWitnessReadback} from './recovery-provider-readback.js';
+import type {Head,Scope,EffectAck,Transition,IndependentRecoveryBoundary} from './recovery-authority-contract.js';
+import type {DispatchStoreConnection,DispatchStorePool} from '../agent/postgres-broker-dispatch-authority.js';
+import {ProtectedRecoveryWitnessReadback,createRecoveryCommitReadback} from './recovery-provider-readback.js';
 import {ProtectedRecoveryBoundaryEvidence,type RecoveryBoundaryEvidenceConfig,type RecoveryEvidenceChallenge,type SignedRecoveryProof} from './recovery-boundary-evidence.js';
 import {assertOutsideLegacyObserver} from './recovery-legacy-admission.js';
 import type {ProtectedTransferServicesStartup} from './protected-transfer-services-startup.js';
@@ -186,6 +186,21 @@ export class ProtectedRecoveryRuntimeAdmission {
     const s=history.transition.scope;if(s.authorityId!==r.authorityId||s.storeId!==r.storeId||s.deviceId!==r.deviceId||s.installationLineageId!==r.installationLineageId||s.resourceId!==r.resourceId||history.state!=='FROZEN'||signal?.aborted)deny('HISTORY_SCOPE_DENIED');
     const current=await this.#w.current();if(current.authorityId!==r.authorityId||current.storeId!==r.storeId||current.state!=='FROZEN'||!same(current.head,history.head)||current.transitionSha256!==digest(['nexowire.lifecycle.pending.v1',history.transition])||current.ownerAccountId!==r.ownerAccountId||current.ownerEpoch!==r.ownerEpoch||current.directoryHead!==r.directoryHead||current.expiresMs<=Date.now()||signal?.aborted)deny('HISTORY_CURRENT_OWNER_DIVERGED');
     return Object.freeze({status:'FROZEN_HISTORY_MATCHED_NO_MUTATION' as const,history,effectAuthorized:false as const});
+  }
+  /** Observe the original committed CONSUME using a fresh service-owned PG
+   * transaction and the existing authenticated witness readback. This is
+   * status, not a reservation or signed consent. The future issuer must
+   * independently hold the common PG lock across its own durable reservation;
+   * this completed observation must never be used as a cached permit. */
+  async inspectCommittedConsume(pool:DispatchStorePool,raw:Uint8Array,input:Transition,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();
+    const scope=this.#scope(raw),t=object(parse(json(input)));
+    fields(t,['kind','scope','leaseId','previous','next']);
+    if(t.kind!=='CONSUME'||!uuid(t.leaseId)||!same(t.scope,scope))deny('ISSUANCE_CONSUME_SCOPE_DENIED');
+    const transition=t as unknown as Transition;
+    await createRecoveryCommitReadback(pool,this.#w).readback(transition);
+    signal?.throwIfAborted();if(scope.deadlineMs<=Date.now())deny('ISSUANCE_CONSUME_EXPIRED');
+    return Object.freeze({status:'COMMITTED_CONSUME_MATCHED_NO_ISSUANCE' as const,transitionSha256:digest(['nexowire.lifecycle.pending.v1',transition]),head:Object.freeze({...transition.next}),issuanceReserved:false as const,effectAuthorized:false as const});
   }
   /** Signature verification only; NOT native effect verification. The real
    * remote signer must persist one-use issuance in the existing witness record
