@@ -2,6 +2,7 @@
 No production credentials, effects or fixture promotion."""
 import contextlib, json, os, pathlib, subprocess, tempfile, time, threading, sys
 import psycopg
+import traceback
 from provider import *
 from test_r4_durable import DurableTests
 from runtime_routes import WRITERS
@@ -59,6 +60,15 @@ def main_case(conn,pgconfig,lost=False):
                 yield e
         policy.hold=hold
         app=Application(c.c,c.witnesskey.public_key(),None,c.g);wrapped=IssuerPgGuard(app,lambda:conn('nx_fixture_issuer'))
+        # Preserve server-side error diagnostics in this lab only; never expose
+        # exception details in the production HTTP response.
+        guard_handle=wrapped.handle
+        def diagnosed(path,raw,certificate):
+            try:return guard_handle(path,raw,certificate)
+            except Exception:
+                if parse(raw).get('action')=='ISSUE_COMMITTED_ACK':traceback.print_exc()
+                raise
+        wrapped.handle=diagnosed
         server=Server(('127.0.0.1',0),wrapped,tls_context(c.c));th=threading.Thread(target=server.serve_forever,daemon=True);th.start()
         # During actual outbound TLS signer I/O an independent PG session
         # must be unable to obtain the exact anchor. Also test shared directory
@@ -79,7 +89,7 @@ def main_case(conn,pgconfig,lost=False):
                 observed.append(True);marker.write_text('locked')
                 if lost:time.sleep(.12)
                 orig(handler)
-            except BaseException as e:errors.append(repr(e));handler.send_response(503);handler.end_headers()
+            except BaseException as e:errors.append(repr(e));traceback.print_exc();handler.send_response(503);handler.end_headers()
         c.ackserver.RequestHandlerClass.do_POST=signing
         def ep(k,port,path):return {**keypin(k),'endpoint':f'https://127.0.0.1:{port}{path}','caPem':(c.p/'ca.pem').read_text(),'clientCertificatePem':(c.p/'client.pem').read_text(),'clientKeyPem':(c.p/'client.key').read_text(),'serverSpkiSha256':c.pin,'timeoutMs':2500}
         try:
@@ -93,7 +103,7 @@ def main_case(conn,pgconfig,lost=False):
                 inp={'witness':config,'registration':c.rr,'issuer':keypin(c.issuer),'directory':ep(dk,dirport,'/v1/lifecycle/owner-directory'),'ack':ack,'participants':writers,'ackRegistration':{'serviceIdentity':c.ack['ackServiceIdentity'],'registrationReceiptSha256':c.ack['ackRegistrationReceiptSha256'],'custodyReceiptSha256':c.ack['ackCustodyReceiptSha256']},'durableOperations':{'tenantId':c.s['tenantId'],'fileIdentitySha256':c.nativefile,'writer':ep(c.witnesskey,server.server_port,'/v1/lifecycle/ordinary-writer'),'issuance':ep(c.witnesskey,server.server_port,'/v1/lifecycle/ack-issuance')},'pg':pgconfig,'raw':b64(c.raw),'transition':t,'operation':operation,'marker':str(marker)}
                 def node(mode):
                     z=subprocess.run(['node',str(RUNNER),mode],input=json.dumps(inp),text=True,capture_output=True,timeout=35);print(z.stdout,end='',flush=True)
-                    if z.returncode:raise AssertionError(z.stderr)
+                    if z.returncode:raise AssertionError(z.stderr+'\nfixture signer calls='+str(c.sign_calls)+' error='+repr(c.sign_error)+' guard errors='+repr(errors))
                 if not lost:
                     node('runtime');c.cons_override={'expiresMs':ms()-1};node('stale');c.cons_override=None
                     node('ordinary')
