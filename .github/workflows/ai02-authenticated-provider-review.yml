@@ -1,0 +1,42 @@
+name: AI-02 Authenticated Provider Review
+on:
+  push:
+    branches:
+      - agent/nx-02-authenticated-provider-acceptance-20261202
+permissions:
+  contents: read
+jobs:
+  isolated-provider-review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install locked dependencies without lifecycle scripts
+        run: npm ci --ignore-scripts
+      - name: New authenticated provider review only
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.sha }}
+          NEXOWIRE_AI02_PROVIDER_PG: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git rev-parse HEAD
+          test "$(id -u)" != 0
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          openssl version
+          test "$(git hash-object test/ai02/legacy-terminal-cas-orchestration-review.cjs)" = 86faa062b1cc577f8766b70f8cfe545c8c74aeac
+          node --test test/ai02/legacy-terminal-provider-review.test.cjs | tee "$RUNNER_TEMP/nx02-provider.tap"
+          grep -Fx '# pass 25' "$RUNNER_TEMP/nx02-provider.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx02-provider.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx02-provider.tap"
+          for kind in HELPER_LEASE CORE_CLAIM TRANSFER_CLAIM; do
+            grep -F "REAL_PG_PROVIDER_REVIEW $kind PASS" "$RUNNER_TEMP/nx02-provider.tap"
+          done
