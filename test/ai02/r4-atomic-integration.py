@@ -4,6 +4,7 @@ import contextlib, json, os, pathlib, subprocess, tempfile, time, threading, sys
 import psycopg
 from provider import *
 from test_r4_durable import DurableTests
+from runtime_routes import WRITERS
 from test_provider import u,h,keypin,read
 from serve import Application,Server,tls_context
 from issuer_pg_guard import IssuerPgGuard,current_issuer_observation
