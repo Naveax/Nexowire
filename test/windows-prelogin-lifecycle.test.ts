@@ -7,6 +7,9 @@ import {
   renderSystemAgentPreloginLauncher,
   systemAgentPreloginEnvironment,
   PRELOGIN_AGENT_TASK_VISIBILITY_PS,
+  reviewPreloginContainmentTask,
+  reviewPreloginInstallRollbackReadback,
+  assertPreloginIndependentRecoveryProvider,
 } from '../src/agent/windows-prelogin-lifecycle.js';
 import {assertWindowsPreloginStartupConfiguration} from '../src/agent/windows-prelogin-bootstrap.js';
 import {persistedNativeAgentEnvironment} from '../src/agent/native-agent-lifecycle.js';
@@ -37,20 +40,18 @@ test('staged environment uses independent machine credentials and state',()=>{
     'C:\\ProgramData\\Nexowire\\system-agent');
 });
 
-test('launcher persistence retains machine paths without plaintext',()=>{
+test('machine environment stays separate and new staged launcher is inert without authority',()=>{
   const env=persistedNativeAgentEnvironment(systemAgentPreloginEnvironment());
   assert.equal(env.NEXOWIRE_WINDOWS_PRELOGIN_AGENT,'1');
   assert.match(env.NEXOWIRE_AGENT_IDENTITY_FILE??'',/system-agent\\agent\.json$/);
   assert.equal(env.NEXOWIRE_AGENT_TOKEN,undefined);
   const l=renderSystemAgentPreloginLauncher(planSystemAgentPrelogin(exe,cli));
   assert.equal(l.charCodeAt(0),0xFEFF);
-  assert.match(l,/NEXOWIRE_WINDOWS_PRELOGIN_AGENT/);
-  assert.match(l,/NEXOWIRE_AGENT_IDENTITY_FILE/);
-  assert.match(l,/NEXOWIRE_AGENT_TOKEN_DPAPI_FILE/);
-  assert.match(l,/NEXOWIRE_AGENT_TASK_JOB_GUARD_V1/);
-  assert.match(l,/windows-job-owner\.exe/);
-  assert.match(l,/\$jobMarker=Join-Path 'C:\\ProgramData\\Nexowire\\system-agent\\state'/);
-  assert.doesNotMatch(l,/\$jobMarker=Join-Path \$PSScriptRoot/);
+  assert.match(l,/# NEXOWIRE_AGENT_TASK_JOB_GUARD_V6\r\n/);
+  assert.match(l,/# NEXOWIRE_AGENT_TASK_JOB_STAGE_ONLY\r\n/);
+  assert.match(l,/throw 'NATIVE_AGENT_TASK_JOB_PROTOCOL_MIGRATION_REQUIRED'/);
+  assert.doesNotMatch(l,/NEXOWIRE_AGENT_TASK_JOB_GUARD_V1|windows-job-owner\.exe|node\.exe|--release|--parent|Start-Process|&\s/);
+  assert.doesNotMatch(l,/NEXOWIRE_AGENT_TOKEN_DPAPI_FILE|NEXOWIRE_AGENT_IDENTITY_FILE/);
   for(const forbidden of ['NEXOWIRE_CORE_AUTHORITY_URL','NEXOWIRE_PRIVILEGED_BROKER_TOKEN',
     'NEXOWIRE_AGENT_TOKEN_PLATFORM_NAME','NEXOWIRE_ALLOWED_ROOTS'])
     assert.doesNotMatch(l,new RegExp(forbidden));
@@ -81,26 +82,86 @@ test('install task requires SYSTEM Hub and installs only its own AtStartup task'
   assert.match(s,/New-ScheduledTaskTrigger -AtStartup/);
   assert.match(s,/New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount/);
   assert.match(s,/WINDOWS_NATIVE_AGENT_TASK_SETTINGS/);
-  assert.match(s,/Description "\+ps\(manifest\.marker\)/);
-  assert.match(s,/uninstallSystemAgentPrelogin\(\)/);
+  assert.match(s,/Description "\+ps\(attemptMarker\)/);
+  assert.match(s,/\$settings\.Enabled=\$false/);
+  assert.match(s,/await rollbackOwnDisabledRegistration\(plan,manifest,attemptMarker,original\)/);
+  assert.doesNotMatch(s,/await uninstallSystemAgentPrelogin\(\)/);
   assert.doesNotMatch(s,/Register-ScheduledTask[^\n]*-Force/);
 });
 
 test('rollback is marker-bound and preserves state for reconciliation',()=>{
   const code=readFileSync(new URL('../src/agent/windows-prelogin-lifecycle.ts',import.meta.url),'utf8');
-  const s=code.slice(code.indexOf('export async function uninstallSystemAgentPrelogin('),
+  const rollback=code.slice(code.indexOf('async function rollbackOwnDisabledRegistration('),
+    code.indexOf('export async function installStagedSystemAgentPrelogin('));
+  const stop=code.slice(code.indexOf('export async function stopSystemAgentPrelogin('),
+    code.indexOf('export async function uninstallSystemAgentPrelogin('));
+  const uninstall=code.slice(code.indexOf('export async function uninstallSystemAgentPrelogin('),
     code.indexOf('export async function runSystemAgentPreloginLifecycleCommand('));
-  assert.match(s,/if\(!task\.identityVerified\)/);
-  assert.match(s,/task\.description!==manifest\.marker/);
-  assert.match(s,/Unregister-ScheduledTask/);
-  assert.doesNotMatch(s,/fs\.rm\(/);
-  assert.doesNotMatch(s,/Disable-ScheduledTask/);
-  assert.doesNotMatch(s,/Nexowire Native Agent/);
+  assert.match(rollback,/await assertInertInstallStage/);
+  assert.match(rollback,/reviewPreloginInstallRollbackReadback/);
+  assert.match(rollback,/Unregister-ScheduledTask/);
+  assert.match(rollback,/PRELOGIN_AGENT_UNREGISTER_READBACK_UNVERIFIED/);
+  assert.match(stop,/if\(!task\.identityVerified\)/);
+  assert.match(stop,/reviewPreloginContainmentTask\(task,manifest\.marker\)/);
+  assert.match(stop,/Disable-ScheduledTask/);
+  assert.match(stop,/Stop-ScheduledTask/);
+  assert.match(stop,/nativeDrainVerified:false/);
+  assert.match(stop,/\$wasActive=/);
+  assert.ok(stop.indexOf('$wasActive=')<stop.indexOf('Disable-ScheduledTask'));
+  assert.match(stop,/PRELOGIN_AGENT_TASK_INSTANCES_UNVERIFIED/);
+  assert.match(code,/PRELOGIN_AGENT_TASK_COM_PRINCIPAL_UNVERIFIED/);
+  assert.match(code,/PRELOGIN_AGENT_TASK_COM_TRIGGER_UNVERIFIED/);
+  assert.match(code,/PRELOGIN_AGENT_TASK_COM_ACTION_UNVERIFIED/);
+  assert.match(uninstall,/assertPreloginIndependentRecoveryProvider\(\)/);
+  assert.doesNotMatch(stop+uninstall,/Unregister-ScheduledTask|fs\.rm\(|Start-ScheduledTask|Nexowire Native Agent/);
+  assert.doesNotMatch(rollback,/fs\.rm\(|Start-ScheduledTask|Enable-ScheduledTask|consumeRelease|releaseLease/);
+});
+
+const stageMarker='Nexowire controlled prelogin agent v1 11111111-1111-4111-8111-111111111111';
+const attemptMarker=stageMarker+' install-attempt:22222222-2222-4222-8222-222222222222';
+const ownDisabled={installed:true,state:'Disabled',identityVerified:true,description:attemptMarker};
+const receipt={registered:true,marker:attemptMarker,definitionSha256:'a'.repeat(64),lastRunTimeTicks:'630000000000000000'};
+
+test('local containment denies foreign identity, marker, hidden task and UNKNOWN state',()=>{
+  assert.equal(reviewPreloginContainmentTask(ownDisabled,stageMarker),attemptMarker);
+  assert.equal(reviewPreloginContainmentTask({...ownDisabled,description:stageMarker},stageMarker),stageMarker);
+  assert.equal(reviewPreloginContainmentTask({...ownDisabled,installed:false,state:'not-installed'},stageMarker),null);
+  assert.throws(()=>reviewPreloginContainmentTask({...ownDisabled,identityVerified:false},stageMarker),/FOREIGN_TASK/);
+  assert.throws(()=>reviewPreloginContainmentTask({...ownDisabled,description:stageMarker+' foreign'},stageMarker),/MARKER_MISMATCH/);
+  assert.throws(()=>reviewPreloginContainmentTask({...ownDisabled,installed:false,state:'access-denied'},stageMarker),/VISIBILITY_UNVERIFIED/);
+  assert.throws(()=>reviewPreloginContainmentTask({...ownDisabled,state:'Unknown'},stageMarker),/STATE_UNKNOWN/);
+  assert.throws(()=>reviewPreloginContainmentTask({...ownDisabled,state:'PENDING'},stageMarker),/STATE_UNKNOWN/);
+});
+
+test('same-attempt rollback requires disabled exact acknowledged registration and unchanged readback',()=>{
+  assert.doesNotThrow(()=>reviewPreloginInstallRollbackReadback(ownDisabled,stageMarker,attemptMarker,receipt,{...receipt}));
+  assert.throws(()=>reviewPreloginInstallRollbackReadback({...ownDisabled,state:'Running'},stageMarker,attemptMarker,receipt,receipt),/ROLLBACK_IDENTITY/);
+  assert.throws(()=>reviewPreloginInstallRollbackReadback({...ownDisabled,state:'Queued'},stageMarker,attemptMarker,receipt,receipt),/ROLLBACK_IDENTITY/);
+  assert.throws(()=>reviewPreloginInstallRollbackReadback({...ownDisabled,description:stageMarker+' install-attempt:33333333-3333-4333-8333-333333333333'},stageMarker,attemptMarker,receipt,receipt),/ROLLBACK_IDENTITY/);
+  assert.throws(()=>reviewPreloginInstallRollbackReadback({...ownDisabled,description:stageMarker},stageMarker,attemptMarker,receipt,receipt),/ROLLBACK_IDENTITY/);
+  assert.throws(()=>reviewPreloginInstallRollbackReadback(ownDisabled,stageMarker,attemptMarker,undefined,receipt),/READBACK_UNKNOWN/);
+  assert.throws(()=>reviewPreloginInstallRollbackReadback(ownDisabled,stageMarker,attemptMarker,receipt,undefined),/READBACK_UNKNOWN/);
+  assert.throws(()=>reviewPreloginInstallRollbackReadback(ownDisabled,stageMarker,attemptMarker,receipt,{...receipt,definitionSha256:'b'.repeat(64)}),/READBACK_CHANGED/);
+  assert.throws(()=>reviewPreloginInstallRollbackReadback(ownDisabled,stageMarker,attemptMarker,receipt,{...receipt,lastRunTimeTicks:'630000000000000001'}),/READBACK_CHANGED/);
+});
+
+test('missing independent provider never grants existing-task uninstall or lease release',()=>{
+  assert.throws(()=>assertPreloginIndependentRecoveryProvider(),/INDEPENDENT_RECOVERY_PROVIDER_REQUIRED/);
+  const code=readFileSync(new URL('../src/agent/windows-prelogin-lifecycle.ts',import.meta.url),'utf8');
+  const install=code.slice(code.indexOf('export async function installStagedSystemAgentPrelogin('),
+    code.indexOf('export async function stopSystemAgentPrelogin('));
+  assert.match(install,/assertScheduledAgentJobMigrationAdmission\(\)/);
+  assert.ok(install.indexOf('assertScheduledAgentJobMigrationAdmission()')<install.indexOf('taskShell('));
+  assert.match(install,/if\(!original\)[\s\S]*?PRELOGIN_AGENT_TASK_INSTALL_STATE_UNKNOWN/);
+  assert.doesNotMatch(install,/Enable-ScheduledTask|Start-ScheduledTask/);
+  const uninstall=code.slice(code.indexOf('export async function uninstallSystemAgentPrelogin('),
+    code.indexOf('export async function runSystemAgentPreloginLifecycleCommand('));
+  assert.doesNotMatch(uninstall,/taskShell\(|rollbackOwnDisabledRegistration|consumeRelease|releaseLease/);
 });
 
 test('CLI routes prelogin lifecycle separately from interactive Agent',()=>{
   const cliSource=readFileSync(new URL('../src/cli.ts',import.meta.url),'utf8');
-  for(const name of ['prelogin-status','prelogin-stage','prelogin-install','prelogin-uninstall'])
+  for(const name of ['prelogin-status','prelogin-stage','prelogin-install','prelogin-stop','prelogin-uninstall'])
     assert.ok(cliSource.includes("action === '"+name+"'"));
   assert.match(cliSource,/runSystemAgentPreloginLifecycleCommand\(process\.argv\.slice\(3\)\)/);
   assert.match(cliSource,/runNativeAgentLifecycleCommand\(\s*process\.argv\.slice\(3\),?\s*\)/);

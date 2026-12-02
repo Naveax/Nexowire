@@ -8,7 +8,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "node --import tsx scripts/release-review-isolation.ts clean && tsc -p tsconfig.release.json && node --import tsx scripts/release-review-isolation.ts check",
+    "prepack": "node --import tsx scripts/release-review-isolation.ts check",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test --import tsx test/**/*.test.ts",
     "check": "npm run typecheck && npm run continuation:check && npm run ai-screen:launch-audit && npm test",
@@ -59,6 +60,12 @@
   },
   "files": [
     "dist/src",
+    "!dist/src/**/recovery-anchored-authority-review.*",
+    "!dist/src/**/helper-selection-lifecycle-review.*",
+    "!dist/src/**/legacy-terminal-cas-review.*",
+    "!dist/src/**/legacy-terminal-cas-orchestration-review.*",
+    "!dist/src/**/legacy-terminal-cas-orchestration.*",
+    "!dist/src/**/run-legacy-terminal-cas-review.*",
     "dist/scripts/ai04-controlled-system-hub-cutover.js",
     "dist/scripts/ai04-prepare-system-hub-state-copy.js",
     "dist/scripts/ai04-issue-system-state-receipt.js",

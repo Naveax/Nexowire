@@ -1,4 +1,5 @@
 import * as z from 'zod';
+import {runCancellableReadOnlyObservation} from './recovery-legacy-admission.js';
 import type {DispatchStorePool,DispatchStoreConnection} from '../agent/postgres-broker-dispatch-authority.js';
 import type {DispatchRevokeRequest} from '../agent/broker-external-dispatch-fence.js';
 import {createSignedHelperSelectionEvidenceVerifier,type SignedHelperEvidenceConfig} from './signed-helper-selection-evidence.js';
@@ -26,11 +27,6 @@ function lease(row:Record<string,unknown>,current:HelperSelection):HelperLease{
      (row.state==='ACTIVE'&&row.committed_revision!==null))throw Error('HELPER_DRAIN_LEASE_INVALID');
   return Object.freeze(value);
 }
-async function bounded<T>(effect:()=>Promise<T>,ms:number){
-  let timer:ReturnType<typeof setTimeout>|undefined;
-  try{return await Promise.race([effect(),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(Error('HELPER_DRAIN_TIMEOUT')),ms);})]);}
-  finally{if(timer)clearTimeout(timer);}
-}
 /** Read-only observer for the existing CORE revoke transaction hook ONLY.
  * Caller already holds core_dispatch.authorities lock; never acquire it again.
  * The grant is REVOKING, so all old runtime read/commit/acquire paths are
@@ -52,6 +48,7 @@ export function composeHelperSelectionRevokeDrain(config:{
     let db:DispatchStoreConnection|undefined,opened=false,destroy=false;
     try{
       db=await pool.connect();
+      if(signal?.aborted)return false;
       // Bound read-only SQL on a separate connection. The existing CORE
       // transaction holds the authority lock; these queries never lock rows.
       await db.query('BEGIN READ ONLY');opened=true;
@@ -65,7 +62,7 @@ export function composeHelperSelectionRevokeDrain(config:{
       if(rows.length>1)return false;
       // Other devices without any helper enrollment still require the existing
       // native drain. Never treat a different managed scope as un-enrolled.
-      if(req.deviceId!==scope.deviceId)return rows.length===0&&await bounded(()=>existing(req,signal),3500)===true&&!signal?.aborted;
+      if(req.deviceId!==scope.deviceId)return rows.length===0&&await runCancellableReadOnlyObservation(active=>existing(req,active),3500,signal)===true&&!signal?.aborted;
       const row=rows[0];
       if(!row||!exactSelectionIdentity(row,scope)||req.ownerId!==scope.ownerId||req.deviceEpoch!==scope.deviceEpoch||
          req.sessionEpoch!==scope.sessionEpoch||req.expectedGeneration!==scope.generation||number(grant.owner_epoch)!==scope.ownerEpoch||
@@ -76,12 +73,12 @@ export function composeHelperSelectionRevokeDrain(config:{
       if(slots[0]){
         const active=lease(slots[0],current);
         const [helperDrained,coreDrained]=await Promise.all([
-          verify(Object.freeze({phase:'RELEASE',scope,lease:active,selection:current})),
-          bounded(()=>existing(req,signal),3500),
+          verify(Object.freeze({phase:'RELEASE',scope,lease:active,selection:current}),signal),
+          runCancellableReadOnlyObservation(active=>existing(req,active),3500,signal),
         ]);
         return helperDrained===true&&coreDrained===true&&!signal?.aborted;
       }
-      return await bounded(()=>existing(req,signal),3500)===true&&!signal?.aborted;
+      return await runCancellableReadOnlyObservation(active=>existing(req,active),3500,signal)===true&&!signal?.aborted;
     }catch{destroy=true;return false;}
     finally{
       if(db){
@@ -93,11 +90,13 @@ export function composeHelperSelectionRevokeDrain(config:{
 }
 /** Read-only exact selection preflight for the sole AI07 production
  * launcher. Never enroll, restore, acquire a lease or change grant state. */
-export async function assertHelperSelectionStartup(pool:DispatchStorePool,input:HelperAuthorityScope){
+export async function assertHelperSelectionStartup(pool:DispatchStorePool,input:HelperAuthorityScope,signal?:AbortSignal){
+  signal?.throwIfAborted();
   const scope=Object.freeze(scopeSchema.parse(input));
   const connection=await pool.connect();
   let begun=false,destroy=false;
   try{
+    signal?.throwIfAborted();
     await connection.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');begun=true;
     await connection.query("SET LOCAL statement_timeout='2000ms'");
     await connection.query("SET LOCAL lock_timeout='1000ms'");
@@ -106,7 +105,7 @@ export async function assertHelperSelectionStartup(pool:DispatchStorePool,input:
     const row=(await connection.query('SELECT * FROM helper_selection.selections WHERE authority_id=$1 AND device_id=$2',args)).rows[0];
     if(grant?.state!=='ACTIVE'||!exactSelectionIdentity(grant,scope)||!row||!exactSelectionIdentity(row,scope))
       throw Error('HELPER_STARTUP_SCOPE_UNVERIFIED');
-    selected(row);
+    selected(row);signal?.throwIfAborted();
   }catch(error){destroy=true;throw error;}
   finally{
     if(begun&&!destroy)try{await connection.query('ROLLBACK');}catch{destroy=true;}

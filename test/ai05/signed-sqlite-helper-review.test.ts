@@ -43,6 +43,7 @@ test('Windows actual signed SQLite candidate review is bound to helper rollback 
     reviewedHelper:{path:'helper.exe',pin:helperPin}};
   const approvedReadback=await readSqliteHelperRollbackReview(input);
   assert.equal(approvedReadback.productionRollbackAuthorized,false);
+  assert.equal(approvedReadback.releaseAnchorAdvanced,false);
   assert.equal(approvedReadback.sqliteRecords,1);
   assert.equal(approvedReadback.succeeded,1);
   assert.equal(approvedReadback.unknown,0);
@@ -53,9 +54,13 @@ test('Windows actual signed SQLite candidate review is bound to helper rollback 
   const selection={revision:randomUUID(),pin:{sha256:'e'.repeat(64),signerSha256:'f'.repeat(64)}};
   const request={requestId:randomUUID(),operation:'rollback' as const,expected:selection,desired:helperPin};
   const observation:HelperAuthorityEvidenceRequest={phase:'COMMIT',scope,lease:{id:randomUUID(),requestId:request.requestId,kind:'DEPLOYMENT',expectedRevision:selection.revision},selection,request};
-  const guarded=bindHelperRollbackGuard({observerPublicKeyPem:native.publicKey.export({format:'pem',type:'spki'}).toString(),async requestProof(){return 'fixture-only native reply';},timeoutMs:3500},
-    {observerPublicKeyPem:observer.publicKey.export({format:'pem',type:'spki'}).toString(),approved,async requestProof(c){
-      const sqliteReview=await readSqliteHelperRollbackReview(input);
+  let seen:{failure?:unknown;reviewSignal?:AbortSignal;nativeSignal?:AbortSignal}={};
+  const guarded=bindHelperRollbackGuard({observerPublicKeyPem:native.publicKey.export({format:'pem',type:'spki'}).toString(),async requestProof(_c,_r,signal){seen.nativeSignal=signal;return 'fixture-only native reply';},timeoutMs:3500},
+    {observerPublicKeyPem:observer.publicKey.export({format:'pem',type:'spki'}).toString(),approved,async requestProof(c,_r,signal){
+      seen.reviewSignal=signal;
+      const sqliteReview=await readSqliteHelperRollbackReview(input).catch((error:unknown)=>{
+        seen.failure=error;throw error;
+      });
       const observedAt=Date.now();
       const payload=JSON.stringify({domain:'nexowire.helper-rollback-guard.v2',nonce:c.nonce,requestSha256:c.requestSha256,phase:c.phase,
         approvedStateSha256:approved.approvedStateSha256,currentStateSha256:sqliteReview.treeSha256,writerFenced:true,unknownOperations:false,recoveryPending:false,priorHelperCompatible:true,sqliteReview,observedAt,expiresAt:observedAt+1000});
@@ -65,10 +70,27 @@ test('Windows actual signed SQLite candidate review is bound to helper rollback 
   const before=sha(await fs.readFile(ledger));
   assert.equal(await guarded.requestProof(challenge,observation),'fixture-only native reply');
   assert.equal(sha(await fs.readFile(ledger)),before);
+  assert.equal(sha(await fs.readFile(path.join(preserved,'idempotency-records.sqlite'))),before);
   const writer=new DatabaseSync(ledger);
   try{writer.exec("INSERT INTO idempotency_records VALUES('divergent','unknown')");}finally{writer.close();}
   const after=sha(await fs.readFile(ledger));
-  await assert.rejects(guarded.requestProof({...challenge,nonce:'3'.repeat(64)},observation),/CURRENT_LEDGER_NOT_PRESERVED/);
+  assert.notEqual(after,before,'the real SQLite write must change the durable ledger');
+  const divergence='AI02_SIGNED_SQLITE_ROLLBACK_CURRENT_LEDGER_NOT_PRESERVED';
+  // The offline reader must independently detect the real mismatch, not
+  // merely throw some error at the outer guard boundary.
+  await assert.rejects(readSqliteHelperRollbackReview(input),{message:divergence});
+  assert.equal(sha(await fs.readFile(ledger)),after);
+  assert.equal(sha(await fs.readFile(path.join(preserved,'idempotency-records.sqlite'))),before);
+  // Re-enter through the actual guard. Its observer must reach the same
+  // divergence, but the public error must not expose that internal detail.
+  seen={};
+  await assert.rejects(guarded.requestProof({...challenge,nonce:'3'.repeat(64)},observation),
+    (error:unknown)=>error instanceof Error&&error.message==='HELPER_ROLLBACK_GUARD_DENIED'&&error.cause===undefined);
+  assert.equal(seen.failure instanceof Error?seen.failure.message:undefined,divergence);
+  const reviewSignal=seen.reviewSignal;
+  assert.ok(reviewSignal,'review observer received a cancellation signal');
+  assert.equal(seen.nativeSignal,reviewSignal,'both observations share the same cancellation scope');
+  assert.equal(reviewSignal.aborted,true,'denial closes the observation scope');
   assert.equal(sha(await fs.readFile(ledger)),after);
   assert.equal(sha(await fs.readFile(path.join(preserved,'idempotency-records.sqlite'))),before);
   // Even matching copies and a newly supplied baseline cannot authorize a

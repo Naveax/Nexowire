@@ -3,7 +3,8 @@ import {spawnSync} from 'node:child_process';
 import {promises as fs} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {buildNativeAgentLauncher,WINDOWS_NATIVE_AGENT_TASK_SETTINGS} from './native-agent-lifecycle.js';
+import {WINDOWS_NATIVE_AGENT_TASK_SETTINGS} from './native-agent-lifecycle.js';
+import {reviewScheduledAgentV6Evidence,reviewScheduledAgentV6ForwardEvidence,type ScheduledAgentV6ReviewInput,type ScheduledAgentV6ForwardReviewInput,type ScheduledAgentV6Binding} from './windows-scheduled-v6-evidence.js';
 import {assertScheduledAgentJobMigrationAdmission,verifyWindowsJobHelperBinary,assertSameWindowsJobHelperIdentity} from './windows-job-owner.js';
 import {isWindowsProcessElevated} from './privileged-broker.js';
 import {hubBootLifecycleStatus} from '../hub/hub-boot-lifecycle.js';
@@ -40,6 +41,8 @@ export interface SystemAgentPreloginStatus {
   /** Task observation only; does NOT assert that either socket reached the Hub. */
   handoffTaskObservation:ReturnType<typeof preloginHandoffTaskObservation>;
   readyForPhysicalReboot:false;
+  schedulerContainment?:'DISABLED_NO_SCHEDULER_INSTANCES';
+  nativeDrainVerified?:false;
 }
 
 export function planSystemAgentPrelogin(
@@ -71,13 +74,18 @@ export function systemAgentPreloginEnvironment():NodeJS.ProcessEnv{
 }
 
 export function renderSystemAgentPreloginLauncher(plan:SystemAgentPreloginPlan):string{
-  const env=systemAgentPreloginEnvironment();
-  return buildNativeAgentLauncher({
-    platform:'win32',execPath:plan.executable,
-    cliEntrypoint:plan.cliEntrypoint,execArgv:[],env,
-    windowsTaskJobOwnerPath:plan.jobHelper,
-    windowsTaskJobStatusDir:plan.stateRoot,
-  });
+  if(plan.taskName!==TASK||plan.launcher!==LAUNCHER)
+    throw Error('PRELOGIN_AGENT_V6_PLAN_IDENTITY_MISMATCH');
+  // A new stage is not an installed protected supervisor. Never emit an
+  // executable NWJOB3 fallback, even if an older helper is still on disk.
+  // Do not read credentials or invoke a child from this staging artifact.
+  return '\uFEFF'+[
+    "$ErrorActionPreference='Stop'",
+    '# NEXOWIRE_AGENT_TASK_JOB_GUARD_V6',
+    '# NEXOWIRE_AGENT_TASK_JOB_STAGE_ONLY',
+    "throw 'NATIVE_AGENT_TASK_JOB_PROTOCOL_MIGRATION_REQUIRED'",
+    '',
+  ].join('\r\n');
 }
 
 /** Read-only candidate identity check for an independently reviewed prelogin
@@ -123,7 +131,8 @@ export async function reviewSystemAgentV6InstalledIdentity(
         throw Error('PRELOGIN_AGENT_V6_LAUNCHER_HASH_MISMATCH');
       const script=bytes.toString('utf8');
       if(script.includes('# NEXOWIRE_AGENT_TASK_JOB_GUARD_V1')||
-         !script.includes('# NEXOWIRE_AGENT_TASK_JOB_GUARD_V6'))
+         script.includes('# NEXOWIRE_AGENT_TASK_JOB_STAGE_ONLY')||
+         !/^# NEXOWIRE_AGENT_TASK_JOB_GUARD_V6\r?$/m.test(script))
         throw Error('PRELOGIN_AGENT_V6_LAUNCHER_PROTOCOL_REQUIRED');
       return {digest,signature:stamp(held)};
     }finally{await handle.close();}
@@ -139,6 +148,41 @@ export async function reviewSystemAgentV6InstalledIdentity(
   return {launcherSha256:launcher.digest,helperSha256:helper.digest,
     launcherIdentity:launcher.signature,helperIdentity:helper.signature,
     activationAuthorized:false,releaseAuthorized:false};
+}
+
+/** Read-only installed binding shared by the two supervisor phases.
+ * Use the immutable, parsed signed binding, never a mutable input after await. */
+async function reviewPreloginSignedInstalledBinding(
+  plan:SystemAgentPreloginPlan,binding:Readonly<ScheduledAgentV6Binding>,
+){
+  if(binding.taskName!==plan.taskName||binding.sessionId!==0||
+     binding.principalSid!=='S-1-5-18')
+    throw Error('PRELOGIN_AGENT_V6_TASK_BINDING_MISMATCH');
+  const installed=await reviewSystemAgentV6InstalledIdentity(plan,{
+    launcherSha256:binding.launcherSha256,helperSha256:binding.helperSha256,
+  });
+  if(installed.launcherIdentity!==binding.launcherIdentity||
+     installed.helperIdentity!==binding.helperIdentity)
+    throw Error('PRELOGIN_AGENT_V6_INSTALLED_IDENTITY_MISMATCH');
+  return installed;
+}
+
+/** Forward review before any native process creation. Not activation. */
+export async function reviewSystemAgentV6ForwardEvidence(
+  plan:SystemAgentPreloginPlan,input:ScheduledAgentV6ForwardReviewInput,
+){
+  const evidence=reviewScheduledAgentV6ForwardEvidence(input);
+  const installed=await reviewPreloginSignedInstalledBinding({...plan},evidence.verifiedBinding);
+  return {...evidence,installed,activationAuthorized:false as const,releaseAuthorized:false as const};
+}
+
+/** Release review of exact suspended assignment; no native effect or grant. */
+export async function reviewSystemAgentV6ReleaseEvidence(
+  plan:SystemAgentPreloginPlan,input:ScheduledAgentV6ReviewInput,
+){
+  const evidence=reviewScheduledAgentV6Evidence(input);
+  const installed=await reviewPreloginSignedInstalledBinding({...plan},evidence.verifiedBinding);
+  return {...evidence,installed,activationAuthorized:false as const,releaseAuthorized:false as const};
 }
 
 function assertWindowsElevation():void{
@@ -381,6 +425,135 @@ async function assertSafeStageCleanup(plan:SystemAgentPreloginPlan):Promise<void
     throw new Error('PRELOGIN_AGENT_STATE_NOT_EMPTY');
 }
 
+type CleanupTaskObservation=Readonly<Pick<TaskProbe,'installed'|'state'|'identityVerified'|'description'>>;
+type DisabledRegistrationReceipt=Readonly<{registered:true;marker:string;definitionSha256:string;lastRunTimeTicks:string}>;
+const ATTEMPT_SEPARATOR=' install-attempt:';
+const ATTEMPT_UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+
+/** Read-only observations, never native drain or provider authorization. */
+export function reviewPreloginContainmentTask(task:CleanupTaskObservation,stageMarker:string):string|null{
+  if(!task.installed){
+    if(task.state!=='not-installed')throw Error('PRELOGIN_AGENT_TASK_VISIBILITY_UNVERIFIED');
+    return null;
+  }
+  if(!task.identityVerified)throw Error('PRELOGIN_AGENT_FOREIGN_TASK_UNINSTALL_DENIED');
+  const prefix=stageMarker+ATTEMPT_SEPARATOR;
+  if(task.description!==stageMarker&&!(task.description.startsWith(prefix)&&ATTEMPT_UUID.test(task.description.slice(prefix.length))))
+    throw Error('PRELOGIN_AGENT_TASK_MARKER_MISMATCH');
+  if(!['Ready','Running','Queued','Disabled'].includes(task.state))
+    throw Error('PRELOGIN_AGENT_TASK_STATE_UNKNOWN');
+  return task.description;
+}
+
+function parseDisabledRegistrationReceipt(value:unknown,marker:string):DisabledRegistrationReceipt{
+  const v=value as Partial<DisabledRegistrationReceipt>|null|undefined;
+  if(!v||v.registered!==true||v.marker!==marker||typeof v.definitionSha256!=='string'||
+     !/^[a-f0-9]{64}$/.test(v.definitionSha256)||typeof v.lastRunTimeTicks!=='string'||
+     !/^[0-9]{1,19}$/.test(v.lastRunTimeTicks))
+    throw Error('PRELOGIN_AGENT_REGISTRATION_READBACK_UNKNOWN');
+  return Object.freeze({registered:true,marker:v.marker,definitionSha256:v.definitionSha256,lastRunTimeTicks:v.lastRunTimeTicks});
+}
+
+export function reviewPreloginInstallRollbackReadback(
+  task:CleanupTaskObservation,stageMarker:string,attemptMarker:string,original:unknown,current:unknown,
+):void{
+  const prefix=stageMarker+ATTEMPT_SEPARATOR;
+  if(!attemptMarker.startsWith(prefix)||!ATTEMPT_UUID.test(attemptMarker.slice(prefix.length))||
+     reviewPreloginContainmentTask(task,stageMarker)!==attemptMarker||task.state!=='Disabled')
+    throw Error('PRELOGIN_AGENT_INSTALL_ROLLBACK_IDENTITY_UNVERIFIED');
+  const a=parseDisabledRegistrationReceipt(original,attemptMarker);
+  const b=parseDisabledRegistrationReceipt(current,attemptMarker);
+  if(a.definitionSha256!==b.definitionSha256||a.lastRunTimeTicks!==b.lastRunTimeTicks)
+    throw Error('PRELOGIN_AGENT_INSTALL_ROLLBACK_READBACK_CHANGED');
+}
+
+/** No real independent terminal/native fence provider exists yet. */
+export function assertPreloginIndependentRecoveryProvider():never{
+  throw Error('PRELOGIN_AGENT_INDEPENDENT_RECOVERY_PROVIDER_REQUIRED');
+}
+
+async function assertInertInstallStage(plan:SystemAgentPreloginPlan,original:StagedManifest):Promise<void>{
+  const manifest=await assertOwnedStage(plan);
+  if(manifest.marker!==original.marker||manifest.runtimeSha256!==original.runtimeSha256||
+     manifest.createdAt!==original.createdAt||
+     await fs.readFile(plan.launcher,'utf8')!==renderSystemAgentPreloginLauncher(plan)||
+     (await fs.readdir(plan.stateRoot)).length!==0)
+    throw Error('PRELOGIN_AGENT_INSTALL_ROLLBACK_STAGE_UNVERIFIED');
+}
+
+/** Recheck task identity inside the scheduler shell; this is not an
+ * independent native writer fence or an atomic compare-and-delete API. */
+function ownedTaskScript(expected:string):string[]{
+  return [
+    "$name="+ps(TASK),"$expected="+ps(expected),
+    "function Read-OwnedPreloginTask {",
+    "  $t=Get-ScheduledTask -TaskPath '\\' -TaskName $name -ErrorAction Stop",
+    "  if(@($t).Count -ne 1 -or ([string]$t.TaskPath) -cne '\\' -or ([string]$t.TaskName) -cne $name -or ([string]$t.Description) -cne $expected){throw 'PRELOGIN_AGENT_TASK_MARKER_MISMATCH'}",
+    "  $principal=[string]$t.Principal.UserId",
+    "  try{$principal=(New-Object System.Security.Principal.NTAccount($principal)).Translate([System.Security.Principal.SecurityIdentifier]).Value}catch{}",
+    "  if($principal -ne 'S-1-5-18'){throw 'PRELOGIN_AGENT_FOREIGN_PRINCIPAL'}",
+    "  if(([string]$t.Principal.LogonType) -ne 'ServiceAccount' -or ([string]$t.Principal.RunLevel) -ne 'Highest'){throw 'PRELOGIN_AGENT_FOREIGN_LOGON_TYPE'}",
+    "  if(@($t.Triggers).Count -ne 1 -or @($t.Triggers|Where-Object {$_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger'}).Count -ne 1){throw 'PRELOGIN_AGENT_FOREIGN_TRIGGER'}",
+    "  if(@($t.Actions).Count -ne 1 -or ([string]$t.Actions[0].Execute -ine "+ps(POWERSHELL)+") -or ([string]$t.Actions[0].Arguments -cne "+ps(LAUNCH_ARGS)+")){throw 'PRELOGIN_AGENT_FOREIGN_ACTION'}",
+    "  if(@('Ready','Running','Queued','Disabled') -cnotcontains ([string]$t.State)){throw 'PRELOGIN_AGENT_TASK_STATE_UNKNOWN'}",
+    "  return $t",
+    "}",
+    "function Read-PreloginRegistration {",
+    "  $t=Read-OwnedPreloginTask",
+    "  $service=New-Object -ComObject 'Schedule.Service' -ErrorAction Stop",
+    "  $service.Connect()",
+    "  $folder=$service.GetFolder('\\')",
+    "  $r=$folder.GetTask($name)",
+    "  if($null -eq $r -or ([string]$r.Path) -cne ('\\'+$name) -or ([string]$r.Definition.RegistrationInfo.Description) -cne $expected){throw 'PRELOGIN_AGENT_TASK_COM_IDENTITY_UNVERIFIED'}",
+    "  $d=$r.Definition",
+    "  $principal=[string]$d.Principal.UserId",
+    "  try{$principal=(New-Object System.Security.Principal.NTAccount($principal)).Translate([System.Security.Principal.SecurityIdentifier]).Value}catch{}",
+    "  if($principal -ne 'S-1-5-18' -or [int]($d.Principal.LogonType) -ne 5 -or [int]($d.Principal.RunLevel) -ne 1){throw 'PRELOGIN_AGENT_TASK_COM_PRINCIPAL_UNVERIFIED'}",
+    "  if([int]($d.Triggers.Count) -ne 1 -or [int]($d.Triggers.Item(1).Type) -ne 8){throw 'PRELOGIN_AGENT_TASK_COM_TRIGGER_UNVERIFIED'}",
+    "  if([int]($d.Actions.Count) -ne 1 -or [int]($d.Actions.Item(1).Type) -ne 0 -or ([string]$d.Actions.Item(1).Path) -ine "+ps(POWERSHELL)+" -or ([string]$d.Actions.Item(1).Arguments) -cne "+ps(LAUNCH_ARGS)+"){throw 'PRELOGIN_AGENT_TASK_COM_ACTION_UNVERIFIED'}",
+    "  return $r",
+    "}",
+    "function Read-DisabledPreloginRegistration {",
+    "  $t=Read-OwnedPreloginTask",
+    "  $r=Read-PreloginRegistration",
+    "  $instances=$r.GetInstances(0)",
+    "  if(([string]$t.State) -cne 'Disabled' -or $t.Settings.Enabled -ne $false -or $r.Enabled -ne $false -or [int]($r.State) -ne 1 -or $null -eq $instances -or $null -eq $instances.Count -or [int]($instances.Count) -ne 0){throw 'PRELOGIN_AGENT_TASK_CONTAINMENT_UNCONFIRMED'}",
+    "  $xml=[string]$r.Xml",
+    "  if([string]::IsNullOrWhiteSpace($xml)){throw 'PRELOGIN_AGENT_TASK_DEFINITION_UNVERIFIED'}",
+    "  $sha=[Security.Cryptography.SHA256]::Create()",
+    "  try{$digest=([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($xml)))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}",
+    "  if($null -eq $r.LastRunTime){throw 'PRELOGIN_AGENT_TASK_HISTORY_UNVERIFIED'}",
+    "  [pscustomobject]@{registered=$true;marker=$expected;definitionSha256=$digest;lastRunTimeTicks=([DateTime]$r.LastRunTime).Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)}",
+    "}",
+  ];
+}
+
+/** Private undo of this invocation's acknowledged, disabled inert task only.
+ * No terminal transition, lease release, stage removal or ambiguous retry. */
+async function rollbackOwnDisabledRegistration(
+  plan:SystemAgentPreloginPlan,manifest:StagedManifest,attemptMarker:string,original:DisabledRegistrationReceipt,
+):Promise<void>{
+  await assertInertInstallStage(plan,manifest);
+  const task=queryTaskState();
+  const current=taskShell([
+    "$ErrorActionPreference='Stop'",...ownedTaskScript(attemptMarker),
+    "Read-DisabledPreloginRegistration|ConvertTo-Json -Compress",
+  ].join('\n'));
+  reviewPreloginInstallRollbackReadback(task,manifest.marker,attemptMarker,original,current);
+  const result=taskShell([
+    "$ErrorActionPreference='Stop'",...ownedTaskScript(attemptMarker),
+    "$before=Read-DisabledPreloginRegistration",
+    "if($before.definitionSha256 -cne "+ps(original.definitionSha256)+" -or $before.lastRunTimeTicks -cne "+ps(original.lastRunTimeTicks)+"){throw 'PRELOGIN_AGENT_INSTALL_ROLLBACK_READBACK_CHANGED'}",
+    "Unregister-ScheduledTask -TaskPath '\\' -TaskName $name -Confirm:$false -ErrorAction Stop",
+    PRELOGIN_AGENT_TASK_VISIBILITY_PS,
+    "$visibility=Read-PreloginTaskVisibility",
+    "if($visibility -cne 'not-installed'){throw 'PRELOGIN_AGENT_UNREGISTER_READBACK_UNVERIFIED'}",
+    "[pscustomobject]@{unregistered=$true}|ConvertTo-Json -Compress",
+  ].join('\n')) as {unregistered?:unknown};
+  if(result.unregistered!==true||queryTaskState().state!=='not-installed')
+    throw Error('PRELOGIN_AGENT_TASK_INSTALL_ROLLBACK_UNKNOWN');
+}
+
 /** Register only the own exact SYSTEM AtStartup task. No user-Agent handoff or
  * reboot occurs here. A verified SYSTEM Hub boot task is a prerequisite. */
 export async function installStagedSystemAgentPrelogin():Promise<SystemAgentPreloginStatus>{
@@ -396,11 +569,14 @@ export async function installStagedSystemAgentPrelogin():Promise<SystemAgentPrel
   if(!hub.installed||!['ready','running'].includes(hub.state))
     throw new Error('PRELOGIN_AGENT_TRUSTED_SYSTEM_HUB_BOOT_REQUIRED');
   const manifest=await assertOwnedStage(plan);
+  await assertInertInstallStage(plan,manifest);
+  const attemptMarker=manifest.marker+ATTEMPT_SEPARATOR+randomUUID();
+  let original:DisabledRegistrationReceipt|undefined;
   const args=LAUNCH_ARGS;
   try{
     const result=taskShell([
       "$ErrorActionPreference='Stop'",
-      "$name="+ps(plan.taskName),
+      ...ownedTaskScript(attemptMarker),
       "$task=Get-ScheduledTask -TaskPath '\\' -TaskName $name -ErrorAction SilentlyContinue",
       "if($task){throw 'PRELOGIN_AGENT_TASK_ALREADY_EXISTS'}",
       PRELOGIN_AGENT_TASK_VISIBILITY_PS,
@@ -410,17 +586,22 @@ export async function installStagedSystemAgentPrelogin():Promise<SystemAgentPrel
       "$trigger=New-ScheduledTaskTrigger -AtStartup",
       "$principal=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest",
       WINDOWS_NATIVE_AGENT_TASK_SETTINGS,
-      "Register-ScheduledTask -TaskPath '\\' -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "+ps(manifest.marker)+" | Out-Null",
-      "[pscustomobject]@{registered=$true}|ConvertTo-Json -Compress",
-    ].join('\n')) as {registered?:unknown};
-    if(result.registered!==true)throw new Error('PRELOGIN_AGENT_TASK_INSTALL_UNCONFIRMED');
+      "$settings.Enabled=$false",
+      "if($settings.Enabled -ne $false){throw 'PRELOGIN_AGENT_DISABLED_REGISTRATION_REQUIRED'}",
+      "Register-ScheduledTask -TaskPath '\\' -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "+ps(attemptMarker)+" | Out-Null",
+      "Read-DisabledPreloginRegistration|ConvertTo-Json -Compress",
+    ].join('\n'));
+    original=parseDisabledRegistrationReceipt(result,attemptMarker);
     const after=queryTaskState();
-    if(!after.installed||!after.identityVerified||after.description!==manifest.marker)
+    if(reviewPreloginContainmentTask(after,manifest.marker)!==attemptMarker||after.state!=='Disabled')
       throw new Error('PRELOGIN_AGENT_TASK_POST_INSTALL_IDENTITY_UNVERIFIED');
-    return await systemAgentPreloginStatus();
+    const status=await systemAgentPreloginStatus();
+    if(!status.installed||!status.taskIdentityVerified||status.taskState!=='Disabled')
+      throw Error('PRELOGIN_AGENT_TASK_POST_INSTALL_IDENTITY_UNVERIFIED');
+    return status;
   }catch(error){
-    // Scheduler can create the task before a later readback/JSON failure.
-    // Roll back only if the exact marker and trusted SYSTEM task match.
+    // A lost registration acknowledgement is UNKNOWN, not a cleanup grant.
+    // Only this invocation's acknowledged, disabled inert task can be undone.
     let observed:TaskProbe;
     try{observed=queryTaskState()}catch(probeError){
       throw new AggregateError([error,probeError],'PRELOGIN_AGENT_TASK_INSTALL_STATE_UNKNOWN');
@@ -428,9 +609,11 @@ export async function installStagedSystemAgentPrelogin():Promise<SystemAgentPrel
     if(!observed.installed&&observed.state!=='not-installed')
       throw new AggregateError([error],'PRELOGIN_AGENT_TASK_INSTALL_STATE_UNKNOWN');
     if(observed.installed){
-      if(!observed.identityVerified||observed.description!==manifest.marker)
+      if(!observed.identityVerified||observed.description!==attemptMarker)
         throw new AggregateError([error],'PRELOGIN_AGENT_FOREIGN_TASK_PRESERVED');
-      try{await uninstallSystemAgentPrelogin()}
+      if(!original)
+        throw new AggregateError([error],'PRELOGIN_AGENT_TASK_INSTALL_STATE_UNKNOWN');
+      try{await rollbackOwnDisabledRegistration(plan,manifest,attemptMarker,original)}
       catch(rollbackError){
         throw new AggregateError([error,rollbackError],'PRELOGIN_AGENT_TASK_INSTALL_ROLLBACK_FAILED');
       }
@@ -440,51 +623,62 @@ export async function installStagedSystemAgentPrelogin():Promise<SystemAgentPrel
 }
 
 
-/**
- * Controlled rollback: only remove our exact task and preserve the machine
- * identity, sealed token and operation journal for reconciliation. Never
- * touch the interactive owner Agent, its profile, or SYSTEM Hub Boot.
- */
+/** Local-owner scheduler containment only, not native Job drain/terminal ACK.
+ * Existing task identity, trusted runtime and elevation checks remain. */
+export async function stopSystemAgentPrelogin():Promise<SystemAgentPreloginStatus>{
+  const plan=planSystemAgentPrelogin(process.execPath,process.argv[1]??'');
+  ensureRuntime(plan);
+  const task=queryTaskState();
+  if(!task.installed){
+    if(task.state!=='not-installed')throw Error('PRELOGIN_AGENT_TASK_VISIBILITY_UNVERIFIED');
+    return await systemAgentPreloginStatus();
+  }
+  if(!task.identityVerified)throw Error('PRELOGIN_AGENT_FOREIGN_TASK_UNINSTALL_DENIED');
+  const manifest=await assertOwnedStage(plan);
+  const marker=reviewPreloginContainmentTask(task,manifest.marker);
+  if(marker===null)throw Error('PRELOGIN_AGENT_TASK_STATE_UNKNOWN');
+  const result=taskShell([
+    "$ErrorActionPreference='Stop'",...ownedTaskScript(marker),
+    "$t=Read-OwnedPreloginTask;$r=Read-PreloginRegistration;$instances=$r.GetInstances(0)",
+    "if($null -eq $instances -or $null -eq $instances.Count){throw 'PRELOGIN_AGENT_TASK_INSTANCES_UNVERIFIED'}",
+    "$wasActive=(([string]$t.State) -in @('Running','Queued') -or [int]($instances.Count) -ne 0)",
+    "if($t.Settings.Enabled -ne $false -or $r.Enabled -ne $false){Disable-ScheduledTask -TaskPath '\\' -TaskName $name -ErrorAction Stop|Out-Null}",
+    "$t=Read-OwnedPreloginTask;$r=Read-PreloginRegistration;$instances=$r.GetInstances(0)",
+    "if($t.Settings.Enabled -ne $false -or $r.Enabled -ne $false -or $null -eq $instances -or $null -eq $instances.Count){throw 'PRELOGIN_AGENT_TASK_CONTAINMENT_UNCONFIRMED'}",
+    "if($wasActive -or ([string]$t.State) -in @('Running','Queued') -or [int]($instances.Count) -ne 0){Stop-ScheduledTask -TaskPath '\\' -TaskName $name -ErrorAction Stop}",
+    "$clock=[Diagnostics.Stopwatch]::StartNew()",
+    "do{$t=Read-OwnedPreloginTask;$r=Read-PreloginRegistration;$instances=$r.GetInstances(0);if($null -eq $instances -or $null -eq $instances.Count){throw 'PRELOGIN_AGENT_TASK_INSTANCES_UNVERIFIED'};if(([string]$t.State) -ceq 'Disabled' -and $t.Settings.Enabled -eq $false -and $r.Enabled -eq $false -and [int]($r.State) -eq 1 -and [int]($instances.Count) -eq 0){break};Start-Sleep -Milliseconds 150}while($clock.ElapsedMilliseconds -lt 10000)",
+    "if(([string]$t.State) -cne 'Disabled' -or $t.Settings.Enabled -ne $false -or $r.Enabled -ne $false -or [int]($r.State) -ne 1 -or $null -eq $instances -or $null -eq $instances.Count -or [int]($instances.Count) -ne 0){throw 'PRELOGIN_AGENT_TASK_CONTAINMENT_UNCONFIRMED'}",
+    "[pscustomobject]@{contained=$true}|ConvertTo-Json -Compress",
+  ].join('\n')) as {contained?:unknown};
+  const after=queryTaskState();
+  if(result.contained!==true||reviewPreloginContainmentTask(after,manifest.marker)!==marker||after.state!=='Disabled')
+    throw Error('PRELOGIN_AGENT_TASK_CONTAINMENT_READBACK_UNKNOWN');
+  const status=await systemAgentPreloginStatus();
+  if(!status.installed||!status.taskIdentityVerified||status.taskState!=='Disabled')
+    throw Error('PRELOGIN_AGENT_TASK_CONTAINMENT_READBACK_UNKNOWN');
+  return {...status,schedulerContainment:'DISABLED_NO_SCHEDULER_INSTANCES',nativeDrainVerified:false};
+}
+
+/** Existing potentially effective task: coordinated uninstall requires the
+ * independent terminal/native fence boundary. Explicit STOP remains separate. */
 export async function uninstallSystemAgentPrelogin():Promise<SystemAgentPreloginStatus>{
   const plan=planSystemAgentPrelogin(process.execPath,process.argv[1]??'');
   ensureRuntime(plan);
   const task=queryTaskState();
   if(!task.installed){
-    if(task.state!=='not-installed')throw new Error('PRELOGIN_AGENT_TASK_VISIBILITY_UNVERIFIED');
+    if(task.state!=='not-installed')throw Error('PRELOGIN_AGENT_TASK_VISIBILITY_UNVERIFIED');
     return await systemAgentPreloginStatus();
   }
-  if(!task.identityVerified)throw new Error('PRELOGIN_AGENT_FOREIGN_TASK_UNINSTALL_DENIED');
+  if(!task.identityVerified)throw Error('PRELOGIN_AGENT_FOREIGN_TASK_UNINSTALL_DENIED');
   const manifest=await assertOwnedStage(plan);
-  if(task.description!==manifest.marker)
-    throw new Error('PRELOGIN_AGENT_TASK_MARKER_MISMATCH');
-  const result=taskShell([
-    "$ErrorActionPreference='Stop'",
-    "$name="+ps(TASK),
-    "$expected="+ps(manifest.marker),
-    "$t=Get-ScheduledTask -TaskPath '\\' -TaskName $name -ErrorAction Stop",
-    "if(([string]$t.Description) -cne $expected){throw 'PRELOGIN_AGENT_TASK_MARKER_MISMATCH'}",
-    "$principal=[string]$t.Principal.UserId",
-    "try{$principal=(New-Object System.Security.Principal.NTAccount($principal)).Translate([System.Security.Principal.SecurityIdentifier]).Value}catch{}",
-    "if($principal -ne 'S-1-5-18'){throw 'PRELOGIN_AGENT_FOREIGN_PRINCIPAL'}",
-    "if(([string]$t.Principal.LogonType) -ne 'ServiceAccount' -or ([string]$t.Principal.RunLevel) -ne 'Highest'){throw 'PRELOGIN_AGENT_FOREIGN_LOGON_TYPE'}",
-    "if(@($t.Triggers).Count -ne 1 -or @($t.Triggers|Where-Object {$_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger'}).Count -ne 1){throw 'PRELOGIN_AGENT_FOREIGN_TRIGGER'}",
-    "if(@($t.Actions).Count -ne 1 -or ([string]$t.Actions[0].Execute -ine "+ps(POWERSHELL)+") -or ([string]$t.Actions[0].Arguments -cne "+ps(LAUNCH_ARGS)+")){throw 'PRELOGIN_AGENT_FOREIGN_ACTION'}",
-    "if(([string]$t.State) -eq 'Running'){Stop-ScheduledTask -TaskPath '\\' -TaskName $name -ErrorAction Stop;Start-Sleep -Milliseconds 500}",
-    "Unregister-ScheduledTask -TaskPath '\\' -TaskName $name -Confirm:$false -ErrorAction Stop",
-    "$after=Get-ScheduledTask -TaskPath '\\' -TaskName $name -ErrorAction SilentlyContinue",
-    "if($after){throw 'PRELOGIN_AGENT_UNREGISTER_READBACK_FAILED'}",
-    PRELOGIN_AGENT_TASK_VISIBILITY_PS,
-    "$visibility=Read-PreloginTaskVisibility",
-    "if($visibility -cne 'not-installed'){throw 'PRELOGIN_AGENT_UNREGISTER_READBACK_UNVERIFIED'}",
-    "[pscustomobject]@{unregistered=$true}|ConvertTo-Json -Compress",
-  ].join('\n')) as {unregistered?:unknown};
-  if(result.unregistered!==true||queryTaskState().state!=='not-installed')
-    throw new Error('PRELOGIN_AGENT_TASK_UNINSTALL_UNCONFIRMED');
-  return await systemAgentPreloginStatus();
+  if(reviewPreloginContainmentTask(task,manifest.marker)===null)
+    throw Error('PRELOGIN_AGENT_TASK_STATE_UNKNOWN');
+  return assertPreloginIndependentRecoveryProvider();
 }
 
 export async function runSystemAgentPreloginLifecycleCommand(args:readonly string[]):Promise<void>{
-  if(args.length!==1)throw new Error('Usage: agent prelogin-status|prelogin-stage|prelogin-install|prelogin-uninstall');
+  if(args.length!==1)throw new Error('Usage: agent prelogin-status|prelogin-stage|prelogin-install|prelogin-stop|prelogin-uninstall');
   const action=args[0];
   const result=action==='prelogin-status'
     ? await systemAgentPreloginStatus()
@@ -492,8 +686,10 @@ export async function runSystemAgentPreloginLifecycleCommand(args:readonly strin
       ? await stageSystemAgentPrelogin()
       : action==='prelogin-install'
         ? await installStagedSystemAgentPrelogin()
-        : action==='prelogin-uninstall'
-          ? await uninstallSystemAgentPrelogin()
-          : (()=>{throw new Error('Unknown prelogin lifecycle action')})();
+        : action==='prelogin-stop'
+          ? await stopSystemAgentPrelogin()
+          : action==='prelogin-uninstall'
+            ? await uninstallSystemAgentPrelogin()
+            : (()=>{throw new Error('Unknown prelogin lifecycle action')})();
   process.stdout.write(JSON.stringify(await result,null,2)+'\n');
 }

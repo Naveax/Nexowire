@@ -14,7 +14,7 @@ export const WINDOWS_PLAN=Object.freeze({
  'test/ai03/protected-dispatch-credential-recheck.test.ts':Object.freeze(['e0d3ecdc465a0ccf2ddecc0f54ad6fc29a313592',1]),
  'test/ai03/protected-dispatch-mtls-client.test.ts':Object.freeze(['987af4c60fd0a93e718e63b842ac5c6950d1c50f',4]),
  'test/ai03/protected-dispatch-native-installation-readback.test.ts':Object.freeze(['61ef1709f0b2e88f8fd8efcd2ba9032e4429d468',1]),
- 'test/ai03/protected-dispatch-service.test.ts':Object.freeze(['ced75a452a4e062672f710f56e6c182613fe29bc',6]),
+ 'test/ai03/protected-dispatch-service.test.ts':Object.freeze(['8fa8403467f788ace4839df12aee947d663824fc',6]),
  'test/ai03/protected-native-completion-reader.test.ts':Object.freeze(['2810fc94aef1d7e29d1d02858580861d7c2b033e',2]),
  'test/ai03/production-authority-boundary.test.ts':Object.freeze(['09d3cbd09ded092aebd3c3a527572645b4419f6f',2])
 });

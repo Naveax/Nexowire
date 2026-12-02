@@ -5,6 +5,10 @@ import path from 'node:path';
 
 // Source-only acceptance. Never use a self-hosted runner or production DB.
 const pins = {
+ 'src/security/recovery-provider-readback.ts':'0219487c675ad15bebad848f2ea94d663237a88b',
+ 'src/security/recovery-legacy-admission.ts':'6b8b930cc6c5d82b5eedb9bbc0d0a9461783a1e2',
+ 'src/security/recovery-authority-contract.ts':'73d92a65a02505354ecacb1d1e7f27a5bdf7bf06',
+ 'src/security/protected-transfer-services-startup.ts':'1e41efa40f028118a3e24c27b86cd33062c56ab6',
   'native/windows-transfer-volume-flush.cs':'7a62bf6c027544dfceb14f3ca939d7d76eb2ced9',
   'src/agent/protected-transfer-receipt-store.ts':'8aa3a0748e35ba677124e594d45d2345f83299e8',
   'src/agent/windows-protected-transfer-publisher.ts':'c58489edc11eb54b9a01584868ff729b087d93bf',
@@ -15,9 +19,9 @@ const pins = {
   'test/mcp/ai07-postgres-transfer-authority.test.ts':'56d0504fd36473db49e7f678bbafdc6f23f1907b',
   'sql/large-transfer-authority.sql':'ab495d8c34b10cdd04f88e5ad1b2d40fde8b082d',
   'sql/core-broker-dispatch-authority.sql':'a120585a92d7ab41bb2d1a3aaf5c0bc31f9ca74b',
-  'src/security/postgres-protected-transfer-authority.ts':'7af2bbc273cfb67be2ca40b22bf6177788a67982',
-  'src/security/protected-transfer-authority.ts':'f4bfb778b17dd2c9005059605051ec27cca27f08',
-  'src/security/protected-transfer-service.ts':'17983b1635aac68c8de5e15712dddb939004f48d',
+  'src/security/postgres-protected-transfer-authority.ts':'69d5dbcb1076736a9b17fae51c0ab3bf13cefbca',
+  'src/security/protected-transfer-authority.ts':'7296d6f9c415aa18b735bbf01b95fb6daf52168d',
+  'src/security/protected-transfer-service.ts':'c685cfd58f3667ea4bd9f583b4044c81052227c9',
   'src/mcp/durable-large-transfer.ts':'5e5f5873fefba4724ee83bf7ac80a6296cbed726',
   'package-lock.json':'b4b0e6feacc5a340133363f68ff63b44ee649dc5'
 };

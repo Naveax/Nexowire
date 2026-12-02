@@ -551,3 +551,121 @@ test('real PostgreSQL protected revoke recovery: late independent drain cannot r
     await assert.rejects(recovered.beginIfCurrent(f.request(),f.broker,nonce()),denied('DISPATCH_STORE_GRANT_REVOKED'));
   }finally{await f.close();}
 });
+
+/** Synthetic SQL and witness readback: exercises the actual provider entry
+ * points and observer cancellation, not a production witness or PostgreSQL. */
+async function corePreflightFixture(proofs:readonly boolean[],witnessStates:readonly string[]=['UNANCHORED','UNANCHORED']){
+  const {ProtectedRecoveryWitnessReadback}=await import('../src/security/recovery-provider-readback.js');
+  const authorityId=randomUUID(),brokerId=randomUUID(),dispatchId=randomUUID();
+  const request:BrokerDispatchRequest={requestId:randomUUID(),fingerprint:'c'.repeat(64),capability:'files.write',
+    scope:{ownerId:randomUUID(),deviceId:randomUUID(),deviceEpoch:randomUUID(),sessionEpoch:randomUUID(),
+      ownerEpoch:1,expectedGeneration:1,requiredPrivilege:'CORE'}};
+  const broker:ProtectedBrokerEvidence={verified:true,brokerId,ownerEpoch:1,grantGeneration:1,
+    highIntegrityToken:true,signedProtectedImage:true,protectedParentAndImports:true};
+  const k=generateKeyPairSync('ed25519');
+  const witness=new ProtectedRecoveryWitnessReadback({authorityId,storeId:randomUUID(),endpoint:'https://127.0.0.1:1/v1/lifecycle/readback',
+    caPem:'-----BEGIN CERTIFICATE-----',clientCertificatePem:'-----BEGIN CERTIFICATE-----',clientKeyPem:'-----BEGIN PRIVATE KEY-----',
+    serverSpkiSha256:'1'.repeat(64),witnessPublicKeyPem:k.publicKey.export({type:'spki',format:'pem'}).toString(),
+    witnessSpkiSha256:createHash('sha256').update(k.publicKey.export({type:'spki',format:'der'})).digest('hex'),recoveryAckSpkiSha256:'2'.repeat(64)});
+  let connections=0,calls=0,reads=0;
+  const log:string[]=[],signals:AbortSignal[]=[];
+  Object.defineProperty(witness,'current',{value:async()=>{log.push('witness');return {state:witnessStates[reads++]};}});
+  const clock=Date.now(),anchor={lifecycle_store_id:null,lifecycle_sequence:null,lifecycle_head:null};
+  const pool:DispatchStorePool={async connect(){connections++;log.push('connect');return {
+    async query(sql){
+      if(sql.startsWith('SET '))return {rows:[]};
+      if(sql.includes("current_setting('fsync')"))return {rows:[{fsync:'on',full_page_writes:'on',recovery:false,
+        privileged_role:false,schema_create:false,history_delete:false,history_truncate:false,grant_provision:false,owner_rewrite:false}]};
+      if(sql.includes('to_jsonb(a)')){log.push('lock');return {rows:[{max_seen_ms:clock-1000,authority_row:anchor}]};}
+      if(sql.includes('SELECT lifecycle_store_id')&&sql.includes('FOR UPDATE'))return {rows:[anchor]};
+      if(sql.includes('clock_timestamp()'))return {rows:[{now_ms:clock}]};
+      if(sql.includes('SELECT * FROM core_dispatch.grants')){log.push('grant');return {rows:[{state:'ACTIVE',owner_id:request.scope.ownerId,
+        device_epoch:request.scope.deviceEpoch,session_epoch:request.scope.sessionEpoch,broker_id:brokerId,owner_epoch:1,generation:1,core_enabled:true}]};}
+      if(sql.includes('SELECT request_id FROM core_dispatch.claims'))return {rows:[]};
+      if(sql.includes('SELECT * FROM core_dispatch.claims'))return {rows:[{authority_id:authorityId,dispatch_id:dispatchId,
+        broker_id:brokerId,request,state:'RESERVED'}]};
+      if(sql.includes('SET sequence=sequence+1')){log.push('sequence');return {rows:[{sequence:1}]};}
+      if(sql.startsWith('INSERT INTO core_dispatch.claims')){log.push('reserve');return {rows:[]};}
+      if(sql.startsWith("UPDATE core_dispatch.claims SET state='RELEASED'")){log.push('release-claim');return {rows:[]};}
+      if(sql.includes('SET max_seen_ms=')){log.push('clock-write');return {rows:[]};}
+      if(['BEGIN','COMMIT','ROLLBACK'].includes(sql)){log.push(sql);return {rows:[]};}
+      return assert.fail('Unexpected synthetic SQL: '+sql);
+    },release(destroy){log.push('release:'+destroy);}
+  };}};
+  const baseConfig={authorityId,privateKeyPem,pool,recoveryWitness:witness,
+    async verifyProvenance(signal?:AbortSignal){assert.ok(signal instanceof AbortSignal);assert.equal(signal.aborted,false);
+      signals.push(signal);log.push('provenance'+(++calls));return {verified:proofs[calls-1]===true,authorityId,validUntil:Date.now()+30000};},
+    async readProtectedBroker(_request:BrokerDispatchRequest,signal?:AbortSignal){assert.ok(signal instanceof AbortSignal);
+      assert.equal(signal.aborted,false);log.push('broker');return broker;},
+    async verifyOwnerRevocation(){return false;},async verifyNativeDrain(){return false;}};
+  const make=(overrides:Partial<ConstructorParameters<typeof PostgresBrokerDispatchAuthority>[0]>={})=>
+    new PostgresBrokerDispatchAuthority({...baseConfig,...overrides});
+  const backend=make();
+  return {make,backend,request,broker,dispatchId,authorityId,log,signals,connections:()=>connections,
+    begin:()=>backend.beginIfCurrent(request,broker,nonce())};
+}
+test('CORE preflight rejects unverified, wrong-authority and expired proof before any DB access',async()=>{
+  const f=await corePreflightFixture([false]);
+  await assert.rejects(f.begin(),denied('DISPATCH_STORE_PROVENANCE_UNVERIFIED'));
+  for(const proof of [{verified:true,authorityId:randomUUID(),validUntil:Date.now()+30000},
+    {verified:true,authorityId:f.authorityId,validUntil:Date.now()-1}]){
+    const a=f.make({verifyProvenance:async()=>proof});
+    await assert.rejects(a.beginIfCurrent(f.request,f.broker,nonce()),denied('DISPATCH_STORE_PROVENANCE_UNVERIFIED'));
+  }
+  assert.equal(f.connections(),0);assert.deepEqual(f.log,['provenance1']);
+});
+test('CORE preflight is not cached: fresh locked denial precedes broker and grant',async()=>{
+  const f=await corePreflightFixture([true,false]);
+  await assert.rejects(f.begin(),denied('DISPATCH_STORE_PROVENANCE_UNVERIFIED'));
+  assert.deepEqual(f.log,['provenance1','connect','BEGIN','lock','witness','provenance2','ROLLBACK','release:false']);
+});
+test('CORE positive preflight does not bypass signed witness pending or freeze during transaction',async()=>{
+  const pending=await corePreflightFixture([true],['PENDING']);
+  await assert.rejects(pending.begin(),denied('DISPATCH_STORE_TRANSACTION_UNKNOWN'));
+  assert.deepEqual(pending.log,['provenance1','connect','BEGIN','lock','witness','ROLLBACK','release:false']);
+  const frozen=await corePreflightFixture([true,true,true,true],['UNANCHORED','FROZEN']);
+  await assert.rejects(frozen.begin(),denied('DISPATCH_STORE_TRANSACTION_UNKNOWN'));
+  assert.ok(frozen.log.includes('reserve'));assert.ok(!frozen.log.includes('COMMIT'));assert.ok(!frozen.log.includes('clock-write'));
+  assert.deepEqual(frozen.log.slice(-4),['provenance4','witness','ROLLBACK','release:false']);
+});
+test('CORE reserve staged before fresh precommit denial is rolled back without a returned permit',async()=>{
+  const f=await corePreflightFixture([true,true,true,false]);
+  await assert.rejects(f.begin(),denied('DISPATCH_STORE_PROVENANCE_UNVERIFIED'));
+  assert.deepEqual(f.log,['provenance1','connect','BEGIN','lock','witness','provenance2','broker','grant',
+    'provenance3','broker','grant','sequence','reserve','provenance4','ROLLBACK','release:false']);
+});
+test('CORE original release also requires fresh precommit provenance and does not return on denial',async()=>{
+  const f=await corePreflightFixture([true,true,false]);
+  await assert.rejects(f.backend.release({dispatchId:f.dispatchId,brokerId:f.broker.brokerId,request:f.request}),
+    denied('DISPATCH_STORE_PROVENANCE_UNVERIFIED'));
+  assert.deepEqual(f.log,['provenance1','connect','BEGIN','lock','witness','provenance2','release-claim','provenance3','ROLLBACK','release:false']);
+});
+test('CORE positive path uses four independent provenance signals, two witness reads and unchanged reserve checks',async()=>{
+  const f=await corePreflightFixture([true,true,true,true]);
+  const result=decoded(await f.begin());
+  assert.equal(result.requestId,f.request.requestId);assert.equal(result.kind,'broker_dispatch_permit_v1');
+  assert.deepEqual(f.log,['provenance1','connect','BEGIN','lock','witness','provenance2','broker','grant','provenance3',
+    'broker','grant','sequence','reserve','provenance4','witness','clock-write','COMMIT','release:false']);
+  assert.equal(new Set(f.signals).size,4);assert.ok(f.signals.every(signal=>signal.aborted));
+});
+test('CORE provenance preflight rejects same-chain reentry before callback or database',async()=>{
+  const f=await corePreflightFixture([true,true,true,true]);
+  const a=f.make({async verifyProvenance(){await assert.rejects(f.begin(),/LIFECYCLE_OBSERVER_LOCK_REENTRY_DENIED/);
+    throw Error('fixture observer refuses recursive admission');}});
+  await assert.rejects(a.beginIfCurrent(f.request,f.broker,nonce()),denied('DISPATCH_STORE_PROVENANCE_UNAVAILABLE'));
+  assert.equal(f.connections(),0);assert.deepEqual(f.log,[]);
+});
+test('CORE bounded preflight aborts late observer and denies late writer reentry without connecting',{timeout:12000},async()=>{
+  const f=await corePreflightFixture([true,true,true,true]);
+  let signal:AbortSignal|undefined,finish!:()=>void,completed!:()=>void;
+  const held=new Promise<void>(resolve=>{finish=resolve}),late=new Promise<void>(resolve=>{completed=resolve});
+  const a=f.make({async verifyProvenance(active){signal=active;await held;
+    try{await assert.rejects(f.begin(),/LIFECYCLE_OBSERVER_LOCK_REENTRY_DENIED/);return {verified:true,authorityId:f.authorityId,validUntil:Date.now()+30000};}
+    finally{completed();}
+  }});
+  try{
+    await assert.rejects(a.beginIfCurrent(f.request,f.broker,nonce()),denied('DISPATCH_STORE_PROVENANCE_UNAVAILABLE'));
+    assert.ok(signal?.aborted);assert.equal(f.connections(),0);
+  }finally{finish();await late;}
+  assert.equal(f.connections(),0);assert.deepEqual(f.log,[]);
+});

@@ -53,7 +53,10 @@ export type VerifiedPrincipalResolver =
  * of the Agent+gateway snapshot. This callback is NOT itself such proof.
  */
 export type IndependentProvenanceCheck =
-  ()=>Promise<{verified:boolean;authorityId:string;validUntil:number}>;
+  (signal?:AbortSignal)=>Promise<{verified:boolean;authorityId:string;validUntil:number}>;
+// Read-only authentication/provenance observation, never admission or effect.
+// Implementations must propagate cancellation to external I/O; abort/timeout
+// is not proof that the remote operation actually stopped.
 
 export interface WitnessOperatorIntent {
   kind:'enroll'|'migrate'|'freeze'|'bind_session'|'grant_core'|

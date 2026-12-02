@@ -18,7 +18,7 @@ export const INSTALLER_FIXTURES=Object.freeze({
 export const RUNTIME_FIXTURES=Object.freeze({
   'test/mcp/ai07-transfer-startup.test.ts':Object.freeze({blob:'857417b5e91004f3b7f4976a458478a04e7abff7',minimum:7,timeoutMs:180000}),
   'test/ai03/native-effect-startup-boundary.test.ts':Object.freeze({blob:'ac0b8808742debe2d05d7ed76002fa6a959e5b5d',minimum:3,timeoutMs:180000}),
-  'test/windows-user-bundle.test.ts':Object.freeze({blob:'c2d4adfbdb4f765a3c345c24e9a2d71c890dd1d5',minimum:4,timeoutMs:180000}),
+  'test/windows-user-bundle.test.ts':Object.freeze({blob:'3b83da43b1c119e25083c0145117488fdf068323',minimum:4,timeoutMs:180000}),
   'test/ai05/core-broker-install-mode.test.ts':Object.freeze({blob:'4e21a7aabc860495881199ac9805c73cc622065a',minimum:4,timeoutMs:180000}),
   'test/ai05/core-existing-agent-broker.test.ts':Object.freeze({blob:'17fe80b78825299efa4f351ec4399a61728a978a',minimum:4,timeoutMs:180000}),
   'test/ai05/core-native-hotkey-alias.test.ts':Object.freeze({blob:'c79b488372677933dd7210fe501a6c94494821d0',minimum:1,timeoutMs:120000}),
@@ -38,20 +38,24 @@ const coreDependencies=Object.freeze({
   'src/agent/privileged-broker.ts':'6fe4ade7e4f79fe981703717f6d3271d595b99a3',
 });
 const installerDependencies=Object.freeze({
+  'scripts/release-review-isolation.ts':'9ba606507ece6ab471847d6666cd533e7941284f',
   'scripts/smoke-windows-user-setup.ts':'1e2c9ab56121e89013c72fb595df02822093b7ce',
-  'scripts/build-windows-user-bundle.ts':'3f71be3ce204e25b68fdf94d7bc33035e864f58f',
+  'scripts/build-windows-user-bundle.ts':'8defd0ce4766d430a206348e8c7771ca135ca395',
 });
 const runtimeDependencies=Object.freeze({
+ 'scripts/release-review-isolation.ts':'9ba606507ece6ab471847d6666cd533e7941284f',
+ 'src/security/recovery-provider-readback.ts':'0219487c675ad15bebad848f2ea94d663237a88b',
+ 'src/security/recovery-legacy-admission.ts':'6b8b930cc6c5d82b5eedb9bbc0d0a9461783a1e2',
   'src/agent/privileged-broker.ts':'6fe4ade7e4f79fe981703717f6d3271d595b99a3',
   'src/agent/protected-transfer-startup.ts':'d095602080ffc7d35d5b5e3c7828e44314af7e5e',
   'src/installer/protected-transfer-helper-lifecycle.ts':'84f9cce7ee56744308e81b8f838d87f54fb8eba7',
   'src/mcp/http.ts':'5d3cc338c34700f5d0adb0ba8bc9214de3749213',
   'src/mcp/protected-transfer-hub-startup.ts':'bbbdbe94857ae6d44b7fe18e5cb88e7f41b96cef',
   'src/runtime.ts':'463ec7146556c264212520d55ed91685fa390937',
-  'src/security/protected-transfer-services-startup.ts':'0465a83ef5a6c32d64d0673a6b8cac10c71512a3',
+  'src/security/protected-transfer-services-startup.ts':'1e41efa40f028118a3e24c27b86cd33062c56ab6',
   'src/agent/windows-core-consent-transport.ts':'bcf994f6d23bc139ce43b26dcb77f8e1fdaf9cab',
   'src/agent/windows-core-console-provider.ts':'602844cc1b41a2a10421c74118bf64b105e3aff9',
-  'scripts/build-windows-user-bundle.ts':'3f71be3ce204e25b68fdf94d7bc33035e864f58f',
+  'scripts/build-windows-user-bundle.ts':'8defd0ce4766d430a206348e8c7771ca135ca395',
   // #1368 preserves pending v6 evidence during legacy receipt retention.
   'src/agent/native-agent-lifecycle.ts':'a2e1049af32518d25e41549be1ea78c8657b1d3b',
   // Reviewed #1285 additive protected transfer path. Retain strict exact pin;

@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.json",
+  "exclude": [
+    "src/security/recovery-anchored-authority-review.ts"
+  ]
+}
