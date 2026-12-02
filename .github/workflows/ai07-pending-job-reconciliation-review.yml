@@ -1,0 +1,48 @@
+name: AI-07 Pending Job Reconciliation Review
+on:
+  push:
+    branches:
+      - agent/nx-07-pending-job-reconciliation-review-20261202
+permissions:
+  contents: read
+jobs:
+  pending-review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - name: Verify exact frozen dependencies and real PostgreSQL CAS
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git rev-parse HEAD
+          test "$(git hash-object sql/large-transfer-authority.sql)" = ab495d8c34b10cdd04f88e5ad1b2d40fde8b082d
+          test "$(git hash-object sql/helper-selection-lifecycle-review.sql)" = 09a18ac5f64d282b5964740edddd6ad5d65cd866
+          test "$(git hash-object sql/legacy-terminal-cas-review.sql)" = fb6746cb1a81ff4894033df6bb8d36be36c1bf5d
+          test "$(git hash-object src/security/postgres-protected-transfer-authority.ts)" = 69d5dbcb1076736a9b17fae51c0ab3bf13cefbca
+          test "$(git hash-object src/mcp/durable-large-transfer.ts)" = 5e5f5873fefba4724ee83bf7ac80a6296cbed726
+          test "$(git hash-object src/agent/windows-protected-transfer-publisher.ts)" = c58489edc11eb54b9a01584868ff729b087d93bf
+          test "$(id -u)" != 0
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          python3 test/ai07/run-pending-job-cas-review.py | tee "$RUNNER_TEMP/nx07-pending-pg.txt"
+          grep -Fx 'REAL_PG_PENDING_JOB_CAS 19 PASS; synthetic SQL proof inputs; production provider/native effect NOT_RUN' "$RUNNER_TEMP/nx07-pending-pg.txt"
+      - name: Actual signed mTLS review and negative regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --import tsx --test test/ai07/transfer-pending-job-provider-review.test.cjs | tee "$RUNNER_TEMP/nx07-pending-provider.tap"
+          grep -Fx '# tests 10' "$RUNNER_TEMP/nx07-pending-provider.tap"
+          grep -Fx '# pass 10' "$RUNNER_TEMP/nx07-pending-provider.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-pending-provider.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-pending-provider.tap"
