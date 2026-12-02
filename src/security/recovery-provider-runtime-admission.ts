@@ -80,10 +80,10 @@ function channel(config:RecoveryProviderEndpoint,path:string,domain:string,r:Rec
       }catch{finish('UNKNOWN');}
     });
     const late=()=>signal?.aborted||process.hrtime.bigint()-started>=BigInt(timeout)*1000000n;
-    if(late())deny('LATE');const {value:p}=verifiedEnvelope(parse(body.toString('utf8')),key);
+    if(late())deny('LATE');const {value:p,envelope:receipt}=verifiedEnvelope(parse(body.toString('utf8')),key);
     fields(p,['domain','action','authorityId','storeId','nonce','requestSha256','issuedMs','expiresMs','result']);
     if(p.domain!==domain||p.action!==action||p.authorityId!==r.authorityId||p.storeId!==r.storeId||p.nonce!==req.nonce||p.requestSha256!==sha(raw)||late())deny('BINDING_DENIED');
-    const expiresMs=fresh(p);return {value:object(p.result),expiresMs};
+    const expiresMs=fresh(p);return {value:object(p.result),expiresMs,receipt};
   };
 }
 const admissionDomain='nexowire.lifecycle.runtime-admission.v1';
@@ -136,15 +136,18 @@ export class ProtectedRecoveryRuntimeAdmission {
     const expected={decision:'ADMISSION_EVIDENCE_ONLY',scopeSha256:digest(s),envelopeSha256:s.envelopeSha256,bindingSha256:s.bindingSha256,...this.#registrationValue(),ownerAccountId:s.ownerAccountId,ownerEpoch:s.ownerEpoch,directoryHead:s.directoryHead,...this.#ackIdentity()};
     for(const [k,x] of Object.entries(expected))if(v[k]!==x)deny('DIRECTORY_ADMISSION_DENIED');const expiresMs=fresh(v,Math.min(reply.expiresMs,s.deadlineMs));
     const after=await this.#w.current();this.#assertWitness(s,after);if(!same(before.head,after.head)||before.transitionSha256!==after.transitionSha256||expiresMs<=Date.now()||signal?.aborted)deny('ADMISSION_DIVERGED');
-    return {scope:s,head:after.head!,transitionSha256:after.transitionSha256,expiresMs};
+    return {scope:s,head:after.head!,transitionSha256:after.transitionSha256,expiresMs,admissionReceipt:reply.receipt};
   }
   async admit(raw:Uint8Array,signal?:AbortSignal):Promise<Scope>{return (await this.#admit(raw,signal)).scope;}
   // Never return a signature usable as an EffectAck. This is only a
   // nonce-bound proof that the registered remote signing domain answered.
-  async readAckCustody(raw:Uint8Array,signal?:AbortSignal){const {scope,head,transitionSha256,expiresMs}=await this.#admit(raw,signal);
-    const reply=await this.#ack('ATTEST_SIGNER_CUSTODY',{scopeSha256:digest(scope),head,...this.#ackIdentity()},signal),v=reply.value;
-    fields(v,['decision','scopeSha256','head','ackSpkiSha256','ackServiceIdentity','ackRegistrationReceiptSha256','ackCustodyReceiptSha256','issuedMs','expiresMs']);
-    const expected={decision:'CUSTODY_ATTESTATION_ONLY',scopeSha256:digest(scope),head,...this.#ackIdentity()};for(const [k,x] of Object.entries(expected))if(!same(v[k],x))deny('ACK_CUSTODY_DENIED');const expiry=fresh(v,Math.min(reply.expiresMs,expiresMs));
+  async readAckCustody(raw:Uint8Array,signal?:AbortSignal){const {scope,head,transitionSha256,expiresMs,admissionReceipt}=await this.#admit(raw,signal);
+    // The separate signer cannot extend the earlier directory approval. Pass
+    // its exact authenticated receipt and deadline, bind both in the reply.
+    const admissionReceiptSha256=digest(admissionReceipt),admissionExpiresMs=expiresMs;
+    const reply=await this.#ack('ATTEST_SIGNER_CUSTODY',{scopeSha256:digest(scope),head,admissionReceipt,admissionReceiptSha256,admissionExpiresMs,...this.#ackIdentity()},signal),v=reply.value;
+    fields(v,['decision','scopeSha256','head','admissionReceiptSha256','admissionExpiresMs','ackSpkiSha256','ackServiceIdentity','ackRegistrationReceiptSha256','ackCustodyReceiptSha256','issuedMs','expiresMs']);
+    const expected={decision:'CUSTODY_ATTESTATION_ONLY',scopeSha256:digest(scope),head,admissionReceiptSha256,admissionExpiresMs,...this.#ackIdentity()};for(const [k,x] of Object.entries(expected))if(!same(v[k],x))deny('ACK_CUSTODY_DENIED');const expiry=fresh(v,Math.min(reply.expiresMs,expiresMs));
     const after=await this.#w.current();this.#assertWitness(scope,after);if(!same(after.head,head)||after.transitionSha256!==transitionSha256||expiry<=Date.now()||signal?.aborted)deny('ACK_CUSTODY_DIVERGED');
     return Object.freeze({status:'ACK_SIGNER_ATTESTATION_MATCHED' as const,signerSpkiSha256:this.#ackPin,providerCustodyVerified:false as const,effectAuthorized:false as const});
   }
