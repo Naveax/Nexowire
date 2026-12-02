@@ -42,8 +42,12 @@ jobs:
             $source=(Resolve-Path 'test/fixtures/windows-scheduled-v6-writer-fence-native.c').Path
             $exe=Join-Path $work 'fixture.exe'
             $obj=Join-Path $work 'fixture.obj'
-            $cmd='"'+$vc+'" >nul && cl.exe /nologo /W4 /WX /O2 /utf-8 /Fo:"'+$obj+'" /Fe:"'+$exe+'" "'+$source+'" bcrypt.lib'
-            & cmd.exe /d /s /c ('"'+$cmd+'"')
+            $batch=Join-Path $work 'build.cmd'
+            $commands=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
+              ('cl.exe /nologo /W4 /WX /O2 /utf-8 /Fo:"'+$obj+'" /Fe:"'+$exe+'" "'+$source+'" bcrypt.lib'),
+              'exit /b %errorlevel%')
+            [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
+            & cmd.exe /d /c $batch
             if($LASTEXITCODE -ne 0){throw 'NATIVE_BUILD_FAILED'}
             Write-Host "NX_FENCE_BUILD_PASS $((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash)"
             $descriptor=Join-Path $work 'descriptor.bin'
