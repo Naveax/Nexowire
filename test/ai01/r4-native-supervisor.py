@@ -49,6 +49,7 @@ class NativeR4(DurableTests):
         # Proposal for lab identity codec only, not deployed enrollment.
         self.nativefile=dh({'domain':'nexowire.lab.ntfs-descriptor.v1','volumeSerialHex':self.vol,'fileIdHex':self.fid,'descriptorSha256':self.file_sha})
         self.native=None;self.terminal=None;self.drop=False;self.dropped=threading.Event();self.signed=0;self.receipts=[]
+        self.pause_reply=False;self.reply_committed=threading.Event();self.reply_continue=threading.Event();self.reply_finished=threading.Event()
         self.c['principals']=[{'certificateSha256':self.fp,'notBeforeMs':ms()-100,'expiresMs':ms()+120000,'actions':['RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER']}]
         self.c['tls']={'certificateFile':str(self.p/'server.pem'),'keyFile':str(self.p/'server.key'),'clientCaFile':str(self.p/'ca.pem'),'serverSpkiSha256':self.pin}
         outer=self
@@ -86,6 +87,20 @@ class NativeR4(DurableTests):
         self.app0=Application(self.c,self.witnesskey.public_key(),None,self.g)
         class LossHandler(Handler):
             def do_POST(self):
+                if outer.pause_reply:
+                    # Test the real client cancellation/timeout after R4
+                    # committed but before the signed response was received.
+                    outer.pause_reply=False;self.close_connection=True
+                    try:
+                        n=int(self.headers['Content-Length']);raw=self.rfile.read(n)
+                        out=outer.app0.handle(self.path,raw,self.connection.getpeercert(binary_form=True))
+                        outer.reply_committed.set()
+                        if not outer.reply_continue.wait(2):return
+                        self.send_response(200);self.send_header('Content-Type','application/json')
+                        self.send_header('Content-Length',str(len(out)));self.send_header('Connection','close');self.end_headers();self.wfile.write(out)
+                    except OSError:pass
+                    finally:outer.reply_finished.set()
+                    return
                 if not outer.drop:return super().do_POST()
                 outer.drop=False;self.close_connection=True
                 n=int(self.headers['Content-Length']);raw=self.rfile.read(n)
@@ -194,7 +209,50 @@ class NativeR4(DurableTests):
     def test_native_foreign_nonce(self):self.negative_terminal('foreign_nonce')
     def test_native_foreign_intent(self):self.negative_terminal('foreign_intent')
 
+    def cancelled_or_timed_out_after_commit(self,cancel):
+        v=self.scope('SCHEDULER_FORWARD');self.open_native(v)
+        self.native.command('RESERVE_SENT');self.native.phase='RESERVE_SENT'
+        q={'domain':WRITER,'action':'RESERVE_ORDINARY_WRITER','authorityId':self.j.a,'storeId':self.j.s,'nonce':h(u()),'payload':{'scope':v}}
+        ctx=ssl.create_default_context(cafile=str(self.p/'ca.pem'));ctx.minimum_version=ctx.maximum_version=ssl.TLSVersion.TLSv1_3;ctx.load_cert_chain(str(self.p/'client.pem'),str(self.p/'client.key'))
+        self.pause_reply=True
+        with contextlib.closing(http.client.HTTPSConnection('127.0.0.1',self.server.server_port,context=ctx,timeout=3)) as con:
+            con.connect()
+            from cryptography import x509
+            from cryptography.hazmat.primitives import serialization
+            cert=x509.load_der_x509_certificate(con.sock.getpeercert(binary_form=True))
+            self.assertEqual(sha(cert.public_key().public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo)),self.pin)
+            raw=canonical(q);con.request('POST','/v1/lifecycle/ordinary-writer',body=raw,headers={'Content-Type':'application/json','Connection':'close'})
+            try:
+                self.assertTrue(self.reply_committed.wait(3),'R4 commit not observed')
+                self.assertEqual(read(self.j)[2]['ordinaryWriter']['status'],'PENDING')
+                self.assertEqual(self.compete(),2)
+                if cancel:
+                    con.sock.shutdown(socket.SHUT_RDWR);con.close()
+                else:
+                    con.sock.settimeout(.1)
+                    with self.assertRaises(TimeoutError):con.getresponse()
+                    con.close()
+                # No status transition/settlement after a timeout or cancellation.
+                self.close_native('OS_CLOSED_UNKNOWN')
+            finally:self.reply_continue.set()
+        self.assertTrue(self.reply_finished.wait(3))
+        self.assertEqual(read(self.j)[2]['ordinaryWriter']['scope'],v)
+        self.assertEqual(read(self.j)[2]['ordinaryWriter']['status'],'PENDING')
+        self.assertEqual(self.signed,1)
+        print('NX_R4_CASE '+('client_cancel' if cancel else 'client_timeout')+'_after_commit_pending_preserved PASS',flush=True)
+    def test_freshness_client_cancel_after_commit(self):self.cancelled_or_timed_out_after_commit(True)
+    def test_freshness_client_timeout_after_commit(self):self.cancelled_or_timed_out_after_commit(False)
+    def test_freshness_pre_cancel_no_rpc(self):
+        v=self.scope('SCHEDULER_RELEASE');before=read(self.j);self.open_native(v)
+        # The caller is cancelled before any network submission; never
+        # fabricate settlement or send reserve after cancellation.
+        self.close_native('OS_CLOSED_UNKNOWN')
+        self.assertEqual(read(self.j),before);self.assertEqual(self.signed,0)
+        print('NX_R4_CASE pre_cancel_no_reservation_or_settlement PASS',flush=True)
+
 if __name__=='__main__':
-    names=[n for n in NativeR4.__dict__ if n.startswith('test_native_')]
+    import sys
+    prefix='test_freshness_' if '--freshness-only' in sys.argv else 'test_native_'
+    names=[n for n in NativeR4.__dict__ if n.startswith(prefix)]
     result=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(NativeR4(n) for n in names))
     raise SystemExit(not result.wasSuccessful())
