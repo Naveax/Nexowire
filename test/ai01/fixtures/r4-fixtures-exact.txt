@@ -1,0 +1,648 @@
+===== BEGIN FILE test_external_checkpoint.py | 16595 bytes | SHA256 c74d5a5886359267b942ebc66d24d77bf7558e7538b67ac0818085af7c7773e8 =====
+"""Isolated tests: actual separate-process SQLite checkpoint + TLS1.3 mTLS.
+Ephemeral policy and signer are TEST ONLY, not production consent/custody.
+"""
+import contextlib, multiprocessing as mp, os, shutil, ssl, subprocess, tempfile, threading, unittest
+from pathlib import Path
+CTX=mp.get_context('spawn')
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519, ec
+from provider import Journal, Witness, Directory, Denied, sha, need, dh, canonical, b64, ms, REG
+from test_provider import u,h,state,read,make_t,req,keypin
+from external_checkpoint import CheckpointStore,CheckpointServer,RemoteCheckpoint
+from checkpoint_adapter import CustodyAdapter
+
+class Policy:
+    def __init__(self,tenant,owner,crash=None):self.tenant=tenant;self.owner=owner;self.crash=crash;self.key=ed25519.Ed25519PrivateKey.generate()
+    def preflight(self,*args):
+        # Fixture only. The actual preflight must be read-only.
+        need(bool(self.tenant))
+    @contextlib.contextmanager
+    def hold(self,*args):
+        class Evidence:pass
+        e=Evidence();e.tenant_id=self.tenant;e.owner=self.owner
+        if args[0]=='directory' and getattr(self,'witness',None) is not None:
+            with contextlib.closing(self.witness.connect()) as db:
+                n,d,state=self.witness.latest(db);prev=db.execute('SELECT previous FROM journal WHERE seq=?',(n,)).fetchone()[0]
+            e.witness_journal_row={'sequence':str(n),'previous':prev,'digest':d,'state':state}
+        yield e
+    def sign(self,raw):
+        if self.crash=='sign':os._exit(93)
+        return self.key.sign(raw)
+
+def child_server(pipe,root,allowed,drop_action=None):
+    p=Path(root);ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.minimum_version=ctx.maximum_version=ssl.TLSVersion.TLSv1_3;ctx.verify_mode=ssl.CERT_REQUIRED;ctx.load_cert_chain(p/'server.pem',p/'server.key');ctx.load_verify_locations(cafile=p/'ca.pem')
+    class DropStore(CheckpointStore):
+        def apply(self,q,principal):
+            result=super().apply(q,principal)
+            if q['action']==drop_action:os._exit(94)
+            return result
+    srv=CheckpointServer(('127.0.0.1',0),DropStore(p/'external.sqlite'),ctx,allowed);pipe.send(srv.server_port);pipe.close();srv.serve_forever()
+
+def crash_provider(root,endpoint,pin,s,owner,t,where):
+    p=Path(root);r=RemoteCheckpoint(endpoint,str(p/'ca.pem'),str(p/'client.pem'),str(p/'client.key'),pin)
+    orig=r.call
+    def call(act,*args,**kw):
+        ans=orig(act,*args,**kw)
+        if act==where:os._exit(91)
+        return ans
+    r.call=call
+    gate=CustodyAdapter(r,s,Policy(s['tenantId'],owner));j=Journal(p/'local.sqlite','witness',s['authorityId'],s['storeId'])
+    Witness(j).run(req(j,'PREPARE_PENDING',t),'test',gate)
+
+class Cases(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.certs=tempfile.TemporaryDirectory();p=Path(cls.certs.name)
+        def run(*args):subprocess.run(['openssl',*args],cwd=p,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        run('req','-x509','-newkey','rsa:2048','-nodes','-keyout','ca.key','-out','ca.pem','-days','1','-subj','/CN=AI03 R3 Test CA','-addext','keyUsage=critical,keyCertSign,cRLSign')
+        for side in ('server','client','foreign'):
+            run('req','-newkey','rsa:2048','-nodes','-keyout',side+'.key','-out',side+'.csr','-subj','/CN='+side)
+            (p/(side+'.ext')).write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nauthorityKeyIdentifier=keyid,issuer\nsubjectKeyIdentifier=hash\nextendedKeyUsage='+('serverAuth\nsubjectAltName=IP:127.0.0.1\n' if side=='server' else 'clientAuth\n'))
+            run('x509','-req','-in',side+'.csr','-CA','ca.pem','-CAkey','ca.key','-CAcreateserial','-out',side+'.pem','-days','1','-extfile',side+'.ext')
+        cert=x509.load_pem_x509_certificate((p/'server.pem').read_bytes());cls.pin=sha(cert.public_key().public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo));cls.fp=sha(x509.load_pem_x509_certificate((p/'client.pem').read_bytes()).public_bytes(serialization.Encoding.DER))
+    @classmethod
+    def tearDownClass(cls):cls.certs.cleanup()
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.p=Path(self.tmp.name)
+        for x in Path(self.certs.name).glob('*.pem'):shutil.copyfile(x,self.p/x.name)
+        for x in Path(self.certs.name).glob('*.key'):shutil.copyfile(x,self.p/x.name)
+        self.s={k:u() for k in ('tenantId','authorityId','storeId','deviceId','installationLineageId')};self.owner={'ownerAccountId':u(),'ownerEpoch':'1','directoryHead':h('dir')}
+        self.j=Journal(self.p/'local.sqlite','witness',self.s['authorityId'],self.s['storeId']);self.j.initialize(state(self.owner));self.w=Witness(self.j)
+        self.old=self.checkpoint();self.store=CheckpointStore(self.p/'external.sqlite');self.store.create();self.store.enroll(self.s,'witness',self.old)
+        self.dj=Journal(self.p/'directory.sqlite','directory',self.j.a,self.j.s);self.dj.initialize({'registration':None,'registrationSha256':'0'*64});n,d,_=read(self.dj);self.dircp={'sequence':str(n),'hash':d};self.store.enroll(self.s,'directory',self.dircp)
+        self.s2={**self.s,'deviceId':u(),'installationLineageId':u()}
+        self.allowed={self.fp:[(self.s,'witness'),(self.s,'directory'),(self.s2,'witness')]};self.proc=None;self.start()
+    def start(self,drop_action=None):
+        a,b=CTX.Pipe(False);self.proc=CTX.Process(target=child_server,args=(b,str(self.p),self.allowed,drop_action),daemon=True);self.proc.start();b.close();self.assertTrue(a.poll(5));port=a.recv();a.close();self.endpoint=f'https://127.0.0.1:{port}/v1/checkpoint';self.r=self.remote()
+    def stop(self):
+        if self.proc is not None:self.proc.terminate();self.proc.join(5);self.proc=None
+    def tearDown(self):self.stop();self.tmp.cleanup()
+    def remote(self,side='client',pin=None):return RemoteCheckpoint(self.endpoint,str(self.p/'ca.pem'),str(self.p/(side+'.pem')),str(self.p/(side+'.key')),pin or self.pin)
+    def checkpoint(self):n,d,_=read(self.j);return {'sequence':str(n),'hash':d}
+    def call(self,act,cp=None,token=None,s=None,role='witness'):return self.r.call(act,s or self.s,role,cp or (self.dircp if role=='directory' else self.old),token)
+    def new(self):return {'sequence':'2','hash':h('new')}
+    def t(self):
+        t=make_t(self.j.a,self.j.s,read(self.j)[2],self.owner);t['scope'].update(deviceId=self.s['deviceId'],installationLineageId=self.s['installationLineageId']);prev=t['previous'];n=t['next']['sequence'];t['next']['hash']=dh(['nexowire.lifecycle.transition.v1',prev['sequence'],prev['hash'],n,[t['kind'],t['scope'],t['leaseId']]]);return t
+    def gate(self,tenant=None):
+        p=Policy(tenant or self.s['tenantId'],self.owner);p.witness=self.j
+        return CustodyAdapter(self.r,self.s,p)
+    def test_real_r2_commit_restart_stale_restore(self):
+        backup=self.p/'before.sqlite';shutil.copyfile(self.j.path,backup);t=self.t();g=self.gate()
+        result=self.w.run(req(self.j,'PREPARE_PENDING',t),'test',g,lambda x:(g.sign(b'response'),x)[1]);self.assertEqual(result['snapshot']['state'],'PENDING')
+        self.stop();self.start();self.w.run(req(self.j,'COMPARE_APPEND',t),'test',self.gate());self.assertEqual(read(self.j)[2]['state'],'COMMITTED')
+        oldj=Journal(backup,'witness',self.j.a,self.j.s)
+        with self.assertRaises(Denied):Witness(oldj).run(req(oldj,'READBACK'),'test',self.gate())
+    def test_same_authority_directory_witness_and_second_device_excluded(self):
+        token=self.call('ACQUIRE')
+        for s,role in ((self.s,'directory'),(self.s2,'witness')):
+            with self.assertRaises(Denied):self.call('ACQUIRE',s=s,role=role)
+        self.call('CONFIRM',token=token);self.call('RELEASE',token=token)
+        with self.assertRaises(Denied):self.call('ACQUIRE',s=self.s2)
+        with self.assertRaises(Exception):self.store.enroll(self.s2,'witness',self.old)
+    def test_real_signed_directory_rotation_serialized_with_witness(self):
+        op=ed25519.Ed25519PrivateKey.generate();d=Directory(self.dj,op.public_key());issuer=keypin(ed25519.Ed25519PrivateKey.generate());auth=keypin(ec.generate_private_key(ec.SECP256R1()))
+        r={**{k:self.s[k] for k in ('authorityId','storeId','deviceId','installationLineageId')},**{k:u() for k in ('directoryId','restoreEpoch','installationId','enrollmentId')},**self.owner,'generation':'1','grantGeneration':1,'revokeEpoch':0,'issuerPublicKeyPem':issuer['publicKeyPem'],'issuerSpkiSha256':issuer['spkiSha256'],'authenticatorPublicKeyPem':auth['publicKeyPem'],'authenticatorSpkiSha256':auth['spkiSha256'],'rpId':'core.fixture.invalid','credentialId':'AA','windowsUserSid':'S-1-5-21-100-200-300-1001','previousRegistrationSha256':'0'*64,'issuedMs':ms(),'expiresMs':ms()+20000}
+        def q(r):
+            raw=canonical(r);return {'authorityId':self.j.a,'storeId':self.j.s,'domain':REG,'action':'REGISTER','nonce':h(u()),'decision':{'payload':b64(raw),'signature':b64(op.sign(REG.encode()+b'\0'+raw))}}
+        self.assertFalse(d.run(q(r),'test',self.gate())['authorityGranted']);n,hh,_=read(self.dj);self.dircp={'sequence':str(n),'hash':hh}
+        rotate={**r,'generation':'2','ownerEpoch':'2','ownerAccountId':u(),'directoryHead':h('rotated'),'previousRegistrationSha256':dh(r),'issuedMs':ms(),'expiresMs':ms()+20000}
+        t=self.t();token=self.call('ACQUIRE')
+        with self.assertRaises(Denied):d.run(q(rotate),'test',self.gate())
+        self.assertEqual(read(self.dj)[2]['registration'],r)
+        self.call('CONFIRM',token=token);self.call('RELEASE',token=token)
+        self.assertFalse(d.run(q(rotate),'test',self.gate())['authorityGranted']);self.assertEqual(read(self.dj)[2]['registration'],rotate)
+        current={k:rotate[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')}
+        # Policy current owner fixture is advanced only after actual directory commit.
+        g=CustodyAdapter(self.r,self.s,Policy(self.s['tenantId'],current))
+        with self.assertRaises(Denied):self.w.run(req(self.j,'PREPARE_PENDING',t),'test',g)
+        self.assertEqual(self.checkpoint(),self.old)
+    def test_concurrent_single_winner(self):
+        results=[];barrier=threading.Barrier(2)
+        def worker():
+            barrier.wait()
+            try:results.append(self.call('ACQUIRE'))
+            except Denied:results.append(None)
+        a,b=threading.Thread(target=worker),threading.Thread(target=worker);a.start();b.start();a.join();b.join();self.assertEqual(sum(x is not None for x in results),1)
+    def test_foreign_tenant_device_lineage_and_store(self):
+        for k in ('tenantId','deviceId','installationLineageId','authorityId','storeId'):
+            with self.assertRaises(Denied):self.call('ACQUIRE',s={**self.s,k:u()})
+        # Even an allowlisted certificate cannot provision a foreign tenant.
+        with self.assertRaises(Denied):self.store.enroll({**self.s,'tenantId':u()},'directory',self.old)
+    def test_direct_adapter_foreign_transition_rejected_before_acquire(self):
+        t=make_t(self.j.a,self.j.s,read(self.j)[2],self.owner)
+        with self.assertRaises(Denied):self.w.run(req(self.j,'PREPARE_PENDING',t),'test',self.gate())
+        self.assertEqual(self.checkpoint(),self.old)
+        self.assertTrue(self.call('ACQUIRE'))
+    def test_unregistered_certificate_and_wrong_pin(self):
+        for remote in (self.remote('foreign'),self.remote(pin=h('wrong'))):
+            with self.assertRaises(Denied):remote.call('ACQUIRE',self.s,'witness',self.old)
+        self.assertTrue(self.call('ACQUIRE'))
+    def test_prepare_exact_monotonic_and_no_release(self):
+        token=self.call('ACQUIRE');new=self.new()
+        for v in (self.old,{'sequence':'3','hash':h('jump')}):
+            with self.assertRaises(Denied):self.call('PREPARE',v,token)
+        self.call('PREPARE',new,token)
+        for act,v in (('PREPARE',new),('CONFIRM',self.old),('RELEASE',new)):
+            with self.assertRaises(Denied):self.call(act,v,token)
+        self.call('CONFIRM',new,token);self.call('RELEASE',new,token)
+        with self.assertRaises(Denied):self.call('ACQUIRE')
+        self.assertTrue(self.call('ACQUIRE',new))
+    def test_foreign_token_role_and_replay(self):
+        token=self.call('ACQUIRE');new=self.new()
+        for kw in ({'token':h('fake')},{'token':token,'role':'directory'},{'token':token,'s':self.s2}):
+            with self.assertRaises(Denied):self.call('PREPARE',new,**kw)
+        self.call('PREPARE',new,token);self.call('CONFIRM',new,token)
+        with self.assertRaises(Denied):self.call('CONFIRM',new,token)
+        self.call('RELEASE',new,token)
+        with self.assertRaises(Denied):self.call('RELEASE',new,token)
+    def test_crash_after_external_prepare_before_local_commit(self):self.crash_case('PREPARE',False)
+    def test_crash_after_local_commit_and_external_confirm(self):self.crash_case('CONFIRM',True)
+    def crash_case(self,where,committed):
+        p=CTX.Process(target=crash_provider,args=(str(self.p),self.endpoint,self.pin,self.s,self.owner,self.t(),where));p.start();p.join(10);self.assertEqual(p.exitcode,91)
+        self.assertEqual(self.checkpoint()!=self.old,committed);self.stop();self.start()
+        with self.assertRaises(Denied):self.call('ACQUIRE',self.checkpoint())
+        with self.assertRaises(Denied):self.call('ACQUIRE',role='directory')
+    def test_lost_remote_prepare_response_durable_hold(self):
+        g=self.gate();original=self.r.call
+        def drop(act,*args,**kw):
+            val=original(act,*args,**kw)
+            if act=='PREPARE':raise OSError('simulated loss after real remote commit')
+            return val
+        self.r.call=drop
+        with self.assertRaises(OSError):self.w.run(req(self.j,'PREPARE_PENDING',self.t()),'test',g)
+        self.assertEqual(self.checkpoint(),self.old);self.stop();self.start()
+        with self.assertRaises(Denied):self.call('ACQUIRE')
+    def test_actual_socket_loss_after_external_prepare_commit(self):
+        import http.client
+        self.stop();self.start('PREPARE')
+        with self.assertRaises((OSError,http.client.RemoteDisconnected)):
+            self.w.run(req(self.j,'PREPARE_PENDING',self.t()),'test',self.gate())
+        self.proc.join(5);self.assertEqual(self.proc.exitcode,94);self.assertEqual(self.checkpoint(),self.old)
+        self.stop();self.start()
+        with self.assertRaises(Denied):self.call('ACQUIRE')
+        with self.store.txn() as db:
+            self.assertEqual(db.execute('SELECT pending_seq FROM checkpoint WHERE role=? AND device=?',('witness',self.s['deviceId'])).fetchone(),(2,))
+    def test_actual_socket_loss_after_external_confirmation(self):
+        import http.client
+        self.stop();self.start('CONFIRM')
+        with self.assertRaises((OSError,http.client.RemoteDisconnected)):
+            self.w.run(req(self.j,'PREPARE_PENDING',self.t()),'test',self.gate())
+        self.proc.join(5);self.assertEqual(self.proc.exitcode,94);self.assertNotEqual(self.checkpoint(),self.old)
+        self.stop();self.start()
+        with self.assertRaises(Denied):self.call('ACQUIRE',self.checkpoint())
+        with self.store.txn() as db:
+            self.assertEqual(db.execute('SELECT seq,pending_seq FROM checkpoint WHERE role=? AND device=?',('witness',self.s['deviceId'])).fetchone(),(2,None))
+    def test_wrong_policy_tenant_never_commits(self):
+        with self.assertRaises(Denied):self.w.run(req(self.j,'PREPARE_PENDING',self.t()),'test',self.gate(u()))
+        self.assertEqual(self.checkpoint(),self.old)
+        self.assertTrue(self.call('ACQUIRE'))
+    def test_sign_only_inside_confirmed_hold(self):
+        g=self.gate()
+        with self.assertRaises(Denied):g.sign(b'x')
+        def finalize(result):
+            with self.assertRaises(Denied):self.call('ACQUIRE',role='directory')
+            return g.sign(b'x')
+        self.assertEqual(len(self.w.run(req(self.j,'READBACK'),'test',g,finalize)),64)
+        with self.assertRaises(Denied):g.sign(b'x')
+        self.assertTrue(self.call('ACQUIRE',role='directory'))
+    def test_no_auto_initialization_or_reenrollment(self):
+        with self.assertRaises(FileExistsError):self.store.create()
+        with self.assertRaises(Exception):self.store.enroll(self.s,'witness',self.new())
+        with self.assertRaises(Denied):
+            with CheckpointStore(self.p/'missing.sqlite').txn():pass
+        self.assertFalse((self.p/'missing.sqlite').exists())
+
+if __name__=='__main__':unittest.main(verbosity=2)
+
+===== END FILE test_external_checkpoint.py =====
+===== BEGIN FILE test_provider.py | 19969 bytes | SHA256 fd8b529e8092231b6b002b2bfc6a09bc5af810130044e83c68778f6a761364f4 =====
+"""TEST ONLY. Ephemeral fixture trust; real SQLite and real subprocess crashes.
+Never imported by serve.py, no production adapter or authority.
+"""
+import contextlib, hashlib, http.client, json, os, sqlite3, ssl, subprocess, sys, tempfile, threading, unittest, uuid
+from pathlib import Path
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519, ec
+from provider import *
+from serve import Application, Server, tls_context
+
+def u():return str(uuid.uuid4())
+def h(s):return sha(s.encode())
+def keypin(k):
+    b=k.public_key().public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo);return {'publicKeyPem':k.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo).decode(),'spkiSha256':sha(b)}
+class TestGate:
+    # Actual separate disk checkpoint for crash test. This is NOT an independently
+    # operated provider or proof of real authorization or restore separation.
+    def __init__(self,owner,checkpoint=None,crash=None,key=None):self.owner=owner;self.file=Path(checkpoint) if checkpoint else None;self.crash=crash;self.key=key
+    def save(self,d):
+        if self.file is None:return
+        # SQLite durable checkpoint in separate file, persists across os._exit.
+        with contextlib.closing(sqlite3.connect(self.file)) as db:
+            db.execute('PRAGMA journal_mode=WAL');db.execute('PRAGMA synchronous=FULL');db.execute('CREATE TABLE IF NOT EXISTS checkpoint (id INTEGER PRIMARY KEY, record TEXT)');db.execute('INSERT OR REPLACE INTO checkpoint VALUES(1,?)',(json.dumps(d),));db.commit()
+    def read(self):
+        if self.file is None or not self.file.exists():return None
+        with contextlib.closing(sqlite3.connect(self.file)) as db:return json.loads(db.execute('SELECT record FROM checkpoint').fetchone()[0])
+    @contextlib.contextmanager
+    def hold(self,role,a,s,action,principal,request,checkpoint,state):
+        prior=self.read()
+        if prior is not None:need(prior=={'confirmed':checkpoint})
+        outer=self
+        class Custody:
+            owner=outer.owner
+            directory_registration=getattr(outer,'directory_registration',None)
+            def prepare(self,cp):
+                outer.save({'pending':cp,'previous':checkpoint})
+                if outer.crash=='before_commit':os._exit(91)
+            def committed(self,cp):
+                if outer.crash=='after_commit':os._exit(92)
+                outer.save({'confirmed':cp})
+        yield Custody()
+    def sign(self,b):return self.key.sign(b)
+
+def read(j):
+    with contextlib.closing(j.connect()) as db:return j.latest(db)
+def state(owner):return {'state':'COMMITTED','head':{'sequence':'0','hash':h('genesis')},'transitionSha256':h('anchor'),'transition':None,'owner':owner,'active':None}
+def make_t(a,s,old,owner,kind='CONSUME',active=None):
+    if active:
+        scope=active['scope'];lease=active['leaseId']
+    else:
+        scope={'authorityId':a,'storeId':s,**owner,**{k:u() for k in ('deviceId','installationLineageId','resourceId','bootId','sessionEpoch','authorizationId','attemptId','requestId')},**{k:h(k+u()) for k in ('transactionSha256','challenge','requestSha256','bindingSha256','envelopeSha256','signerSpkiSha256')},'generation':'1','purpose':'rollback','deadlineMs':ms()+28000};lease=u()
+    prev=old['head'];n=str(int(prev['sequence'])+1);body=[kind,scope,lease];t={'kind':kind,'scope':scope,'leaseId':lease,'previous':prev}
+    if kind=='TERMINAL':
+        t.update(originalConsume=active['next'],terminal={'outcome':'NO_EFFECT','evidenceSha256':h('proof')},operator=owner);body += [t['originalConsume'],t['terminal'],owner]
+    t['next']={'sequence':n,'hash':dh(['nexowire.lifecycle.transition.v1',prev['sequence'],prev['hash'],n,body])};return t
+def req(j,action,t=None):
+    q={'authorityId':j.a,'storeId':j.s,'action':action,'nonce':h(u()),'domain':READ if action=='READBACK' else MUT}
+    if t is not None:q.update(transition=t,transitionSha256=transition(t,j.a,j.s))
+    if action=='FREEZE_UNKNOWN':q['reason']='ACK_UNKNOWN'
+    return q
+
+def make_legacy(j,old,owner):
+    t={'authorityId':j.a,'storeId':j.s,'kind':'CORE_CLAIM','rowId':u(),'originalSha256':h('original'),'jobSha256':'0'*64,'originalState':'COMMITTED','previousSequence':old['head']['sequence'],'previousHash':old['head']['hash'],'outcome':'NO_EFFECT','evidenceSha256':h('terminal'),**owner,'frozenWitnessSha256':old['transitionSha256']}
+    t['nextHash']=sha('|'.join(['nexowire.lifecycle.legacy-terminal.v1']+[t[k] for k in LEG_BOUND]+[str(int(t['previousSequence'])+1)]+[t[k] for k in LEG_TAIL]).encode());return t
+
+def leg(j,action,p):return {'authorityId':j.a,'storeId':j.s,'action':action,'nonce':h(u()),'domain':LEG,'payload':p}
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name);self.a=u();self.s=u();self.owner={'ownerAccountId':u(),'ownerEpoch':'2','directoryHead':h('dir')};self.j=Journal(self.root/'w.sqlite','witness',self.a,self.s);self.j.initialize(state(self.owner));self.w=Witness(self.j);self.g=TestGate(self.owner)
+    def tearDown(self):self.tmp.cleanup()
+    def t(self):return make_t(self.a,self.s,read(self.j)[2],self.owner)
+    def call(self,act,t=None):return self.w.run(req(self.j,act,t),'test-only',self.g)['snapshot']
+    def test_pending_exclusion_restart_append_and_terminal(self):
+        t=self.t();self.assertEqual(self.call('PREPARE_PENDING',t)['state'],'PENDING');self.w=Witness(Journal(self.j.path,'witness',self.a,self.s))
+        with self.assertRaises(Denied):self.call('PREPARE_PENDING',self.t())
+        self.assertEqual(self.call('COMPARE_APPEND',t)['head'],t['next'])
+        with self.assertRaises(Denied):self.call('COMPARE_APPEND',t)
+        with self.assertRaises(Denied):self.call('PREPARE_PENDING',self.t())
+        terminal=make_t(self.a,self.s,read(self.j)[2],self.owner,'TERMINAL',t);self.call('PREPARE_PENDING',terminal);self.call('COMPARE_APPEND',terminal)
+        # Same transaction/authorization tombstone cannot be recycled with new head.
+        replay=make_t(self.a,self.s,read(self.j)[2],self.owner,'CONSUME',t)
+        with self.assertRaises(Denied):self.call('PREPARE_PENDING',replay)
+    def test_owner_rotation_between_prepare_and_append(self):
+        t=self.t();self.call('PREPARE_PENDING',t);self.g.owner={**self.owner,'ownerEpoch':'3','directoryHead':h('new')}
+        with self.assertRaises(Denied):self.call('COMPARE_APPEND',t)
+        self.assertEqual(self.call('FREEZE_UNKNOWN',t)['state'],'FROZEN');self.assertEqual(read(self.j)[2]['head'],t['previous'])
+    def test_pending_only_frozen_history_denied(self):
+        t=self.t();self.call('PREPARE_PENDING',t);self.call('FREEZE_UNKNOWN',t);q=req(self.j,'READ_FROZEN');q.update(local=t['previous'],operatorEvidence=b64(b'x'*64))
+        with self.assertRaises(Denied):self.w.run(q,'test-only',self.g)
+    def test_appended_frozen_history_exact(self):
+        t=self.t();self.call('PREPARE_PENDING',t);self.call('COMPARE_APPEND',t);self.call('FREEZE_UNKNOWN',t);q=req(self.j,'READ_FROZEN');q.update(local=t['previous'],operatorEvidence=b64(b'x'*64));self.assertEqual(self.w.run(q,'test-only',self.g)['transition'],t)
+        q['local']={'sequence':'5','hash':h('fake')}
+        with self.assertRaises(Denied):self.w.run(q,'test-only',self.g)
+    def test_real_process_death_before_and_after_commit(self):
+        for where,code,expected in [('before_commit',91,'COMMITTED'),('after_commit',92,'PENDING')]:
+            j=Journal(self.root/(where+'.sqlite'),'witness',self.a,self.s);j.initialize(state(self.owner));cp=self.root/(where+'-external.sqlite');t=make_t(self.a,self.s,read(j)[2],self.owner)
+            payload={'db':str(j.path),'a':self.a,'s':self.s,'owner':self.owner,'cp':str(cp),'where':where,'q':req(j,'PREPARE_PENDING',t)}
+            child=subprocess.run([sys.executable,__file__,'--crash-child'],input=json.dumps(payload),text=True,capture_output=True);self.assertEqual(child.returncode,code,child.stderr)
+            self.assertEqual(read(j)[2]['state'],expected);self.assertIn('pending',TestGate(self.owner,cp).read())
+            # Actual restarted process/store cannot turn unresolved checkpoint into clean response.
+            with self.assertRaises(Denied):Witness(j).run(req(j,'READBACK'),'test-only',TestGate(self.owner,cp))
+    def test_append_commit_before_reply_crash(self):
+        t=self.t();self.call('PREPARE_PENDING',t);cp=self.root/'external.sqlite';payload={'db':str(self.j.path),'a':self.a,'s':self.s,'owner':self.owner,'cp':str(cp),'where':'after_commit','q':req(self.j,'COMPARE_APPEND',t)}
+        child=subprocess.run([sys.executable,__file__,'--crash-child'],input=json.dumps(payload),text=True,capture_output=True);self.assertEqual(child.returncode,92,child.stderr);self.assertEqual(read(self.j)[2]['head'],t['next']);self.assertEqual(read(self.j)[2]['state'],'COMMITTED');self.assertIn('pending',TestGate(self.owner,cp).read())
+        with self.assertRaises(Denied):Witness(self.j).run(req(self.j,'READBACK'),'test-only',TestGate(self.owner,cp))
+    def test_restore_valid_old_prefix_denied_by_independent_checkpoint(self):
+        cp=self.root/'external.sqlite';g=TestGate(self.owner,cp);backup=self.root/'old.sqlite'
+        with contextlib.closing(self.j.connect()) as source,contextlib.closing(sqlite3.connect(backup)) as dest:source.backup(dest)
+        self.w.run(req(self.j,'PREPARE_PENDING',self.t()),'test-only',g);old=Journal(backup,'witness',self.a,self.s)
+        with self.assertRaises(Denied):Witness(old).run(req(old,'READBACK'),'test-only',g)
+    def test_frozen_legacy_same_journal_and_history(self):
+        t=self.t();self.call('PREPARE_PENDING',t);self.call('COMPARE_APPEND',t);self.call('FREEZE_UNKNOWN',t);old=read(self.j)[2];lt=make_legacy(self.j,old,self.owner)
+        challenge={**{k:lt[k] for k in ('authorityId','storeId','kind','rowId','originalSha256','jobSha256','originalState','ownerAccountId','ownerEpoch','directoryHead','frozenWitnessSha256')},'domain':'nexowire.lifecycle.legacy-terminal.mutation.v1','head':old['head'],'devices':[u()],'nonce':h(u())}
+        ks={name:ed25519.Ed25519PrivateKey.generate() for name in ('directory','CORE_WRITER')};self.w.legacy_keys={n:k.public_key() for n,k in ks.items()};self.g.directory_registration={'directoryId':u(),'directoryGeneration':'5','restoreEpoch':u(),'registrationSha256':h('registered'),**self.owner}
+        op=b64(b'x'*64)
+        def envelope(name,action,payload,result):
+            nonce=h(u());q={'domain':LEG,'action':action,'authorityId':self.a,'storeId':self.s,'nonce':nonce,'payload':payload};now=ms();raw=canonical({'domain':LEG,'action':action,'authorityId':self.a,'storeId':self.s,'nonce':nonce,'requestSha256':dh(q),'issuedMs':now,'expiresMs':now+4000,'result':{**result,'expiresMs':now+3000}});return {'payload':b64(raw),'signature':b64(ks[name].sign(raw))}
+        proofs={'directory':envelope('directory','VERIFY_TERMINAL_MUTATION',{'challenge':challenge,'operatorEvidence':op},{'decision':'TERMINAL_MUTATION_ONLY','challengeSha256':dh(challenge),'devices':challenge['devices'],**self.g.directory_registration}),'observations':[envelope('CORE_WRITER','READ_ORIGINAL_FENCE',{'challenge':challenge,'writer':'CORE_WRITER','deviceId':challenge['devices'][0]},{'challengeSha256':dh(challenge),'writer':'CORE_WRITER','deviceId':challenge['devices'][0],'permanentlyFenced':True,'outcome':'NO_EFFECT','evidenceSha256':h('test-fence')})]};lt['evidenceSha256']=dh(proofs);lt['nextHash']=sha('|'.join(['nexowire.lifecycle.legacy-terminal.v1']+[lt[k] for k in LEG_BOUND]+[str(int(lt['previousSequence'])+1)]+[lt[k] for k in LEG_TAIL]).encode())
+        prepare=leg(self.j,'PREPARE_FROZEN_TERMINAL',{'transition':lt,'challenge':challenge,'proofs':proofs,'operatorEvidence':b64(b'x'*64)})
+        self.assertEqual(legacy_run(self.w,prepare,'test-only',self.g)['state'],'FROZEN_PENDING')
+        with self.assertRaises(Denied):legacy_run(self.w,leg(self.j,'READ_FROZEN_TERMINAL_STATE',{}),'test-only',self.g)
+        self.w=Witness(Journal(self.j.path,'witness',self.a,self.s));self.assertEqual(legacy_run(self.w,leg(self.j,'APPEND_FROZEN_TERMINAL',{'transition':lt}),'test-only',self.g)['state'],'FROZEN_APPENDED');self.assertEqual(read(self.j)[2]['state'],'FROZEN')
+        q=leg(self.j,'READ_FROZEN_TERMINAL_HISTORY',{'local':old['head'],'kind':lt['kind'],'rowId':lt['rowId'],'operatorEvidence':b64(b'x'*64)})
+        self.assertEqual(legacy_run(self.w,q,'test-only',self.g)['transition'],lt)
+    def test_two_actual_sqlite_connections_one_pending_winner(self):
+        t1,t2=self.t(),self.t();barrier=threading.Barrier(2);results=[];lock=threading.Lock()
+        def attempt(t):
+            barrier.wait()
+            try:Witness(Journal(self.j.path,'witness',self.a,self.s)).run(req(self.j,'PREPARE_PENDING',t),'test-only',TestGate(self.owner));out='PENDING'
+            except (Denied,sqlite3.Error):out='DENIED'
+            with lock:results.append(out)
+        threads=[threading.Thread(target=attempt,args=(t,)) for t in (t1,t2)]
+        for x in threads:x.start()
+        for x in threads:x.join(5);self.assertFalse(x.is_alive())
+        self.assertEqual(sorted(results),['DENIED','PENDING']);self.assertEqual(read(self.j)[0],2)
+    def test_signing_failure_does_not_undo_durable_prepare(self):
+        c={'role':'witness','authorityId':self.a,'storeId':self.s,'databasePath':str(self.j.path),'principals':[{'certificateSha256':sha(b'fixture-client'),'notBeforeMs':ms()-100,'expiresMs':ms()+20000,'actions':['PREPARE_PENDING']} ]}
+        k=ed25519.Ed25519PrivateKey.generate();self.g.key=ed25519.Ed25519PrivateKey.generate();app=Application(c,k.public_key(),None,self.g);t=self.t()
+        with self.assertRaises(Exception):app.handle('/v1/lifecycle/transition',canonical(req(self.j,'PREPARE_PENDING',t)),b'fixture-client')
+        self.assertEqual(read(self.j)[2]['state'],'PENDING');self.assertEqual(read(self.j)[2]['transition'],t)
+    def test_wrong_scope_and_mutated_transition(self):
+        t=self.t();t['scope']['storeId']=u()
+        with self.assertRaises(Denied):self.call('PREPARE_PENDING',t)
+        self.assertEqual(read(self.j)[0],1)
+    def test_gate_failure_no_commit(self):
+        class DenyGate:
+            @contextlib.contextmanager
+            def hold(self,*args):raise Denied('NO_PROVIDER');yield
+        with self.assertRaises(Denied):self.w.run(req(self.j,'PREPARE_PENDING',self.t()),'test-only',DenyGate())
+        self.assertEqual(read(self.j)[0],1)
+    def test_registration_signed_cas_restart_replay_and_owner_epoch(self):
+        j=Journal(self.root/'d.sqlite','directory',self.a,self.s);j.initialize({'registration':None,'registrationSha256':'0'*64});op=ed25519.Ed25519PrivateKey.generate();d=Directory(j,op.public_key());issuer=keypin(ed25519.Ed25519PrivateKey.generate());auth=keypin(ec.generate_private_key(ec.SECP256R1()));r={'authorityId':self.a,'storeId':self.s,**{k:u() for k in ('directoryId','restoreEpoch','deviceId','installationId','installationLineageId','enrollmentId')},**self.owner,'generation':'1','grantGeneration':1,'revokeEpoch':0,'issuerPublicKeyPem':issuer['publicKeyPem'],'issuerSpkiSha256':issuer['spkiSha256'],'authenticatorPublicKeyPem':auth['publicKeyPem'],'authenticatorSpkiSha256':auth['spkiSha256'],'rpId':'core.fixture.invalid','credentialId':'AA','windowsUserSid':'S-1-5-21-100-200-300-1001','previousRegistrationSha256':'0'*64,'issuedMs':ms(),'expiresMs':ms()+20000}
+        def q(record,signer=op):
+            raw=canonical(record);return {'authorityId':self.a,'storeId':self.s,'domain':REG,'action':'REGISTER','nonce':h(u()),'decision':{'payload':b64(raw),'signature':b64(signer.sign(REG.encode()+b'\0'+raw))}}
+        first=q(r)
+        with self.assertRaises(Exception):d.run(q(r,ed25519.Ed25519PrivateKey.generate()),'test-only',self.g)
+        self.assertFalse(d.run(first,'test-only',self.g)['authorityGranted']);d=Directory(Journal(j.path,'directory',self.a,self.s),op.public_key())
+        with self.assertRaises(Denied):d.run(first,'test-only',self.g)
+        r2={**r,'generation':'2','previousRegistrationSha256':dh(r),'directoryHead':h('new'),'enrollmentId':u()}
+        with self.assertRaises(Denied):d.run(q(r2),'test-only',self.g)
+        r2['ownerEpoch']='3';self.assertFalse(d.run(q(r2),'test-only',self.g)['authorityGranted']);self.assertEqual(read(j)[2]['registration'],r2)
+        self.assertIn('operatorDecision',read(j)[2])
+    def test_mtls_wire_actual_socket_and_principal(self):
+        # Test-only keys and certificates, never shipped; real TLS handshake.
+        p=self.root;run=lambda *args:subprocess.run(['openssl',*args],cwd=p,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True)
+        run('req','-x509','-newkey','rsa:2048','-nodes','-keyout','ca.key','-out','ca.pem','-days','1','-subj','/CN=NX test CA','-addext','basicConstraints=critical,CA:TRUE','-addext','keyUsage=critical,keyCertSign,cRLSign','-addext','subjectKeyIdentifier=hash')
+        for side in ('server','client','other'):
+            run('req','-newkey','rsa:2048','-nodes','-keyout',side+'.key','-out',side+'.csr','-subj','/CN='+side)
+            (p/(side+'.ext')).write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nauthorityKeyIdentifier=keyid,issuer\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' if side=='server' else 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nauthorityKeyIdentifier=keyid,issuer\nextendedKeyUsage=clientAuth\n');run('x509','-req','-in',side+'.csr','-CA','ca.pem','-CAkey','ca.key','-CAcreateserial','-out',side+'.pem','-days','1','-extfile',side+'.ext')
+        signer=ed25519.Ed25519PrivateKey.generate();self.g.key=signer
+        cert=x509.load_pem_x509_certificate((p/'client.pem').read_bytes());fp=sha(cert.public_bytes(serialization.Encoding.DER));c={'role':'witness','authorityId':self.a,'storeId':self.s,'databasePath':str(self.j.path),'principals':[{'certificateSha256':fp,'notBeforeMs':ms()-100,'expiresMs':ms()+20000,'actions':['READBACK']}],'tls':{'certificateFile':str(p/'server.pem'),'keyFile':str(p/'server.key'),'clientCaFile':str(p/'ca.pem')}}
+        app=Application(c,signer.public_key(),None,self.g);server=Server(('127.0.0.1',0),app,tls_context(c));thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            def call(side,q,path='/v1/lifecycle/readback'):
+                ctx=ssl.create_default_context(cafile=str(p/'ca.pem'));ctx.minimum_version=ctx.maximum_version=ssl.TLSVersion.TLSv1_3
+                if side:ctx.load_cert_chain(str(p/(side+'.pem')),str(p/(side+'.key')))
+                conn=http.client.HTTPSConnection('127.0.0.1',server.server_port,context=ctx,timeout=3)
+                try:conn.request('POST',path,canonical(q),{'Content-Type':'application/json'});res=conn.getresponse();return res.status,res.read()
+                finally:conn.close()
+            q=req(self.j,'READBACK');status,raw=call('client',q);self.assertEqual(status,200);e=parse(raw);b=unb64(e['payload']);signer.public_key().verify(unb64(e['signature']),b);v=parse(b);self.assertEqual(v['requestSha256'],sha(canonical(q)));self.assertEqual(v['nonce'],q['nonce']);self.assertEqual(v['snapshot']['head'],read(self.j)[2]['head']);self.assertEqual(call('other',q)[0],503)
+            self.assertEqual(call('client',req(self.j,'PREPARE_PENDING',self.t()),'/v1/lifecycle/transition')[0],503)
+            with self.assertRaises((ssl.SSLError,ConnectionError,OSError)):call(None,q)
+        finally:server.shutdown();server.server_close();thread.join()
+
+if __name__=='__main__':
+    if '--crash-child' in sys.argv:
+        v=json.load(sys.stdin);j=Journal(v['db'],'witness',v['a'],v['s']);Witness(j).run(v['q'],'test-only',TestGate(v['owner'],v['cp'],v['where']));sys.exit(1)
+    unittest.main(verbosity=2)
+
+===== END FILE test_provider.py =====
+===== BEGIN FILE test_r4_durable.py | 14828 bytes | SHA256 ec3df4b4b1aaf3abc49024605e7038a21faebfd2c18195f1bd3be5e671922a8b =====
+"""Real SQLite/CAS and loopback mTLS ACK transport; all evidence is lab-only."""
+import contextlib,subprocess,ssl,threading,unittest,socket,sqlite3
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from provider import *
+from binding import *
+from checkpoint_adapter import CustodyAdapter
+from checkpoint_recovery import recover_exact,DOMAIN as RECOVERY
+from durable_operations import WRITER,ISSUE,ACK_DOMAIN,WRITER_EVIDENCE,ACK_EVIDENCE,WRITERS
+from test_external_checkpoint import Policy
+from test_r4_runtime import RuntimeTests
+from test_provider import u,h,keypin,read,req
+from serve import Application
+
+class DurableTests(RuntimeTests):
+    def setUp(self):
+        super().setUp();self.writerkeys={w:ed25519.Ed25519PrivateKey.generate() for w in WRITERS};self.ackevkey=ed25519.Ed25519PrivateKey.generate();self.witnesskey=ed25519.Ed25519PrivateKey.generate();self.nativefile=h('LAB file identity');self.sign_calls=0;self.lose=False;self.no_evidence=False;self.sign_error=None;self.ack_evidence_lifetime=4000
+        def run(*args):subprocess.run(['openssl',*args],cwd=self.p,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        run('req','-newkey','rsa:2048','-nodes','-keyout','ackserver.key','-out','ackserver.csr','-subj','/CN=ackserver');run('x509','-req','-in','ackserver.csr','-CA','ca.pem','-CAkey','ca.key','-CAcreateserial','-out','ackserver.pem','-days','1','-extfile',str(Path(self.certs.name)/'server.ext'))
+        cert=x509.load_pem_x509_certificate((self.p/'ackserver.pem').read_bytes());self.ackpin=sha(cert.public_key().public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo));outer=self
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+            def do_POST(self):
+                try:
+                    need(self.path=='/v1/lifecycle/sign-reserved-ack');need(sha(self.connection.getpeercert(binary_form=True))==outer.fp);q=parse(self.rfile.read(int(self.headers['Content-Length'])));v=q['payload'];outer.sign_calls+=1
+                    n,d,w=read(outer.j);need(w['ackIssuance']==v['issuance'] and w['ackIssuance']['ackSha256']==dh(v['ack']))
+                    with outer.store.txn() as db:
+                        need(db.execute("SELECT seq,hash,pending_seq FROM checkpoint WHERE role='witness'").fetchone()==(n,d,None));need(db.execute('SELECT confirmed FROM authority').fetchone()==(1,))
+                    out=canonical(outer.env(v['ack'],outer.ackkey))
+                    if outer.lose:self.connection.shutdown(socket.SHUT_RDWR);return
+                    self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(out)));self.end_headers();self.wfile.write(out)
+                except Exception as e:
+                    outer.sign_error=str(e);self.send_response(503);self.end_headers()
+        self.ackserver=ThreadingHTTPServer(('127.0.0.1',0),Handler);ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.minimum_version=ctx.maximum_version=ssl.TLSVersion.TLSv1_3;ctx.verify_mode=ssl.CERT_REQUIRED;ctx.load_cert_chain(self.p/'ackserver.pem',self.p/'ackserver.key');ctx.load_verify_locations(cafile=self.p/'ca.pem');self.ackserver.socket=ctx.wrap_socket(self.ackserver.socket,server_side=True);self.ackthread=threading.Thread(target=self.ackserver.serve_forever,daemon=True);self.ackthread.start()
+        self.c={'role':'witness','authorityId':self.j.a,'storeId':self.j.s,'databasePath':str(self.j.path),'instanceScope':{k:self.s[k] for k in INSTANCE_FIELDS},'originalAuthorizationSigner':keypin(self.issuer),'signer':keypin(self.witnesskey),'tls':{'serverSpkiSha256':self.pin},'legacyProofKeys':{},'durableOperations':{'directoryOperatorKey':keypin(self.operator),'writerKeys':{w:keypin(k) for w,k in self.writerkeys.items()},'ackEvidenceKey':keypin(self.ackevkey),'ackSigner':{**keypin(self.ackkey),'endpoint':f'https://127.0.0.1:{self.ackserver.server_port}/v1/lifecycle/sign-reserved-ack','caFile':str(self.p/'ca.pem'),'certificateFile':str(self.p/'client.pem'),'keyFile':str(self.p/'client.key'),'serverSpkiSha256':self.ackpin}},'principals':[{'certificateSha256':sha(b'lab principal'),'notBeforeMs':ms()-100,'expiresMs':ms()+30000,'actions':['RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER','ISSUE_COMMITTED_ACK']}]}
+        self.g=self.durable_gate();self.app0=Application(self.c,self.witnesskey.public_key(),None,self.g)
+    def tearDown(self):
+        if getattr(self,'ackserver',None):self.ackserver.shutdown();self.ackserver.server_close();self.ackthread.join(2)
+        super().tearDown()
+    def durable_gate(self):
+        outer=self
+        class P(Policy):
+            @contextlib.contextmanager
+            def hold(self,*args):
+                class E:pass
+                e=E();e.tenant_id=outer.s['tenantId'];e.owner=outer.owner;e.runtime_registration=outer.rr;e.original_authorization=outer.raw;e.enrolled_file_identity_sha256=outer.nativefile
+                with contextlib.closing(outer.dj.connect()) as db:
+                    n,d,x=outer.dj.latest(db);prev=db.execute('SELECT previous FROM journal WHERE seq=?',(n,)).fetchone()[0]
+                e.directory_journal_row={'sequence':str(n),'previous':prev,'digest':d,'state':x};e.directory_registration=outer.rr;q=args[5];act=q['action']
+                if act=='READ_PENDING_TERMINAL_CLAIM' and callable(getattr(outer,'pending_mapping',None)):e.pending_job_mapping=outer.pending_mapping(q['payload']['challenge'])
+                if not outer.no_evidence and act in ('RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER'):
+                    p=q['payload'];v=p['scope'];base={'domain':WRITER_EVIDENCE,'decision':'RESERVE_HELD_WRITER' if act=='RESERVE_ORDINARY_WRITER' else 'SETTLE_HELD_WRITER','scopeSha256':dh(v),'nonce':q['nonce'],'requestSha256':dh(q),'issuedMs':ms(),'expiresMs':ms()+4000}
+                    if act=='SETTLE_ORDINARY_WRITER':base.update(reservationSha256=p['reservationSha256'],outcome=p['outcome'],terminalEvidenceSha256=p['terminalEvidenceSha256'])
+                    e.ordinary_writer_evidence=outer.env(base,outer.writerkeys[v['writer']])
+                if not outer.no_evidence and act=='ISSUE_COMMITTED_ACK':
+                    p=q['payload'];base={'domain':ACK_EVIDENCE,'decision':'EXACT_CONSUME_COMMITTED_AND_FENCE_HELD','tenantId':outer.s['tenantId'],'consumeSha256':transition(p['transition'],outer.j.a,outer.j.s),'ackSha256':dh(p['ack']),'nonce':q['nonce'],'requestSha256':dh(q),'registrationSha256':outer.rr['registrationSha256'],'pgCommitSha256':h('LAB PG attestation not PG execution'),'nativeFenceSha256':h('LAB native fence'),'originalConsentSha256':h('LAB original consent'),'issuedMs':ms(),'expiresMs':ms()+outer.ack_evidence_lifetime};e.ack_commit_evidence=outer.env(base,outer.ackevkey)
+                yield e
+            def sign(self,raw):return outer.witnesskey.sign(raw)
+        return BoundGate(CustodyAdapter(self.r,self.s,P(self.s['tenantId'],self.owner)),self.c['instanceScope'],self.c['originalAuthorizationSigner'])
+    def rpc_d(self,act,p):
+        domain=ISSUE if act=='ISSUE_COMMITTED_ACK' else WRITER;path='/v1/lifecycle/ack-issuance' if domain==ISSUE else '/v1/lifecycle/ordinary-writer';q={'domain':domain,'action':act,'authorityId':self.j.a,'storeId':self.j.s,'nonce':h(u()),'payload':p};env=parse(self.app0.handle(path,canonical(q),b'lab principal'));raw=unb64(env['payload']);self.witnesskey.public_key().verify(unb64(env['signature']),raw);return parse(raw)['result']
+    def ws(self):
+        fields='authorityId storeId ownerAccountId ownerEpoch directoryHead directoryId directoryGeneration restoreEpoch registrationSha256 deviceId installationLineageId resourceId bootId sessionEpoch generation'.split();return {**{k:self.rr[k] for k in fields},'tenantId':self.s['tenantId'],'fileIdentitySha256':self.nativefile,'writer':'CORE_WRITER','operationId':u(),'operationNonce':h(u()),'intentSha256':h(u()),'head':self.whead}
+    def consume(self):
+        t={'kind':'CONSUME','scope':self.sc,'leaseId':u(),'previous':self.whead};n=str(int(self.whead['sequence'])+1);t['next']={'sequence':n,'hash':dh(['nexowire.lifecycle.transition.v1',self.whead['sequence'],self.whead['hash'],n,[t['kind'],t['scope'],t['leaseId']]])};self.w.run(req(self.j,'PREPARE_PENDING',t),'lab',self.g);self.w.run(req(self.j,'COMPARE_APPEND',t),'lab',self.g);return t
+    def make_ack(self,t):return {'domain':ACK_DOMAIN,'scope':t['scope'],'leaseId':t['leaseId'],'head':t['next'],'state':'CONSUMED','issuedMs':ms(),'expiresMs':ms()+3500}
+    def recover(self):
+        with self.store.txn() as db:a=db.execute('SELECT token,holder,confirmed FROM authority').fetchone();r=db.execute("SELECT seq,hash,pending_seq,pending_hash FROM checkpoint WHERE role='witness'").fetchone()
+        n,d,_=read(self.j);cp={'sequence':str(n),'hash':d};k=ed25519.Ed25519PrivateKey.generate();q={'domain':RECOVERY,'scope':self.s,'role':'witness','holdTokenSha256':sha(a[0].encode()),'holderSha256':a[1],'confirmed':bool(a[2]),'committed':{'sequence':str(r[0]),'hash':r[1]},'pending':None if r[2] is None else {'sequence':str(r[2]),'hash':r[3]},'observed':cp,'quiescenceSha256':h('LAB quiescence'),'issuedMs':ms(),'expiresMs':ms()+10000,'decision':'RECOVER_CHECKPOINT_ONLY'};raw=canonical(q);recover_exact(self.store,self.j,{'payload':b64(raw),'signature':b64(k.sign(RECOVERY.encode()+b'\0'+raw))},keypin(k))
+    def test_durable_writer_reserve_settle_replay(self):
+        v=self.ws();r=self.rpc_d('RESERVE_ORDINARY_WRITER',{'scope':v});self.assertFalse(r['effectAuthorized']);self.assertEqual(read(self.j)[2]['ordinaryWriter']['status'],'PENDING');
+        with self.assertRaises(Denied):self.rpc_d('RESERVE_ORDINARY_WRITER',{'scope':self.ws()})
+        with self.assertRaises(Denied):self.consume()
+        with self.assertRaises(Denied):self.rpc_d('SETTLE_ORDINARY_WRITER',{'scope':v,'reservationSha256':h('wrong'),'outcome':'APPLIED','terminalEvidenceSha256':h('proof')})
+        self.assertEqual(self.rpc_d('SETTLE_ORDINARY_WRITER',{'scope':v,'reservationSha256':r['reservationSha256'],'outcome':'APPLIED','terminalEvidenceSha256':h('proof')})['status'],'SETTLED')
+        with self.assertRaises(Denied):self.rpc_d('RESERVE_ORDINARY_WRITER',{'scope':v})
+        self.assertEqual(self.rpc_d('RESERVE_ORDINARY_WRITER',{'scope':self.ws()})['status'],'PENDING')
+    def test_durable_writer_missing_and_foreign_evidence(self):
+        v=self.ws();self.no_evidence=True
+        with self.assertRaises(Denied):self.rpc_d('RESERVE_ORDINARY_WRITER',{'scope':v})
+        self.no_evidence=False
+        for k in ('tenantId','deviceId','installationLineageId','resourceId','fileIdentitySha256'):
+            with self.assertRaises(Denied):self.rpc_d('RESERVE_ORDINARY_WRITER',{'scope':{**v,k:u()}})
+        self.assertEqual(self.rpc_d('RESERVE_ORDINARY_WRITER',{'scope':v})['status'],'PENDING')
+    def test_durable_concurrent_writer_and_directory_rotation(self):
+        vals=[self.ws(),self.ws()];results=[];barrier=threading.Barrier(2)
+        def worker(v):
+            barrier.wait()
+            try:results.append((v,self.rpc_d('RESERVE_ORDINARY_WRITER',{'scope':v})))
+            except (Denied,sqlite3.OperationalError):pass
+        threads=[threading.Thread(target=worker,args=(v,)) for v in vals]
+        for t in threads:t.start()
+        for t in threads:t.join(4)
+        self.assertEqual(len(results),1);v,r=results[0];before=read(self.dj);reg=before[2]['registration'];new={**reg,'generation':'2','directoryHead':h('rotated'),'previousRegistrationSha256':dh(reg),'issuedMs':ms(),'expiresMs':ms()+20000};raw=canonical(new);decision={'payload':b64(raw),'signature':b64(self.operator.sign(REG.encode()+b'\0'+raw))};q={'authorityId':self.j.a,'storeId':self.j.s,'domain':REG,'action':'REGISTER','nonce':h(u()),'decision':decision}
+        with self.assertRaises(Denied):Directory(self.dj,self.operator.public_key()).run(q,'lab',self.gate())
+        self.assertEqual(read(self.dj),before)
+        self.rpc_d('SETTLE_ORDINARY_WRITER',{'scope':v,'reservationSha256':r['reservationSha256'],'outcome':'NO_EFFECT','terminalEvidenceSha256':h('proof')})
+        self.assertFalse(Directory(self.dj,self.operator.public_key()).run(q,'lab',self.gate())['authorityGranted'])
+    def test_durable_ack_one_use_real_remote(self):
+        t=self.consume();p={'transition':t,'ack':self.make_ack(t)};r=self.rpc_d('ISSUE_COMMITTED_ACK',p);self.assertEqual(r['status'],'ACK_ISSUED_ONCE');self.ackkey.public_key().verify(unb64(r['ack']['signature']),unb64(r['ack']['payload']));self.assertIsNone(self.sign_error);self.assertEqual(self.sign_calls,1)
+        with self.assertRaises(Denied):self.rpc_d('ISSUE_COMMITTED_ACK',p)
+        self.assertEqual(self.sign_calls,1)
+    def test_durable_ack_lost_response_burned_after_recovery(self):
+        t=self.consume();p={'transition':t,'ack':self.make_ack(t)};self.lose=True
+        with self.assertRaises((OSError,Denied)):self.rpc_d('ISSUE_COMMITTED_ACK',p)
+        self.assertEqual(self.sign_calls,1);self.assertIsNone(self.sign_error);self.assertEqual(read(self.j)[2]['ackIssuance']['consumeSha256'],transition(t,self.j.a,self.j.s))
+        self.recover();self.lose=False;self.stop();self.start();self.g=self.durable_gate();self.app0=Application(self.c,self.witnesskey.public_key(),None,self.g)
+        with self.assertRaises(Denied):self.rpc_d('ISSUE_COMMITTED_ACK',{'transition':t,'ack':self.make_ack(t)})
+        self.assertEqual(self.sign_calls,1)
+    def test_durable_ack_cannot_outlive_commit_evidence(self):
+        t=self.consume();self.ack_evidence_lifetime=500
+        with self.assertRaises(Denied):self.rpc_d('ISSUE_COMMITTED_ACK',{'transition':t,'ack':self.make_ack(t)})
+        self.assertIsNone(read(self.j)[2].get('ackIssuance'));self.assertEqual(self.sign_calls,0)
+        self.ack_evidence_lifetime=4000;self.assertEqual(self.rpc_d('ISSUE_COMMITTED_ACK',{'transition':t,'ack':self.make_ack(t)})['status'],'ACK_ISSUED_ONCE')
+    def test_durable_ack_missing_evidence_no_reservation(self):
+        t=self.consume();self.no_evidence=True
+        with self.assertRaises(Denied):self.rpc_d('ISSUE_COMMITTED_ACK',{'transition':t,'ack':self.make_ack(t)})
+        self.assertIsNone(read(self.j)[2].get('ackIssuance'));self.assertEqual(self.sign_calls,0)
+        self.no_evidence=False;self.assertEqual(self.rpc_d('ISSUE_COMMITTED_ACK',{'transition':t,'ack':self.make_ack(t)})['status'],'ACK_ISSUED_ONCE')
+if __name__=='__main__':
+    suite=unittest.TestSuite(DurableTests(n) for n in dir(DurableTests) if n.startswith('test_durable_'));result=unittest.TextTestRunner(verbosity=2).run(suite);raise SystemExit(not result.wasSuccessful())
+
+===== END FILE test_r4_durable.py =====
+===== BEGIN FILE test_r4_runtime.py | 12894 bytes | SHA256 c9e8afb64ca3c34f210ce9bcad495db9b90f0696d671692b99bcc8b6f88a2b51 =====
+"""Runtime wire tests, real TLS1.3 + persisted directory/witness + external CAS.
+All independent consent/native/response keys are generated lab credentials.
+No real device, grant, or effect authority.
+"""
+import contextlib,copy,http.client,ssl,threading,unittest
+from cryptography.hazmat.primitives.asymmetric import ed25519,ec
+from provider import *
+from binding import *
+from runtime_routes import ADMISSION,PROOF,CONSENT,NATIVE,CHALLENGE,ACK,WRITERS
+from checkpoint_adapter import CustodyAdapter
+from test_external_checkpoint import Cases,Policy
+from test_provider import u,h,keypin,read
+from serve import Application,Server,tls_context
+
+class RuntimeTests(Cases):
+    def setUp(self):
+        super().setUp();self.issuer=ed25519.Ed25519PrivateKey.generate();self.dirkey=ed25519.Ed25519PrivateKey.generate();self.ackkey=ed25519.Ed25519PrivateKey.generate();self.writerkey=ed25519.Ed25519PrivateKey.generate();self.operator=ed25519.Ed25519PrivateKey.generate();self.consentkey=ed25519.Ed25519PrivateKey.generate();self.nativekey=ed25519.Ed25519PrivateKey.generate()
+        self.ack={'ackSpkiSha256':keypin(self.ackkey)['spkiSha256'],'ackServiceIdentity':'lab-signer','ackRegistrationReceiptSha256':h('ack registration'),'ackCustodyReceiptSha256':h('ack custody')}
+        # Explicitly install one real signed registration through the existing
+        # directory Journal.change, using the isolated test custody only.
+        auth=keypin(ec.generate_private_key(ec.SECP256R1()));reg={**{k:self.s[k] for k in INSTANCE_FIELDS},**self.owner,**{k:u() for k in ('directoryId','restoreEpoch','installationId','enrollmentId')},'generation':'1','grantGeneration':1,'revokeEpoch':0,'issuerPublicKeyPem':keypin(self.issuer)['publicKeyPem'],'issuerSpkiSha256':keypin(self.issuer)['spkiSha256'],'authenticatorPublicKeyPem':auth['publicKeyPem'],'authenticatorSpkiSha256':auth['spkiSha256'],'rpId':'core.fixture.invalid','credentialId':'AA','windowsUserSid':'S-1-5-21-100-200-300-1001','previousRegistrationSha256':'0'*64,'issuedMs':ms(),'expiresMs':ms()+20000}
+        raw=canonical(reg);self.op={'payload':b64(raw),'signature':b64(self.operator.sign(REG.encode()+b'\0'+raw))};q={'authorityId':self.j.a,'storeId':self.j.s,'domain':REG,'action':'REGISTER','nonce':h(u()),'decision':self.op};Directory(self.dj,self.operator.public_key()).run(q,'lab',self.gate());n,d,_=read(self.dj);self.dircp={'sequence':str(n),'hash':d}
+        # Anchor a positive witness head for the canonical proof challenge
+        # without manufacturing a CONSUME: isolated pre-existing genesis head.
+        q={'authorityId':self.j.a,'storeId':self.j.s,'domain':READ,'action':'READBACK','nonce':h(u())}
+        def init(old,custody):return {**old,'head':{'sequence':'1','hash':h('lab preexisting anchor')}},None
+        self.j.change('READBACK',q,'lab',self.gate(),init);self.old=self.checkpoint()
+        n,d,w=read(self.j)
+        with contextlib.closing(self.j.connect()) as db:prev=db.execute('SELECT previous FROM journal WHERE seq=?',(n,)).fetchone()[0]
+        self.wrow={'sequence':str(n),'previous':prev,'digest':d,'state':w};self.whead=w['head']
+        self.sc={**{k:self.s[k] for k in INSTANCE_FIELDS},**self.owner,**{k:u() for k in ('resourceId','bootId','sessionEpoch','authorizationId','attemptId','requestId')},**{k:h(k+u()) for k in ('transactionSha256','challenge','requestSha256','bindingSha256')},'generation':'1','purpose':'rollback','deadlineMs':ms()+28000,'signerSpkiSha256':keypin(self.issuer)['spkiSha256']};self.raw=canonical(self.env({'domain':ORIGINAL,'scope':self.sc},self.issuer));self.sc['envelopeSha256']=sha(self.raw)
+        self.rr={**{k:self.sc[k] for k in REGISTERED},**{k:reg[k] for k in ('directoryId','restoreEpoch','installationId','enrollmentId')},'grantOwnerId':u(),'deviceEpoch':u(),'directoryGeneration':'1','registrationSha256':dh(reg)}
+        self.cons_override=None;self.native_override=None;self.row_override=None;self.no_consent=False;self.writer_keys={w:(self.writerkey if w=='CORE_WRITER' else self.dirkey if w=='OWNER_DIRECTORY' else ed25519.Ed25519PrivateKey.generate()) for w in WRITERS};self.native_keys={w:(self.nativekey if w=='CORE_WRITER' else ed25519.Ed25519PrivateKey.generate()) for w in WRITERS}
+    def env(self,v,key):
+        raw=canonical(v);return {'payload':b64(raw),'signature':b64(key.sign(raw))}
+    def cons(self):
+        v={'domain':CONSENT,'decision':'ORIGINAL_CONSENT_VERIFIED','tenantId':self.s['tenantId'],'scopeSha256':dh(self.sc),'envelopeSha256':self.sc['envelopeSha256'],'bindingSha256':self.sc['bindingSha256'],'registrationSha256':self.rr['registrationSha256'],'registrationProvenanceSha256':dh(self.op),'ownerConsentSha256':h('lab archived owner consent'),**self.ack,'issuedMs':ms(),'expiresMs':min(ms()+4500,self.sc['deadlineMs'])}
+        return self.env({**v,**(self.cons_override or {})},self.consentkey)
+    def observation(self,p):
+        c=p['challenge'];v={'domain':NATIVE,'requestSha256':dh(c),'nonce':c['nonce'],'authorityId':self.j.a,'storeId':self.j.s,'scopeSha256':dh(self.sc),'tenantId':self.s['tenantId'],'writer':p['writer'],'head':c['head'],'directoryHead':self.sc['directoryHead'],**{k:self.sc[k] for k in ('resourceId','deviceId','installationLineageId','bootId','sessionEpoch','generation')},'state':'FENCED','nativeFenceSha256':h('lab held native fence'),'evidenceSha256':h('lab evidence'),'issuedMs':ms(),'expiresMs':min(ms()+4500,self.sc['deadlineMs'])}
+        return self.env({**v,**(self.native_override or {})},self.native_keys[p['writer']])
+    @contextlib.contextmanager
+    def app(self,mode='directory',writer=None):
+        k=self.writer_keys[writer] if mode=='writer' else {'directory':self.dirkey,'ack':self.ackkey}[mode];native=self.native_keys[writer if mode=='writer' else 'OWNER_DIRECTORY'];outer=self
+        class P(Policy):
+            def preflight(self,*args):pass
+            @contextlib.contextmanager
+            def hold(self,*args):
+                class E:pass
+                e=E();e.tenant_id=outer.s['tenantId'];e.owner=outer.owner;e.runtime_registration=outer.rr;e.original_authorization=outer.raw;e.witness_journal_row=outer.row_override or outer.wrow;e.original_consent=None if outer.no_consent else outer.cons()
+                if args[5]['action']=='READ_V3_WRITER_PROOF':e.native_observation=outer.observation(args[5]['payload'])
+                yield e
+            def sign(self,raw):return k.sign(raw)
+        c={'role':'directory','authorityId':self.j.a,'storeId':self.j.s,'databasePath':str(self.dj.path),'instanceScope':{k:self.s[k] for k in INSTANCE_FIELDS},'originalAuthorizationSigner':keypin(self.issuer),'signer':keypin(k),'registrationOperator':keypin(self.operator),'tls':{'serverSpkiSha256':self.pin,'certificateFile':str(self.p/'server.pem'),'keyFile':str(self.p/'server.key'),'clientCaFile':str(self.p/'ca.pem')},'runtime':{'mode':mode,'writer':'OWNER_DIRECTORY' if mode=='directory' else writer,'consentKey':keypin(self.consentkey),'nativeEvidenceKey':keypin(native),'directoryKey':keypin(self.dirkey),'ackIdentity':self.ack},'principals':[{'certificateSha256':self.fp,'notBeforeMs':ms()-100,'expiresMs':ms()+30000,'actions':['VERIFY_ORIGINAL_AUTHORIZATION','READ_V3_DIRECTORY_PROOF','READ_V3_WRITER_PROOF','ATTEST_SIGNER_CUSTODY']} ]}
+        g=BoundGate(CustodyAdapter(self.r,self.s,P(self.s['tenantId'],self.owner)),c['instanceScope'],c['originalAuthorizationSigner']);app=Application(c,k.public_key(),self.operator.public_key(),g)
+        srv=Server(('127.0.0.1',0),app,tls_context(c));t=threading.Thread(target=srv.serve_forever,daemon=True);t.start()
+        try:yield srv.server_port,k
+        finally:srv.shutdown();srv.server_close();t.join(3)
+    def rpc(self,app,act,p,expected=200):
+        port,k=app;domain=ADMISSION if act in ('VERIFY_ORIGINAL_AUTHORIZATION','ATTEST_SIGNER_CUSTODY') else PROOF;path='/v1/lifecycle/'+('ack' if act=='ATTEST_SIGNER_CUSTODY' else 'writer-evidence' if act=='READ_V3_WRITER_PROOF' else 'owner-directory');q={'domain':domain,'action':act,'authorityId':self.j.a,'storeId':self.j.s,'nonce':h(u()),'payload':p};raw=canonical(q);ctx=ssl.create_default_context(cafile=str(self.p/'ca.pem'));ctx.minimum_version=ctx.maximum_version=ssl.TLSVersion.TLSv1_3;ctx.load_cert_chain(str(self.p/'client.pem'),str(self.p/'client.key'))
+        with contextlib.closing(http.client.HTTPSConnection('127.0.0.1',port,context=ctx,timeout=3)) as con:
+            con.request('POST',path,body=raw,headers={'Content-Type':'application/json'});res=con.getresponse();data=res.read();self.assertEqual(res.status,expected)
+        if expected!=200:return None
+        env=parse(data);payload=unb64(env['payload']);k.public_key().verify(unb64(env['signature']),payload);v=parse(payload);self.assertEqual(v['requestSha256'],sha(raw));self.assertEqual(v['nonce'],q['nonce']);return env,v
+    def auth(self):return {'authorization':b64(self.raw),'scope':self.sc}
+    def proof(self,writer=None):
+        p={'challenge':{'domain':CHALLENGE,'authorityId':self.j.a,'storeId':self.j.s,'scopeSha256':dh(self.sc),'head':self.whead,'nonce':h(u())},'scope':self.sc,'authorizationEvidence':b64(self.raw)}
+        if writer:p['writer']=writer
+        return p
+    def test_runtime_directory_consent_and_proof(self):
+        before=read(self.dj)
+        with self.app() as app:
+            _,v=self.rpc(app,'VERIFY_ORIGINAL_AUTHORIZATION',self.auth());self.assertEqual(v['result']['decision'],'ADMISSION_EVIDENCE_ONLY')
+            _,v=self.rpc(app,'READ_V3_DIRECTORY_PROOF',self.proof());raw=unb64(v['result']['payload']);self.dirkey.public_key().verify(unb64(v['result']['signature']),raw);self.assertEqual(parse(raw)['state'],'ACTIVE')
+        self.assertEqual(read(self.dj),before)
+    def test_runtime_no_consent_and_foreign_binding_denied_no_hold(self):
+        with self.app() as app:
+            self.no_consent=True;self.rpc(app,'VERIFY_ORIGINAL_AUTHORIZATION',self.auth(),503);self.no_consent=False
+            self.cons_override={'tenantId':u()};self.rpc(app,'VERIFY_ORIGINAL_AUTHORIZATION',self.auth(),503);self.cons_override=None
+            self.rpc(app,'VERIFY_ORIGINAL_AUTHORIZATION',self.auth());self.assertTrue(self.call('ACQUIRE'))
+    def test_runtime_stale_peer_rejected_no_hold(self):
+        self.row_override={**self.wrow,'state':{**self.wrow['state'],'head':{'sequence':'2','hash':h('wrong')}}};
+        with self.app() as app:self.rpc(app,'VERIFY_ORIGINAL_AUTHORIZATION',self.auth(),503)
+        self.assertTrue(self.call('ACQUIRE'))
+    def test_runtime_writer_exact_pin_and_native_evidence(self):
+        with self.app('writer','CORE_WRITER') as app:
+            _,v=self.rpc(app,'READ_V3_WRITER_PROOF',self.proof('CORE_WRITER'));raw=unb64(v['result']['payload']);self.writerkey.public_key().verify(unb64(v['result']['signature']),raw);self.assertEqual(parse(raw)['writer'],'CORE_WRITER')
+            self.rpc(app,'READ_V3_WRITER_PROOF',self.proof('MANUAL'),503)
+            self.native_override={'deviceId':u()};self.rpc(app,'READ_V3_WRITER_PROOF',self.proof('CORE_WRITER'),503)
+    def test_runtime_all13_distinct_writer_signers_parallel(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with contextlib.ExitStack() as stack:
+            apps={w:stack.enter_context(self.app('directory' if w=='OWNER_DIRECTORY' else 'writer',None if w=='OWNER_DIRECTORY' else w)) for w in WRITERS}
+            self.assertEqual(len({keypin(k)['spkiSha256'] for _,k in apps.values()}),13)
+            def run(w):
+                _,v=self.rpc(apps[w],'READ_V3_WRITER_PROOF',self.proof(w));raw=unb64(v['result']['payload']);apps[w][1].public_key().verify(unb64(v['result']['signature']),raw);return parse(raw)['writer']
+            with ThreadPoolExecutor(max_workers=13) as ex:got=list(ex.map(run,WRITERS))
+            self.assertEqual(got,list(WRITERS))
+    def test_runtime_ack_attestation_receipt_binding_and_expiry(self):
+        # Keep both TLS listeners live to avoid consuming the admission TTL.
+        with self.app() as directory,self.app('ack') as ack:
+            receipt,v=self.rpc(directory,'VERIFY_ORIGINAL_AUTHORIZATION',self.auth());e=v['result']['expiresMs'];p={'scopeSha256':dh(self.sc),'head':self.whead,'admissionReceipt':receipt,'admissionReceiptSha256':dh(receipt),'admissionExpiresMs':e,**self.ack}
+            _,att=self.rpc(ack,'ATTEST_SIGNER_CUSTODY',p);self.assertEqual(att['result']['decision'],'CUSTODY_ATTESTATION_ONLY');self.assertLessEqual(att['result']['expiresMs'],e)
+            self.rpc(ack,'ATTEST_SIGNER_CUSTODY',{**p,'admissionExpiresMs':e+1},503)
+            self.rpc(ack,'ATTEST_SIGNER_CUSTODY',{**p,'admissionReceipt':{**receipt,'signature':b64(b'x'*64)}},503)
+if __name__=='__main__':
+    suite=unittest.TestSuite(RuntimeTests(n) for n in dir(RuntimeTests) if n.startswith('test_runtime_'));result=unittest.TextTestRunner(verbosity=2).run(suite);raise SystemExit(not result.wasSuccessful())
+
+===== END FILE test_r4_runtime.py =====

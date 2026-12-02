@@ -1,0 +1,1258 @@
+===== BEGIN FILE binding.py | 7274 bytes | SHA256 c01b96b52283056ac6049d07fc05109b1f08a17ce947e67d48cfb874262f61fc =====
+"""Verification-only bindings for the existing V3 provider.
+
+No registration authority, signer, effect ACK, native callback or fallback.
+The caller of these checks must obtain the registration and archived envelope
+from the independently authenticated provider, not from Agent request fields.
+"""
+from provider import *
+
+ORIGINAL='nexowire.recovery.original-authorization.v1'
+REGISTERED='authorityId storeId ownerAccountId ownerEpoch directoryHead deviceId installationLineageId resourceId bootId sessionEpoch generation'.split()
+IDS='authorityId storeId ownerAccountId deviceId installationLineageId resourceId bootId sessionEpoch authorizationId attemptId requestId'.split()
+HASHES='directoryHead transactionSha256 challenge requestSha256 bindingSha256 signerSpkiSha256'.split()
+FIELDS=IDS+HASHES+['ownerEpoch','generation','purpose','deadlineMs']
+REG_IDS='directoryId restoreEpoch installationId enrollmentId grantOwnerId deviceEpoch'.split()
+REG_FIELDS=REGISTERED+REG_IDS+['directoryGeneration','registrationSha256']
+
+
+def verify_original_envelope(raw, expected_scope, registration_record, issuer_pin, *, now=None):
+    """AI02 8e865765 exact envelope verification. Non-authorizing.
+
+    Verification is not admission: external ownership, archived consent, native
+    exclusion, pending CAS and restore continuity must still be established.
+    """
+    now=ms() if now is None else now
+    need(integer(now) and isinstance(raw,bytes) and 32<=len(raw)<=8192)
+    need(exact(issuer_pin,'publicKeyPem spkiSha256'))
+    key=pub(issuer_pin['publicKeyPem'],issuer_pin['spkiSha256'])
+    env=parse(raw);need(exact(env,'payload signature'))
+    payload=unb64(env['payload'],8192);sig=unb64(env['signature'],64)
+    need(len(sig)==64);key.verify(sig,payload)
+    signed=parse(payload);need(exact(signed,'domain scope') and signed['domain']==ORIGINAL)
+    scope=signed['scope'];need(exact(scope,' '.join(FIELDS)))
+    need(all(uid(scope[k]) for k in IDS) and all(digest(scope[k]) for k in HASHES))
+    need(seq(scope['ownerEpoch'],True) and seq(scope['generation'],True))
+    need(scope['purpose'] in ('rollback','coordinated-uninstall') and integer(scope['deadlineMs']) and 0<scope['deadlineMs']-now<=30000)
+    need(scope['signerSpkiSha256']==issuer_pin['spkiSha256'])
+    need(exact(registration_record,' '.join(REG_FIELDS)))
+    need(all(uid(registration_record[k]) for k in REG_IDS) and seq(registration_record['directoryGeneration'],True) and digest(registration_record['registrationSha256']))
+    need(all(scope[k]==registration_record[k] for k in REGISTERED))
+    expected={**scope,'envelopeSha256':sha(raw)}
+    need(expected_scope==expected)
+    return {'status':'ORIGINAL_ENVELOPE_SIGNATURE_MATCHED','scopeSha256':dh(expected),'envelopeSha256':sha(raw),'authorityGranted':False,'consentVerified':False,'effectAuthorized':False}
+
+
+INSTANCE_FIELDS='authorityId storeId deviceId installationLineageId'.split()
+
+def instance_scope(record):
+    need(exact(record,' '.join(INSTANCE_FIELDS)) and all(uid(record[k]) for k in INSTANCE_FIELDS))
+    return dict(record)
+
+
+def check_instance_record(value,expected):
+    # Do not infer lineage from installation ID or tenant from owner string.
+    need(isinstance(value,dict) and all(value.get(k)==expected[k] for k in INSTANCE_FIELDS))
+
+
+def validate_runtime_registration(r,scope,owner):
+    check_instance_record(r,scope)
+    need(exact(r,' '.join(REG_FIELDS)))
+    need(all(uid(r[k]) for k in REG_IDS+['resourceId','bootId','sessionEpoch','ownerAccountId']))
+    need(all(seq(r[k],True) for k in ('ownerEpoch','generation','directoryGeneration')) and digest(r['registrationSha256']) and digest(r['directoryHead']))
+    need(identity(owner)=={k:r[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')})
+
+
+class BoundGate:
+    """Additional instance isolation within the existing external hold.
+
+    This wrapper does not implement the upstream hold, checkpoint CAS or signer.
+    The upstream registration must already be independently authenticated.
+    """
+    def __init__(self,upstream,scope,issuer_pin):
+        self.upstream=upstream;self.scope=instance_scope(scope)
+        need(exact(issuer_pin,'publicKeyPem spkiSha256'));pub(issuer_pin['publicKeyPem'],issuer_pin['spkiSha256'])
+        self.issuer_pin=dict(issuer_pin)
+    @contextlib.contextmanager
+    def hold(self,role,a,s,action,principal,request,checkpoint,state):
+        need(a==self.scope['authorityId'] and s==self.scope['storeId'])
+        t=request.get('transition')
+        if isinstance(t,dict) and 'scope' in t:check_instance_record(t['scope'],self.scope)
+        if role=='directory' and action=='REGISTER':
+            # Signature and generation are verified by Directory.run itself.
+            check_instance_record(parse(unb64(request['decision']['payload'],16000)),self.scope)
+        if role=='witness':
+            for name in ('transition','active'):
+                prior=state.get(name)
+                if prior is not None:check_instance_record(prior['scope'],self.scope)
+        else:
+            prior=state.get('registration')
+            if prior is not None:check_instance_record(prior,self.scope)
+        with self.upstream.hold(role,a,s,action,principal,request,checkpoint,state) as custody:
+            # This record is obtained from upstream custody, not the request.
+            r=getattr(custody,'runtime_registration',None)
+            check_instance_record(r,self.scope)
+            validate_runtime_registration(r,self.scope,custody.owner)
+            if role=='directory' and action=='CURRENT_REGISTRATION':
+                # An old valid local registration is not the current externally
+                # authenticated registration, even if its instance scope matches.
+                need(prior is not None and state['registrationSha256']==dh(prior)==r['registrationSha256'])
+                for k in ('directoryId','restoreEpoch','installationId','enrollmentId','ownerAccountId','ownerEpoch','directoryHead'):need(prior[k]==r[k])
+                need(prior['generation']==r['directoryGeneration'])
+            # Check the durable original, not an authorization reissued from
+            # the requested scope. No signature result is exposed to the Agent.
+            if role=='witness' and action in ('PREPARE_PENDING','COMPARE_APPEND') and t['kind']=='CONSUME':
+                verify_original_envelope(getattr(custody,'original_authorization',None),t['scope'],r,self.issuer_pin)
+            yield custody
+    def sign(self,raw):
+        return self.upstream.sign(raw)
+    @contextlib.contextmanager
+    def bootstrap(self,role,a,s,approval):
+        # Preserve explicit operator bootstrap only with independent registered
+        # mapping and actual external custody; never synthesize a genesis.
+        need(role in ('witness','directory') and a==self.scope['authorityId'] and s==self.scope['storeId'])
+        need(isinstance(approval,bytes) and 32<=len(approval)<=MAX and callable(getattr(self.upstream,'bootstrap',None)))
+        with self.upstream.bootstrap(role,a,s,approval) as custody:
+            validate_runtime_registration(getattr(custody,'runtime_registration',None),self.scope,custody.owner)
+            if role=='witness':need(custody.initial_state['owner']==custody.owner)
+            yield custody
+
+===== END FILE binding.py =====
+
+===== BEGIN FILE checkpoint_adapter.py | 4916 bytes | SHA256 d2c7fe04f66bfd53eae153acaee7d9ed2ef3ad066b43f6f762516e33bc3f0491 =====
+"""R2 adapter hook implementation. Requires independent evidence/signer policy.
+No bundled policy, local fallback, bootstrap or ACK issuer.
+"""
+import contextlib, importlib, json, os, threading, time
+from cryptography.exceptions import InvalidSignature
+from pathlib import Path
+from provider import need, exact, Denied
+from external_checkpoint import scope, RemoteCheckpoint
+
+class CustodyAdapter:
+    def __init__(self,remote,instance,policy):
+        self.remote=remote;self.instance=scope(instance);self.policy=policy;self.local=threading.local()
+        need(all(callable(getattr(policy,k,None)) for k in ('preflight','hold','sign')))
+    @contextlib.contextmanager
+    def hold(self,role,a,s,action,principal,request,checkpoint,state):
+        need((a,s)==(self.instance['authorityId'],self.instance['storeId']) and getattr(self.local,'hold',None) is None)
+        # Duplicate scope validation also protects direct use of the adapter.
+        def bound(t):
+            if t is not None:
+                v=t['scope'];need(all(v.get(k)==self.instance[k] for k in ('authorityId','storeId','deviceId','installationLineageId')))
+        if role=='witness':
+            bound(request.get('transition'));bound(state.get('transition'));bound(state.get('active'))
+        args=(role,a,s,action,principal,request,checkpoint,state)
+        # Preflight is deliberately non-authorizing and non-mutating. A fresh
+        # independent policy hold is mandatory after ACQUIRE. No cached evidence.
+        # Explicit read-only policy contract. No fallback to hold(), which
+        # might acquire physical exclusion or consume independent evidence.
+        start=time.monotonic();need(self.policy.preflight(*args) is None and time.monotonic()-start<0.75)
+        token=self.remote.call('ACQUIRE',self.instance,role,checkpoint)
+        outer=self
+        attempted=False
+        finished=False
+        try:
+            with self.policy.hold(*args) as evidence:
+                need(getattr(evidence,'tenant_id',None)==self.instance['tenantId'])
+                class Hold:
+                    prepared=None;confirmed=None
+                    def __getattr__(self,k):return getattr(evidence,k)
+                    def verify_peer(self,peer):
+                        need(not attempted and self.confirmed is None)
+                        outer.remote.call('CHECK_PEER',outer.instance,role,peer,token)
+                    def prepare(self,new):
+                        nonlocal attempted
+                        need(self.prepared is None and self.confirmed is None)
+                        attempted=True # BEFORE network IO: a lost reply is ambiguous.
+                        outer.remote.call('PREPARE',outer.instance,role,new,token);self.prepared=dict(new)
+                    def committed(self,new):
+                        nonlocal attempted
+                        need(self.confirmed is None and new==(self.prepared if self.prepared is not None else checkpoint))
+                        attempted=True
+                        outer.remote.call('CONFIRM',outer.instance,role,new,token);self.confirmed=dict(new)
+                h=Hold();self.local.hold=h
+                try:yield h;need(h.confirmed is not None);finished=True
+                finally:self.local.hold=None
+        except (Denied,InvalidSignature):
+            # Only a deterministic rejection before ANY checkpoint mutation
+            # attempt. The journal has no committed state at this point.
+            # Transport exceptions, policy exit failures after confirmation,
+            # and unknown PREPARE/CONFIRM never take this path.
+            if not attempted and not finished:
+                self.remote.call('ABORT_UNPREPARED',self.instance,role,checkpoint,token)
+            raise
+        self.remote.call('RELEASE',self.instance,role,h.confirmed,token)
+    def sign(self,raw):
+        h=getattr(self.local,'hold',None);need(h is not None and h.confirmed is not None);return self.policy.sign(raw)
+
+def create_adapter(c):
+    # R2 config unchanged. A separately ACL-protected operator config identifies
+    # independent checkpoint host and real policy implementation. No defaults.
+    path=os.environ.get('NEXOWIRE_EXTERNAL_CUSTODY_CONFIG');need(isinstance(path,str) and Path(path).is_absolute() and Path(path).is_file());v=json.loads(Path(path).read_text())
+    need(exact(v,'scope endpoint caFile certificateFile keyFile serverSpkiSha256 policyModule'))
+    instance=scope(v['scope']);need(all(instance[k]==c['instanceScope'][k] for k in c['instanceScope']))
+    name=v['policyModule'];need(isinstance(name,str) and name not in ('checkpoint_adapter','external_checkpoint') and not name.startswith(('test','fixture')))
+    policy=importlib.import_module(name).create_policy(c,instance)
+    remote=RemoteCheckpoint(v['endpoint'],v['caFile'],v['certificateFile'],v['keyFile'],v['serverSpkiSha256'])
+    return CustodyAdapter(remote,instance,policy)
+
+===== END FILE checkpoint_adapter.py =====
+
+===== BEGIN FILE checkpoint_recovery.py | 4819 bytes | SHA256 ed24cc57a3a97b5b3e620870bf2d53fcc0862731b5a55252f8b8acb3e877e065 =====
+"""Offline exact-state recovery for the existing external checkpoint CAS.
+No network route, no TTL, no grant/ACK, no rollback or witness rewrite.
+Requires an independently pinned operator key and actual operator quiescence
+of old provider, native writers and signer; the signature is an attestation,
+not a physical fencing implementation. No pending-old automatic abort.
+"""
+import contextlib
+from provider import canonical, parse, exact, uid, digest, need, sha, pub, unb64, ms, integer, Journal
+from external_checkpoint import scope, cp, key, slot, ROLES
+DOMAIN='nexowire.provider.checkpoint-recovery.v1'
+FIELDS='domain scope role holdTokenSha256 holderSha256 confirmed committed pending observed quiescenceSha256 issuedMs expiresMs decision'
+
+def recover_exact(store,journal,envelope,operator_pin):
+    need(exact(envelope,'payload signature'))
+    raw=unb64(envelope['payload']);sig=unb64(envelope['signature'],64)
+    need(len(sig)==64 and exact(operator_pin,'publicKeyPem spkiSha256'))
+    pub(operator_pin['publicKeyPem'],operator_pin['spkiSha256']).verify(sig,DOMAIN.encode()+b'\0'+raw)
+    q=parse(raw);need(exact(q,FIELDS) and q['domain']==DOMAIN and q['decision']=='RECOVER_CHECKPOINT_ONLY')
+    s=scope(q['scope']);role=q['role'];need(role in ROLES and (journal.a,journal.s,journal.role)==(*key(s),role))
+    need(all(digest(q[k]) for k in ('holdTokenSha256','holderSha256','quiescenceSha256')) and q['quiescenceSha256']!='0'*64)
+    need(type(q['confirmed']) is bool and integer(q['issuedMs']) and integer(q['expiresMs']) and 0<q['expiresMs']-q['issuedMs']<=30000 and q['issuedMs']<=ms()<q['expiresMs'])
+    old=cp(q['committed']);pending=None if q['pending'] is None else cp(q['pending']);observed=cp(q['observed'])
+    # Local journal lock is held across the external CAS. The operator must
+    # independently fence all old processes and restore paths before signing.
+    with contextlib.closing(journal.connect()) as local:
+        local.execute('BEGIN IMMEDIATE')
+        try:
+            n,h,_=journal.latest(local);need((n,h)==observed)
+            with store.txn() as db:
+                a=db.execute('SELECT tenant,token,holder,role,device,lineage,confirmed FROM authority WHERE authority=? AND store=?',key(s)).fetchone()
+                row=db.execute('SELECT seq,hash,pending_seq,pending_hash FROM checkpoint WHERE authority=? AND store=? AND role=? AND device=? AND lineage=?',slot(s,role)).fetchone()
+                need(a is not None and a[0]==s['tenantId'] and digest(a[1]) and sha(a[1].encode('ascii'))==q['holdTokenSha256'] and a[2:]==(q['holderSha256'],role,s['deviceId'],s['installationLineageId'],int(q['confirmed'])))
+                need(row==(*old,*(pending or (None,None))))
+                if pending is not None:
+                    # A valid old prefix cannot distinguish rollback from restore.
+                    # Only the exact PREPARE successor actually present is accepted.
+                    need(not q['confirmed'] and observed==pending and pending[0]==old[0]+1)
+                    need(db.execute('UPDATE checkpoint SET seq=?,hash=?,pending_seq=NULL,pending_hash=NULL WHERE authority=? AND store=? AND role=? AND device=? AND lineage=? AND seq=? AND hash=? AND pending_seq=? AND pending_hash=?',(*pending,*slot(s,role),*old,*pending)).rowcount==1)
+                else:need(observed==old)
+                need(q['issuedMs']<=ms()<q['expiresMs'])
+                need(db.execute('UPDATE authority SET token=NULL,holder=NULL,role=NULL,device=NULL,lineage=NULL,confirmed=0 WHERE authority=? AND store=? AND token=? AND holder=? AND confirmed=?',(*key(s),a[1],a[2],a[6])).rowcount==1)
+            return {'status':'CHECKPOINT_RECOVERED_ONLY','checkpoint':q['observed'],'authorizationGranted':False,'effectAuthorized':False}
+        finally:
+            if local.in_transaction:local.execute('ROLLBACK')
+
+if __name__=='__main__':
+    # Offline-only operator invocation. No generated signatures or private keys.
+    import argparse,json
+    from pathlib import Path
+    from external_checkpoint import CheckpointStore
+    p=argparse.ArgumentParser();p.add_argument('--config',required=True);p.add_argument('--approval',required=True);a=p.parse_args()
+    c=json.loads(Path(a.config).read_text());need(exact(c,'checkpointDatabase journalDatabase scope role recoveryOperator'))
+    s=scope(c['scope']);need(c['role'] in ROLES and all(Path(c[k]).is_absolute() for k in ('checkpointDatabase','journalDatabase')))
+    approval=Path(a.approval);need(approval.is_file() and approval.stat().st_size<=32768)
+    env=parse(approval.read_bytes());q=parse(unb64(env['payload']));need(q['scope']==s and q['role']==c['role'])
+    print(canonical(recover_exact(CheckpointStore(c['checkpointDatabase']),Journal(c['journalDatabase'],c['role'],*key(s)),env,c['recoveryOperator'])).decode())
+
+===== END FILE checkpoint_recovery.py =====
+===== BEGIN FILE durable_operations.py | 10836 bytes | SHA256 155a2c087e2add9c3c176854b0e256a9756f5cf211c0423ebcb4232061e6cd2f =====
+"""Review-only durable writer reservation and one-use consume ACK issuance.
+Same witness Journal.change and external checkpoint CAS, no extra ledger.
+Independent registered evidence and remote signer transport are mandatory.
+Wire contract is additive and requires AI01/AI02 review; no effect integration.
+"""
+import contextlib,http.client,ssl,threading,socket,time
+from urllib.parse import urlsplit
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from provider import *
+from binding import validate_runtime_registration,verify_original_envelope
+from runtime_routes import WRITERS,signed,fresh,subset
+WRITER='nexowire.lifecycle.ordinary-writer.provider.v1'
+ISSUE='nexowire.lifecycle.consume-ack-issuance.provider.v1'
+ACK_DOMAIN='nexowire.recovery.consume-ack.v1'
+WRITER_EVIDENCE='nexowire.provider.ordinary-writer-evidence.v1'
+ACK_EVIDENCE='nexowire.provider.consume-ack-evidence.v1'
+WRITER_SCOPE='tenantId authorityId storeId ownerAccountId ownerEpoch directoryHead directoryId directoryGeneration restoreEpoch registrationSha256 deviceId installationLineageId resourceId bootId sessionEpoch generation fileIdentitySha256 writer operationId operationNonce intentSha256 head'.split()
+ACTIONS={WRITER:{'RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER'},ISSUE:{'ISSUE_COMMITTED_ACK'}}
+
+def config_check(c):
+    v=c['durableOperations'];need(c['role']=='witness' and exact(v,'directoryOperatorKey writerKeys ackEvidenceKey ackSigner') and isinstance(v['writerKeys'],dict) and set(v['writerKeys'])==set(WRITERS))
+    keys=[v['directoryOperatorKey'],v['ackEvidenceKey'],*v['writerKeys'].values()];pins=[c['signer']['spkiSha256'],c['tls']['serverSpkiSha256'],c['originalAuthorizationSigner']['spkiSha256']]
+    for k in keys:need(exact(k,'publicKeyPem spkiSha256'));pub(k['publicKeyPem'],k['spkiSha256']);pins.append(k['spkiSha256'])
+    ack=v['ackSigner'];need(exact(ack,'publicKeyPem spkiSha256 endpoint caFile certificateFile keyFile serverSpkiSha256'));pub(ack['publicKeyPem'],ack['spkiSha256']);pins.extend([ack['spkiSha256'],ack['serverSpkiSha256']]);need(digest(ack['serverSpkiSha256']) and len(pins)==len(set(pins)))
+    # No private ACK signer key: keyFile is mTLS client credential only.
+    u=urlsplit(ack['endpoint']);need(u.scheme=='https' and u.hostname and u.port and u.path=='/v1/lifecycle/sign-reserved-ack' and not(u.username or u.password or u.query or u.fragment))
+    for f in ('caFile','certificateFile','keyFile'):need(Path(ack[f]).is_absolute() and Path(ack[f]).is_file())
+    return set().union(*ACTIONS.values())
+
+class RemoteAckSigner:
+    def __init__(self,c):
+        u=urlsplit(c['endpoint']);self.host=u.hostname;self.port=u.port;self.path=u.path;self.pin=c['serverSpkiSha256'];self.key=pub(c['publicKeyPem'],c['spkiSha256']);self.tls=ssl.create_default_context(cafile=c['caFile']);self.tls.minimum_version=self.tls.maximum_version=ssl.TLSVersion.TLSv1_3;self.tls.load_cert_chain(c['certificateFile'],c['keyFile'])
+    def sign_reserved(self,request,ack):
+        raw=canonical(request);need(len(raw)<=MAX);start=time.monotonic()
+        with contextlib.closing(http.client.HTTPSConnection(self.host,self.port,context=self.tls,timeout=.75)) as con:
+            con.connect();need(con.sock.version()=='TLSv1.3');cert=x509.load_der_x509_certificate(con.sock.getpeercert(binary_form=True));need(sha(cert.public_key().public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo))==self.pin)
+            sock=con.sock
+            def expire():
+                with contextlib.suppress(OSError):sock.shutdown(socket.SHUT_RDWR)
+            timer=threading.Timer(1.25,expire);timer.daemon=True;timer.start()
+            try:
+                con.request('POST',self.path,body=raw,headers={'Content-Type':'application/json','Connection':'close'});res=con.getresponse();need(res.status==200 and res.getheader('Content-Type')=='application/json' and not res.getheader('Transfer-Encoding') and not res.getheader('Content-Encoding'));out=parse(res.read(MAX+1))
+            finally:timer.cancel()
+        need(time.monotonic()-start<2 and ms()<ack['expiresMs']);need(signed(out,self.key)==ack);return out
+
+class DurableOperations:
+    def __init__(self,c,j,adapter):
+        config_check(c);self.c=c;self.j=j;self.adapter=adapter;self.cfg=c['durableOperations'];self.tenant=getattr(getattr(adapter,'upstream',adapter),'instance',{}).get('tenantId');need(uid(self.tenant));self.regkey=pub(self.cfg['directoryOperatorKey']['publicKeyPem'],self.cfg['directoryOperatorKey']['spkiSha256']);self.writerkeys={k:pub(v['publicKeyPem'],v['spkiSha256']) for k,v in self.cfg['writerKeys'].items()};self.ackkey=pub(self.cfg['ackEvidenceKey']['publicKeyPem'],self.cfg['ackEvidenceKey']['spkiSha256']);self.signer=RemoteAckSigner(self.cfg['ackSigner'])
+    def directory(self,hold):
+        x=peer_journal(hold,self.j.a,self.j.s,'directory');r=x.get('registration');op=x.get('operatorDecision');need(isinstance(r,dict) and exact(op,'payload signature'));raw=unb64(op['payload'],16000);self.regkey.verify(unb64(op['signature'],64),REG.encode()+b'\0'+raw);need(parse(raw)==r and x['registrationSha256']==dh(r));rr=getattr(hold,'runtime_registration',None);need(isinstance(rr,dict));validate_runtime_registration(rr,self.c['instanceScope'],hold.owner);need(rr['registrationSha256']==dh(r) and rr['directoryGeneration']==r['generation'] and all(rr[k]==r[k] for k in ('authorityId','storeId','deviceId','installationLineageId','ownerAccountId','ownerEpoch','directoryHead','directoryId','restoreEpoch','installationId','enrollmentId')));return rr
+    def run(self,q,path,principal,finalize):
+        a,s=self.j.a,self.j.s;need(exact(q,'domain action authorityId storeId nonce payload') and q['domain'] in ACTIONS and q['action'] in ACTIONS[q['domain']]);act=q['action'];p=q['payload'];evidence=None
+        if q['domain']==WRITER:need(path=='/v1/lifecycle/ordinary-writer' and exact(p,'scope'+(' reservationSha256 outcome terminalEvidenceSha256' if act=='SETTLE_ORDINARY_WRITER' else '')))
+        else:need(path=='/v1/lifecycle/ack-issuance' and exact(p,'transition ack'));t=p['transition'];d=transition(t,a,s);need(t['kind']=='CONSUME')
+        def operation(old,hold):
+            nonlocal evidence
+            validate_witness_state(old,a,s);rr=self.directory(hold);need(old['state']=='COMMITTED' and old['owner']==hold.owner and old.get('legacyPending') is None and not old.get('legacyUnknown'));x=dict(old)
+            if q['domain']==WRITER:
+                v=p['scope'];need(exact(v,' '.join(WRITER_SCOPE)) and v['tenantId']==self.tenant and v['writer'] in WRITERS and v['head']==old['head'] and old['active'] is None)
+                need(all(v[k]==rr[k] for k in ('authorityId','storeId','ownerAccountId','ownerEpoch','directoryHead','directoryId','directoryGeneration','restoreEpoch','registrationSha256','deviceId','installationLineageId','resourceId','bootId','sessionEpoch','generation')) and uid(v['operationId']) and all(digest(v[k]) and v[k]!='0'*64 for k in ('operationNonce','intentSha256','fileIdentitySha256')) and v['fileIdentitySha256']==getattr(hold,'enrolled_file_identity_sha256',None))
+                receipt=getattr(hold,'ordinary_writer_evidence',None);ev=signed(receipt,self.writerkeys[v['writer']]);base={'domain':WRITER_EVIDENCE,'decision':'RESERVE_HELD_WRITER' if act=='RESERVE_ORDINARY_WRITER' else 'SETTLE_HELD_WRITER','scopeSha256':dh(v),'nonce':q['nonce'],'requestSha256':dh(q)}
+                if act=='SETTLE_ORDINARY_WRITER':base.update(reservationSha256=p['reservationSha256'],outcome=p['outcome'],terminalEvidenceSha256=p['terminalEvidenceSha256'])
+                need(exact(ev,' '.join([*base,'issuedMs','expiresMs'])) and all(ev[k]==val for k,val in base.items()));expiry=fresh(ev,ms()+5000)
+                if act=='RESERVE_ORDINARY_WRITER':need(not ordinary_pending(old));rec={'scope':v,'reservationSha256':dh(v),'status':'PENDING','outcome':None,'terminalEvidenceSha256':None}
+                else:
+                    rec=old.get('ordinaryWriter');need(rec is not None and rec['status'] in ('PENDING','UNKNOWN') and rec['scope']==v and rec['reservationSha256']==p['reservationSha256'] and p['outcome'] in ('APPLIED','NO_EFFECT') and digest(p['terminalEvidenceSha256']) and p['terminalEvidenceSha256']!='0'*64);rec={**rec,'status':'SETTLED','outcome':p['outcome'],'terminalEvidenceSha256':p['terminalEvidenceSha256']}
+                x['ordinaryWriter']={**rec,'proofSha256':dh(receipt),'proofExpiresMs':expiry};return x,{'status':rec['status'],'reservationSha256':rec['reservationSha256'],'effectAuthorized':False}
+            need(not ordinary_pending(old) and old['active']==t and old['transition']==t and old['transitionSha256']==d and old['head']==t['next'])
+            scope=t['scope'];verify_original_envelope(getattr(hold,'original_authorization',None),scope,rr,self.c['originalAuthorizationSigner']);ack=p['ack'];need(exact(ack,'domain scope leaseId head state issuedMs expiresMs') and ack['domain']==ACK_DOMAIN and ack['scope']==scope and ack['leaseId']==t['leaseId'] and ack['head']==t['next'] and ack['state']=='CONSUMED');expiry=fresh(ack,scope['deadlineMs'])
+            evidence=getattr(hold,'ack_commit_evidence',None);ev=signed(evidence,self.ackkey);base={'domain':ACK_EVIDENCE,'decision':'EXACT_CONSUME_COMMITTED_AND_FENCE_HELD','tenantId':self.tenant,'consumeSha256':d,'ackSha256':dh(ack),'nonce':q['nonce'],'requestSha256':dh(q),'registrationSha256':rr['registrationSha256']}
+            need(exact(ev,' '.join([*base,'pgCommitSha256','nativeFenceSha256','originalConsentSha256','issuedMs','expiresMs'])) and all(ev[k]==v for k,v in base.items()) and all(digest(ev[k]) and ev[k]!='0'*64 for k in ('pgCommitSha256','nativeFenceSha256','originalConsentSha256')));proof_expiry=fresh(ev,scope['deadlineMs']);need(ack['expiresMs']<=proof_expiry);expiry=min(expiry,proof_expiry)
+            x['ackIssuance']={'consumeSha256':d,'ackSha256':dh(ack),'requestNonce':q['nonce'],'proofSha256':dh(evidence),'expiresMs':expiry}
+            return x,{'ack':ack,'issuance':x['ackIssuance']}
+        def finish(result):
+            if act!='ISSUE_COMMITTED_ACK':return finalize(result)
+            # Journal COMMIT and external confirmation happened before this
+            # single outbound signer call. Any failure burns this attempt.
+            need(ms()<result['issuance']['expiresMs']);request={'domain':ISSUE,'action':'SIGN_RESERVED_ACK','authorityId':a,'storeId':s,'nonce':q['nonce'],'payload':{**result,'evidence':evidence}}
+            signature=self.signer.sign_reserved(request,result['ack']);need(ms()<result['issuance']['expiresMs']);return finalize({'status':'ACK_ISSUED_ONCE','ack':signature,'issuanceSha256':dh(result['issuance'])})
+        return self.j.change(act,q,principal,self.adapter,operation,finish)
+
+===== END FILE durable_operations.py =====
+===== BEGIN FILE external_checkpoint.py | 14141 bytes | SHA256 b37f28c8d89e83f689739891280963b538f6fdeeaa119cad1ea0cf93166fdc72 =====
+"""R3 checkpoint custody only: no witness/consent/ACK/native authority.
+Deploy outside provider restore domain. Explicit operator enrollment only.
+Durable authority-wide hold is never expired or recovered automatically.
+"""
+import contextlib, secrets, sqlite3, ssl, http.client, json, socket, threading, time
+from pathlib import Path
+from urllib.parse import urlsplit
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from provider import canonical, parse, exact, uid, digest, seq, head, need, sha, Denied, MAX
+
+DOMAIN='nexowire.provider.external-checkpoint.v1'
+FIELDS='tenantId authorityId storeId deviceId installationLineageId'
+ROLES=('witness','directory')
+ACTIONS=('ACQUIRE','PREPARE','CONFIRM','RELEASE','ABORT_UNPREPARED','CHECK_PEER')
+DDL='''CREATE TABLE authority(tenant TEXT NOT NULL, authority TEXT NOT NULL, store TEXT NOT NULL,
+ token TEXT, holder TEXT, role TEXT, device TEXT, lineage TEXT, confirmed INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(authority,store), CHECK(confirmed IN (0,1)),
+ CHECK((token IS NULL AND holder IS NULL AND role IS NULL AND device IS NULL AND lineage IS NULL AND confirmed=0) OR
+ (token IS NOT NULL AND holder IS NOT NULL AND role IS NOT NULL AND device IS NOT NULL AND lineage IS NOT NULL))) STRICT;
+CREATE TABLE checkpoint( authority TEXT NOT NULL, store TEXT NOT NULL, role TEXT NOT NULL,
+ device TEXT NOT NULL, lineage TEXT NOT NULL, seq INTEGER NOT NULL CHECK(seq>=1), hash TEXT NOT NULL,
+ pending_seq INTEGER, pending_hash TEXT, PRIMARY KEY(authority,store,role,device,lineage),
+ UNIQUE(authority,store,role),
+ FOREIGN KEY(authority,store) REFERENCES authority(authority,store),
+ CHECK((pending_seq IS NULL AND pending_hash IS NULL) OR (pending_seq=seq+1 AND pending_hash IS NOT NULL))) STRICT;'''
+
+def scope(v):
+    need(exact(v,FIELDS) and all(uid(v[k]) for k in FIELDS.split())); return dict(v)
+
+def cp(v):
+    head(v); need(seq(v['sequence'],True));return int(v['sequence']),v['hash']
+
+def key(s): return s['authorityId'],s['storeId']
+def slot(s,role): return (*key(s),role,s['deviceId'],s['installationLineageId'])
+
+class _AcquireBusy(Exception): pass
+
+class CheckpointStore:
+    def __init__(self,path): self.path=Path(path).resolve()
+    def create(self):
+        # Offline operator only. Existing storage is never reset.
+        import os
+        fd=os.open(self.path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600);os.close(fd)
+        with contextlib.closing(sqlite3.connect(self.path,isolation_level=None)) as db:
+            need(db.execute('PRAGMA journal_mode=WAL').fetchone()[0]=='wal');db.execute('PRAGMA synchronous=FULL');db.executescript(DDL)
+    @contextlib.contextmanager
+    def txn(self):
+        need(self.path.is_file())
+        with contextlib.closing(sqlite3.connect(self.path.as_uri()+'?mode=rw',uri=True,isolation_level=None,timeout=1)) as db:
+            need(db.execute('PRAGMA journal_mode').fetchone()[0]=='wal');db.execute('PRAGMA synchronous=FULL');need(db.execute('PRAGMA synchronous').fetchone()[0]==2)
+            db.execute('PRAGMA foreign_keys=ON');db.execute('PRAGMA trusted_schema=OFF');db.execute('BEGIN IMMEDIATE')
+            try:
+                yield db;db.execute('COMMIT')
+            except BaseException:
+                if db.in_transaction: db.execute('ROLLBACK')
+                raise
+    def enroll(self,s,role,checkpoint):
+        # Explicit offline administrative action, from independently verified
+        # genesis/migration evidence. No HTTP enrollment, replace or reset.
+        # One checkpoint per authority/store/role: R2 is single-instance,
+        # never allow a second independently advancing witness.
+        s=scope(s);need(role in ROLES);n,h=cp(checkpoint)
+        with self.txn() as db:
+            row=db.execute('SELECT tenant,token FROM authority WHERE authority=? AND store=?',key(s)).fetchone()
+            if row is None: db.execute('INSERT INTO authority(tenant,authority,store) VALUES(?,?,?)',(s['tenantId'],*key(s)))
+            else: need(row==(s['tenantId'],None))
+            db.execute('INSERT INTO checkpoint(authority,store,role,device,lineage,seq,hash) VALUES(?,?,?,?,?,?,?)',(*slot(s,role),n,h))
+    def apply(self,q,principal):
+        # Bounded server-side wait for a *pre-mutation* busy hold. Never
+        # retry an attempted update, a lost reply, PREPARE, or CONFIRM.
+        deadline=time.monotonic()+0.4
+        while True:
+            try:return self._apply_once(q,principal,deadline)
+            except _AcquireBusy:
+                need(time.monotonic()<deadline);time.sleep(0.01)
+    def _apply_once(self,q,principal,deadline):
+        need(digest(principal) and exact(q,'domain action nonce scope role checkpoint token') and q['domain']==DOMAIN and digest(q['nonce']))
+        s=scope(q['scope']);role=q['role'];act=q['action'];token=q['token'];n,h=cp(q['checkpoint']);need(role in ROLES and act in ACTIONS)
+        with self.txn() as db:
+            a=db.execute('SELECT tenant,token,holder,role,device,lineage,confirmed FROM authority WHERE authority=? AND store=?',key(s)).fetchone()
+            row=db.execute('SELECT seq,hash,pending_seq,pending_hash FROM checkpoint WHERE authority=? AND store=? AND role=? AND device=? AND lineage=?',slot(s,role)).fetchone()
+            need(a is not None and a[0]==s['tenantId'] and row is not None)
+            if act=='ACQUIRE':
+                need(token is None and time.monotonic()<deadline)
+                if a[1] is not None:raise _AcquireBusy()
+                need(row==(n,h,None,None));token=secrets.token_hex(32)
+                changed=db.execute('UPDATE authority SET token=?,holder=?,role=?,device=?,lineage=?,confirmed=0 WHERE authority=? AND store=? AND tenant=? AND token IS NULL',(token,principal,role,s['deviceId'],s['installationLineageId'],*key(s),s['tenantId'])).rowcount;need(changed==1)
+            else:
+                need(digest(token) and a[1:6]==(token,principal,role,s['deviceId'],s['installationLineageId']))
+                if act=='CHECK_PEER':
+                    # Caller holds its own role; the peer checkpoint must be
+                    # exact and have no unresolved PREPARE. No peer mutation.
+                    need(a[6]==0 and row[2:]==(None,None))
+                    other='directory' if role=='witness' else 'witness'
+                    peer=db.execute('SELECT seq,hash,pending_seq,pending_hash FROM checkpoint WHERE authority=? AND store=? AND role=? AND device=? AND lineage=?',slot(s,other)).fetchone()
+                    need(peer==(n,h,None,None))
+                elif act=='PREPARE':
+                    need(a[6]==0 and row[2:] == (None,None) and n==row[0]+1 and h!=row[1])
+                    changed=db.execute('UPDATE checkpoint SET pending_seq=?,pending_hash=? WHERE authority=? AND store=? AND role=? AND device=? AND lineage=? AND seq=? AND hash=? AND pending_seq IS NULL',(n,h,*slot(s,role),row[0],row[1])).rowcount;need(changed==1)
+                elif act=='CONFIRM':
+                    need(a[6]==0)
+                    if row[2:]!=(None,None):
+                        need(row[2:]==(n,h));changed=db.execute('UPDATE checkpoint SET seq=?,hash=?,pending_seq=NULL,pending_hash=NULL WHERE authority=? AND store=? AND role=? AND device=? AND lineage=? AND pending_seq=? AND pending_hash=?',(n,h,*slot(s,role),n,h)).rowcount;need(changed==1)
+                    else:need(row==(n,h,None,None))
+                    need(db.execute('UPDATE authority SET confirmed=1 WHERE authority=? AND store=? AND token=? AND confirmed=0',(*key(s),token)).rowcount==1)
+                elif act=='ABORT_UNPREPARED':
+                    # Exact old checkpoint, same holder, no PREPARE or CONFIRM.
+                    need(a[6]==0 and row==(n,h,None,None))
+                    need(db.execute('UPDATE authority SET token=NULL,holder=NULL,role=NULL,device=NULL,lineage=NULL,confirmed=0 WHERE authority=? AND store=? AND token=? AND confirmed=0',(*key(s),token)).rowcount==1)
+                else:
+                    need(a[6]==1 and row==(n,h,None,None))
+                    need(db.execute('UPDATE authority SET token=NULL,holder=NULL,role=NULL,device=NULL,lineage=NULL,confirmed=0 WHERE authority=? AND store=? AND token=? AND confirmed=1',(*key(s),token)).rowcount==1)
+            return {'domain':DOMAIN,'action':act,'nonce':q['nonce'],'requestSha256':sha(canonical(q)),'scope':s,'role':role,'checkpoint':q['checkpoint'],'token':token,'status':'CHECKPOINT_CUSTODY_ONLY'}
+
+class RemoteCheckpoint:
+    def __init__(self,endpoint,ca,certificate,private_key,server_pin):
+        u=urlsplit(endpoint);need(u.scheme=='https' and u.hostname and u.port and u.path=='/v1/checkpoint' and not (u.username or u.password or u.query or u.fragment) and digest(server_pin))
+        self.host=u.hostname;self.port=u.port;self.path=u.path;self.pin=server_pin
+        self.tls=ssl.create_default_context(cafile=ca);self.tls.minimum_version=self.tls.maximum_version=ssl.TLSVersion.TLSv1_3;self.tls.load_cert_chain(certificate,private_key)
+    def call(self,act,s,role,checkpoint,token=None):
+        q={'domain':DOMAIN,'action':act,'nonce':secrets.token_hex(32),'scope':scope(s),'role':role,'checkpoint':checkpoint,'token':token};raw=canonical(q)
+        with contextlib.closing(http.client.HTTPSConnection(self.host,self.port,context=self.tls,timeout=0.75)) as conn:
+            conn.connect();need(conn.sock.version()=='TLSv1.3');cert=x509.load_der_x509_certificate(conn.sock.getpeercert(binary_form=True));need(sha(cert.public_key().public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo))==self.pin)
+            conn.request('POST',self.path,body=raw,headers={'Content-Type':'application/json','Connection':'close'});res=conn.getresponse();need(res.status==200 and res.getheader('Content-Type')=='application/json');out=parse(res.read(MAX+1))
+        need(exact(out,'domain action nonce requestSha256 scope role checkpoint token status') and out['domain']==DOMAIN and out['status']=='CHECKPOINT_CUSTODY_ONLY' and out['requestSha256']==sha(raw) and all(out[k]==q[k] for k in ('action','nonce','scope','role','checkpoint')) and digest(out['token']))
+        need(act=='ACQUIRE' or out['token']==token);return out['token']
+
+class CheckpointServer(ThreadingHTTPServer):
+    daemon_threads=True;request_queue_size=16
+    def __init__(self,address,store,tls,principals):
+        self.store=store;self.tls=tls;self.principals=principals;self.slots=threading.BoundedSemaphore(16);super().__init__(address,CheckpointHandler)
+    def get_request(self):
+        s,a=super().get_request();s.settimeout(1)
+        try:return self.tls.wrap_socket(s,server_side=True),a
+        except BaseException:s.close();raise
+    def process_request(self,request,address):
+        if not self.slots.acquire(blocking=False):request.close();return
+        try:super().process_request(request,address)
+        except BaseException:self.slots.release();raise
+    def process_request_thread(self,request,address):
+        try:super().process_request_thread(request,address)
+        finally:self.slots.release()
+    def handle_error(self,*args):pass
+
+class CheckpointHandler(BaseHTTPRequestHandler):
+    def log_message(self,*args):pass
+    def setup(self):
+        super().setup();self.connection.settimeout(1)
+        def expire():
+            with contextlib.suppress(OSError):self.connection.shutdown(socket.SHUT_RDWR)
+        self.deadline=threading.Timer(2.0,expire);self.deadline.daemon=True;self.deadline.start()
+    def finish(self):
+        self.deadline.cancel();super().finish()
+    def do_POST(self):
+        self.close_connection=True
+        try:
+            need(self.path=='/v1/checkpoint' and self.connection.version()=='TLSv1.3' and self.headers.get_all('Content-Type')==['application/json'] and not any(self.headers.get_all(x) for x in ('Transfer-Encoding','Content-Encoding','Expect')))
+            lens=self.headers.get_all('Content-Length');need(lens is not None and len(lens)==1 and lens[0].isascii() and lens[0].isdigit() and len(lens[0])<=5);n=int(lens[0]);need(0<n<=MAX)
+            raw=self.rfile.read(n);need(len(raw)==n);q=parse(raw);fp=sha(self.connection.getpeercert(binary_form=True))
+            need((q.get('scope'),q.get('role')) in self.server.principals.get(fp,[]));out=canonical(self.server.store.apply(q,fp));status=200
+        except Exception:out=b'{"error":"unavailable"}';status=503
+        try:
+            self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(out)));self.send_header('Connection','close');self.end_headers();self.wfile.write(out)
+        except OSError:pass
+
+def server_from_config(c):
+    need(exact(c,'databasePath bind port tls principals') and Path(c['databasePath']).is_absolute() and type(c['port']) is int and 1<=c['port']<=65535)
+    import ipaddress
+    need(not ipaddress.ip_address(c['bind']).is_unspecified)
+    tls=c['tls'];need(exact(tls,'certificateFile keyFile clientCaFile'));ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.minimum_version=ctx.maximum_version=ssl.TLSVersion.TLSv1_3;ctx.verify_mode=ssl.CERT_REQUIRED;ctx.load_cert_chain(tls['certificateFile'],tls['keyFile']);ctx.load_verify_locations(cafile=tls['clientCaFile']);ctx.options|=ssl.OP_NO_TICKET
+    principals={};need(isinstance(c['principals'],list) and 0<len(c['principals'])<=256)
+    for p in c['principals']:
+        need(exact(p,'certificateSha256 scope role') and digest(p['certificateSha256']) and p['role'] in ROLES);v=(scope(p['scope']),p['role']);lst=principals.setdefault(p['certificateSha256'],[]);need(v not in lst);lst.append(v)
+    store=CheckpointStore(c['databasePath'])
+    with store.txn() as db: db.execute('SELECT tenant FROM authority LIMIT 1').fetchall()
+    return CheckpointServer((c['bind'],c['port']),store,ctx,principals)
+
+if __name__=='__main__':
+    import argparse
+    p=argparse.ArgumentParser();p.add_argument('--config',required=True);args=p.parse_args();s=server_from_config(json.loads(Path(args.config).read_text()))
+    try:s.serve_forever()
+    finally:s.server_close()
+
+===== END FILE external_checkpoint.py =====
+
+===== BEGIN FILE pending_job_readback.py | 6041 bytes | SHA256 c08d268248d1393d3c5daf0cfc3d9a6a09c89dd0fc503a1e201a15e71ed6e6a5 =====
+"""AI07 exact read-only frozen/terminal ancestry actions in existing witness.
+No pending-job mutation, proof minting, history reconstruction, native effect,
+or new ledger. Two-device mapping must be independently signed and current.
+"""
+import contextlib
+from provider import *
+from runtime_routes import signed,fresh
+DOMAIN='nexowire.lifecycle.transfer-pending.provider.v1'
+MAPPING='nexowire.provider.transfer-device-mapping.v1'
+ACTIONS={'READ_FROZEN_PENDING_JOB_STATE','READ_PENDING_TERMINAL_CLAIM'}
+CH_FIELDS='domain authorityId storeId jobId requestId jobSha256 claimSha256 terminalHead terminalSha256 head devices binding intent claimId claimEpoch claimLeaseHash intentSha256 jobEpoch jobLeaseHash outcome confirmedOffset stageCreated jobState ownerAccountId ownerEpoch directoryHead frozenWitnessSha256 nonce operatorEvidenceSha256'
+MAP_FIELDS='tenantId authorityId storeId deviceId installationLineageId installationId enrollmentId registrationSha256'
+
+def ancestor(j,current,ch):
+    # Journal.change owns BEGIN IMMEDIATE on the same DB. This independent
+    # local read sees committed history only, not an uncommitted append.
+    with contextlib.closing(j.connect()) as db:
+        need(j.latest(db)[2]==current)
+        rows=[parse(raw) for (raw,) in db.execute('SELECT state FROM journal ORDER BY seq')]
+    matched=None;prior=None
+    for x in rows:
+        validate_witness_state(x,j.a,j.s)
+        if prior is not None and x['head']!=prior['head']:
+            lt=x.get('legacyHistory');vt=x.get('transition')
+            if lt is not None and prior.get('legacyPending')==lt:
+                ld,p,n=legacy_transition(lt,j.a,j.s);need(prior['head']==p and x['head']==n and x['state']=='FROZEN' and x.get('legacyPending') is None and x['transitionSha256']==ld)
+                if lt['kind']=='TRANSFER_CLAIM' and lt['rowId']==ch['requestId'] and ld==ch['terminalSha256'] and lt['nextHash']==ch['terminalHead'] and lt['jobSha256']==ch['jobSha256'] and lt['outcome']==ch['outcome']:
+                    need(matched is None);matched=lt
+            elif vt is not None and prior.get('transition')==vt and prior['state']=='PENDING' and x['state']=='COMMITTED':
+                need(transition(vt,j.a,j.s)==x['transitionSha256'] and prior['head']==vt['previous'] and x['head']==vt['next'])
+            elif matched is not None:
+                # Unknown successor codec must never be treated as ancestry.
+                raise Denied('UNSUPPORTED_TERMINAL_ANCESTRY')
+        prior=x
+    need(matched is not None and prior==current);return matched
+
+class PendingJobReadback:
+    def __init__(self,j,durable,directory_key):self.j=j;self.durable=durable;self.directory_key=directory_key
+    def run(self,q,path,principal,finalize):
+        need(path=='/v1/lifecycle/transition' and exact(q,'domain action authorityId storeId nonce payload') and q['domain']==DOMAIN and q['action'] in ACTIONS);a,s=self.j.a,self.j.s;act=q['action'];p=q['payload'];need(exact(p,'' if act=='READ_FROZEN_PENDING_JOB_STATE' else 'challenge'))
+        def operation(old,hold):
+            validate_witness_state(old,a,s);rr=self.durable.directory(hold);need(old['state']=='FROZEN' and old['active'] is None and old['owner']==hold.owner and old.get('legacyPending') is None and not old.get('legacyUnknown') and not ordinary_pending(old) and (old['transition'] is None or old['head']==old['transition']['next']))
+            if act=='READ_FROZEN_PENDING_JOB_STATE':return None,{'authorityId':a,'storeId':s,'head':old['head'],'state':'FROZEN',**hold.owner,'frozenWitnessSha256':old['transitionSha256'],'expiresMs':ms()+1500}
+            c=p['challenge'];need(exact(c,CH_FIELDS) and c['domain']=='nexowire.lifecycle.transfer-pending-job.mutation.v1' and c['authorityId']==a and c['storeId']==s and c['head']==old['head'] and c['frozenWitnessSha256']==old['transitionSha256'] and all(c[k]==hold.owner[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')))
+            need(all(uid(c[k]) for k in ('jobId','requestId','claimId')) and all(digest(c[k]) for k in ('jobSha256','claimSha256','terminalHead','terminalSha256','claimLeaseHash','intentSha256','jobLeaseHash','nonce','operatorEvidenceSha256')) and c['jobState']=='ACTIVE' and c['outcome'] in ('APPLIED','NO_EFFECT') and isinstance(c['devices'],list) and len(c['devices'])==2 and all(uid(d) for d in c['devices']) and len(set(c['devices']))==2)
+            need(isinstance(c['binding'],dict) and c['binding'].get('id')==c['jobId'] and [c['binding'].get('sourceDeviceId'),c['binding'].get('targetDeviceId')]==c['devices'] and isinstance(c['intent'],dict) and c['intent'].get('requestId')==c['requestId'])
+            v=signed(getattr(hold,'pending_job_mapping',None),self.directory_key);expected={'domain':MAPPING,'decision':'EXACT_DEVICE_MAPPING_ONLY','tenantId':self.durable.tenant,'authorityId':a,'storeId':s,'challengeSha256':dh(c),'registrationSha256':rr['registrationSha256'],**hold.owner}
+            need(exact(v,' '.join([*expected,'devices','issuedMs','expiresMs'])) and all(v[k]==x for k,x in expected.items()));fresh(v,ms()+5000);maps=v['devices'];need(isinstance(maps,list) and len(maps)==2)
+            for m,d in zip(maps,c['devices'],strict=True):need(exact(m,MAP_FIELDS) and m['deviceId']==d and m['tenantId']==self.durable.tenant and m['authorityId']==a and m['storeId']==s and all(uid(m[k]) for k in ('installationLineageId','installationId','enrollmentId')) and digest(m['registrationSha256']))
+            need(all(maps[0][k]!=maps[1][k] for k in ('deviceId','installationLineageId','installationId','enrollmentId')) and any(all(m[k]==rr[k] for k in ('deviceId','installationLineageId','installationId','enrollmentId','registrationSha256')) for m in maps))
+            t=ancestor(self.j,old,c);d,_,n=legacy_transition(t,a,s);need(ms()<v['expiresMs']);return None,{'challengeSha256':dh(c),'currentHead':old['head'],'terminal':t,'receipt':{'state':'FROZEN_APPENDED','transitionSha256':d,'head':n}}
+        return self.j.change(act,q,principal,self.durable.adapter,operation,finalize)
+
+===== END FILE pending_job_readback.py =====
+
+===== BEGIN FILE provider.py | 33380 bytes | SHA256 59e3d9c25d9a3faf7c5cb48a700530cee73f0d63450923222c6640557d30db2f =====
+"""Detached V3 witness storage and authenticated service component.
+No effect ACK, native operation, grant issuer, or default trust provider.
+"""
+import base64, binascii, contextlib, hashlib, json, re, sqlite3, time
+from pathlib import Path
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519, ec
+
+CANONICAL='5d03f105b5a67960f3a7d3468cf03a1fe061c7c2'
+AI02='5bee84db121bc6ec1fa16a859d2d1429e7cf2700'
+MAX=32768
+READ='nexowire.lifecycle.witness.readback.v1'
+MUT='nexowire.lifecycle.witness.transition.v1'
+LEG='nexowire.lifecycle.legacy-terminal.provider.v1'
+REG='nexowire.owner-directory.registration.operator.v1'
+UUID=re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+HEX=re.compile(r'[0-9a-f]{64}')
+ZERO='00000000-0000-0000-0000-000000000000'
+class Denied(Exception): pass
+def need(x):
+    if not x: raise Denied('PROVIDER_DENIED')
+def uid(x): return isinstance(x,str) and bool(UUID.fullmatch(x)) and x!=ZERO
+def digest(x): return isinstance(x,str) and bool(HEX.fullmatch(x))
+def seq(x,positive=False): return isinstance(x,str) and bool(re.fullmatch(r'0|[1-9][0-9]{0,18}',x)) and int(x)<=9223372036854775807 and (not positive or x!='0')
+def ms(): return time.time_ns()//1000000
+def integer(x): return type(x) is int and 0<=x<=9007199254740991
+def exact(x,keys): return isinstance(x,dict) and set(x)==set(keys.split())
+def canonical(x):
+    # V3 wire fields are ASCII; reject floats and non-ASCII rather than
+    # silently produce bytes different from JSON.stringify / UTF-16 sorting.
+    def check(v):
+        if isinstance(v,str): need(v.isascii() and all(32<=ord(c)<=126 or c in '\n\r\t' for c in v))
+        elif isinstance(v,dict):
+            for k,z in v.items(): check(k);check(z)
+        elif isinstance(v,list):
+            for z in v: check(z)
+        else: need(v is None or type(v) is bool or integer(v))
+    check(x)
+    return json.dumps(x,ensure_ascii=True,sort_keys=True,separators=(',',':'),allow_nan=False).encode('ascii')
+def sha(x): return hashlib.sha256(x).hexdigest()
+def dh(x): return sha(canonical(x))
+def parse(raw):
+    need(isinstance(raw,bytes) and len(raw)<=MAX)
+    try:obj=json.loads(raw)
+    except (ValueError,UnicodeError):raise Denied('CANONICAL_JSON_DENIED') from None
+    need(canonical(obj)==raw);return obj
+
+def b64(x): return base64.urlsafe_b64encode(x).decode().rstrip('=')
+def unb64(x,limit=MAX):
+    need(isinstance(x,str) and bool(re.fullmatch(r'[A-Za-z0-9_-]+',x)))
+    try:v=base64.urlsafe_b64decode(x+'='*((-len(x))%4))
+    except (ValueError,binascii.Error):raise Denied('BASE64_DENIED') from None
+    need(len(v)<=limit and b64(v)==x);return v
+
+def pub(pem,pin,kind='ed25519'):
+    need(isinstance(pem,str) and bool(re.fullmatch(r'-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*',pem)) and digest(pin))
+    k=serialization.load_pem_public_key(pem.encode())
+    need(isinstance(k,ed25519.Ed25519PublicKey) if kind=='ed25519' else isinstance(k,ec.EllipticCurvePublicKey) and isinstance(k.curve,ec.SECP256R1))
+    need(sha(k.public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo))==pin)
+    return k
+
+def head(v):
+    need(exact(v,'sequence hash') and seq(v['sequence']) and digest(v['hash']));return v
+
+def identity(v):
+    need(exact(v,'ownerAccountId ownerEpoch directoryHead') and uid(v['ownerAccountId']) and seq(v['ownerEpoch'],True) and digest(v['directoryHead']));return v
+
+def operator(t):
+    x=t['scope'] if t['kind']=='CONSUME' else t['operator']
+    return {k:x[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')}
+
+def transition(t,a,s):
+    need(isinstance(t,dict) and t.get('kind') in ('CONSUME','TERMINAL'))
+    kind=t['kind'];need(exact(t,'kind scope leaseId previous next'+(' originalConsume terminal operator' if kind=='TERMINAL' else '')))
+    v=t['scope'];need(exact(v,'authorityId storeId ownerAccountId ownerEpoch directoryHead deviceId installationLineageId resourceId bootId sessionEpoch generation purpose transactionSha256 authorizationId attemptId requestId challenge requestSha256 bindingSha256 envelopeSha256 signerSpkiSha256 deadlineMs'))
+    need(v['authorityId']==a and v['storeId']==s and uid(t['leaseId']))
+    for k in ('ownerAccountId','deviceId','installationLineageId','resourceId','bootId','sessionEpoch','authorizationId','attemptId','requestId'): need(uid(v[k]))
+    for k in ('directoryHead','transactionSha256','challenge','requestSha256','bindingSha256','envelopeSha256','signerSpkiSha256'): need(digest(v[k]))
+    need(seq(v['ownerEpoch'],True) and seq(v['generation'],True) and integer(v['deadlineMs']) and v['purpose'] in ('rollback','coordinated-uninstall'))
+    prev=head(t['previous']);nxt=head(t['next']);need(int(nxt['sequence'])==int(prev['sequence'])+1)
+    body=[kind,v,t['leaseId']]
+    if kind=='TERMINAL':
+        orig=head(t['originalConsume']);term=t['terminal'];identity(t['operator'])
+        need(int(orig['sequence'])<=int(prev['sequence']) and exact(term,'outcome evidenceSha256') and term['outcome'] in ('APPLIED','NO_EFFECT') and digest(term['evidenceSha256']))
+        body += [orig,term,t['operator']]
+    need(nxt['hash']==dh(['nexowire.lifecycle.transition.v1',prev['sequence'],prev['hash'],nxt['sequence'],body]))
+    return dh(['nexowire.lifecycle.pending.v1',t])
+
+SCHEMA='''CREATE TABLE journal(seq INTEGER PRIMARY KEY, previous TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, state BLOB NOT NULL) STRICT;
+CREATE TRIGGER journal_no_update BEFORE UPDATE ON journal BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER journal_no_delete BEFORE DELETE ON journal BEGIN SELECT RAISE(ABORT,'immutable'); END;'''
+class Journal:
+    """Single durable witness journal OR directory journal, never the PG recovery ledger.
+    No auto-init, no reset, no deletion. External checkpoint/custody required on every service operation.
+    """
+    def __init__(self,path,role,a,s):
+        need(role in ('witness','directory') and uid(a) and uid(s));self.path=Path(path).resolve();self.role=role;self.a=a;self.s=s
+    def connect(self):
+        need(self.path.is_file());db=sqlite3.connect(self.path.as_uri()+'?mode=rw',uri=True,timeout=1,isolation_level=None)
+        try:
+            need(db.execute('PRAGMA journal_mode').fetchone()[0]=='wal');db.execute('PRAGMA synchronous=FULL');need(db.execute('PRAGMA synchronous').fetchone()[0]==2)
+            db.execute('PRAGMA busy_timeout=1000');db.execute('PRAGMA trusted_schema=OFF');return db
+        except BaseException: db.close();raise
+    def initialize(self,state):
+        # Protected operator bootstrap only, called after independent gate accepts
+        # existing genesis / migration. Never invoked from HTTP or startup.
+        need(not self.path.exists() and self.path.parent.is_dir())
+        import os
+        fd=os.open(self.path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600);os.close(fd)
+        db=sqlite3.connect(self.path,isolation_level=None)
+        try:
+            need(db.execute('PRAGMA journal_mode=WAL').fetchone()[0]=='wal');db.execute('PRAGMA synchronous=FULL');db.executescript(SCHEMA)
+            db.execute('BEGIN IMMEDIATE');self.write(db,None,state);db.execute('COMMIT')
+        finally: db.close()
+    def latest(self,db):
+        # Verify whole chain on every operation (bounded small service; no pruning).
+        # Detect accidental corruption, NOT restoration of an entire valid prefix.
+        last=None
+        for n,prev,h,raw in db.execute('SELECT seq,previous,digest,state FROM journal ORDER BY seq'):
+            need(n==(1 if last is None else last[0]+1) and prev==('0'*64 if last is None else last[1]))
+            need(h==dh(['nexowire.provider.journal.v1',self.role,self.a,self.s,str(n),prev,sha(raw)]));last=(n,h,parse(raw))
+        need(last is not None);return last
+    def write(self,db,last,state):
+        n=1 if last is None else last[0]+1;prev='0'*64 if last is None else last[1];raw=canonical(state);need(len(raw)<=MAX)
+        h=dh(['nexowire.provider.journal.v1',self.role,self.a,self.s,str(n),prev,sha(raw)])
+        db.execute('INSERT INTO journal VALUES (?,?,?,?)',(n,prev,h,raw));return n,h,state
+    def change(self,action,request,principal,gate,fn,finalize=None):
+        """Gate must hold independent restore/current directory/authorization CAS across local commit.
+        Its acknowledge hook must durably confirm exact new journal checkpoint before response.
+        Never treat a failed or missing hook as authorization. No default gate.
+        """
+        need(request.get('authorityId')==self.a and request.get('storeId')==self.s and request.get('action')==action and digest(request.get('nonce')))
+        with contextlib.closing(self.connect()) as db:
+            db.execute('BEGIN IMMEDIATE');last=self.latest(db)
+            try:
+                with gate.hold(self.role,self.a,self.s,action,principal,request,{'sequence':str(last[0]),'hash':last[1]},last[2]) as custody:
+                    need(custody is not None and callable(getattr(custody,'committed',None)) and callable(getattr(custody,'prepare',None)))
+                    state,result=fn(last[2],custody)
+                    if self.role=='witness' and action=='PREPARE_PENDING' and request['transition']['kind']=='CONSUME':
+                        scope=request['transition']['scope']
+                        for (raw,) in db.execute('SELECT state FROM journal'):
+                            old=parse(raw);t=old.get('transition')
+                            if t and t['kind']=='CONSUME':
+                                prior=t['scope'];need(all(prior[k]!=scope[k] for k in ('transactionSha256','authorizationId','attemptId','requestId')) and t['leaseId']!=request['transition']['leaseId'])
+                    if action in ('RESERVE_ORDINARY_WRITER','ISSUE_COMMITTED_ACK'):
+                        # Existing immutable journal is the replay tombstone.
+                        for (raw,) in db.execute('SELECT state FROM journal'):
+                            prior=parse(raw)
+                            if action=='RESERVE_ORDINARY_WRITER':
+                                old=prior.get('ordinaryWriter');new=state['ordinaryWriter']
+                                if old is not None:
+                                    need(all(old['scope'][k]!=new['scope'][k] for k in ('operationId','operationNonce','intentSha256')))
+                            else:
+                                old=prior.get('ackIssuance');new=state['ackIssuance']
+                                if old is not None:need(old['consumeSha256']!=new['consumeSha256'])
+                    if action in ('RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER'):need(ms()<state['ordinaryWriter']['proofExpiresMs'])
+                    if action=='ISSUE_COMMITTED_ACK':need(ms()<state['ackIssuance']['expiresMs'])
+                    end=last if state is None else self.write(db,last,state)
+                    if state is not None:
+                        custody.prepare({'sequence':str(end[0]),'hash':end[1]})
+                        if action in ('PREPARE_PENDING','COMPARE_APPEND') and request['transition']['kind']=='CONSUME':need(ms()<request['transition']['scope']['deadlineMs'])
+                        if action in ('PREPARE_FROZEN_TERMINAL','APPEND_FROZEN_TERMINAL'):need(ms()<state['legacyProofExpiresMs'])
+                        if action=='REGISTER':need(ms()<state['registration']['expiresMs'])
+                        if action in ('RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER'):need(ms()<state['ordinaryWriter']['proofExpiresMs'])
+                        if action=='ISSUE_COMMITTED_ACK':need(ms()<state['ackIssuance']['expiresMs'])
+                    db.execute('COMMIT') # durable before any reply/signature
+                    custody.committed({'sequence':str(end[0]),'hash':end[1]})
+                    # Keep the external hold until the exact response has been signed.
+                    # A failed/late signer leaves the committed record intact.
+                    return result if finalize is None else finalize(result)
+            except BaseException:
+                if db.in_transaction: db.execute('ROLLBACK')
+                raise
+
+def peer_journal(custody,a,s,role):
+    row=getattr(custody,role+'_journal_row',None)
+    need(exact(row,'sequence previous digest state') and seq(row['sequence'],True) and digest(row['previous']) and digest(row['digest']))
+    need(row['digest']==dh(['nexowire.provider.journal.v1',role,a,s,row['sequence'],row['previous'],sha(canonical(row['state']))]))
+    need(callable(getattr(custody,'verify_peer',None)))
+    custody.verify_peer({'sequence':row['sequence'],'hash':row['digest']});return row['state']
+
+def ordinary_pending(x):
+    return x.get('ordinaryWriter') is not None and x['ordinaryWriter']['status'] in ('PENDING','UNKNOWN')
+
+class Witness:
+    def __init__(self,j,legacy_keys=None): self.j=j;self.legacy_keys=legacy_keys
+    def snapshot(self,x,owner=None):
+        if x['state']=='UNANCHORED': owner={'ownerAccountId':None,'ownerEpoch':None,'directoryHead':(owner or x['owner'])['directoryHead']}
+        return {'authorityId':self.j.a,'storeId':self.j.s,'head':x['head'],'state':x['state'],'transitionSha256':x['transitionSha256'],**(owner or x['owner']),'issuedMs':ms(),'expiresMs':ms()+2000}
+    def run(self,q,principal,gate,finalize=None):
+        action=q['action'];a,s=self.j.a,self.j.s
+        if action=='READBACK': need(exact(q,'authorityId storeId action nonce domain') and q['domain']==READ)
+        elif action in ('PREPARE_PENDING','COMPARE_APPEND','FREEZE_UNKNOWN'):
+            need(exact(q,'authorityId storeId action nonce domain transition transitionSha256'+(' reason' if action=='FREEZE_UNKNOWN' else '')) and q['domain']==MUT)
+            t=q['transition'];d=transition(t,a,s);need(d==q['transitionSha256'])
+            if action=='FREEZE_UNKNOWN': need(isinstance(q['reason'],str) and bool(re.fullmatch(r'[A-Z][A-Z0-9_]{0,95}',q['reason'])))
+        elif action=='READ_FROZEN':
+            need(exact(q,'authorityId storeId action nonce domain local operatorEvidence') and q['domain']==MUT);head(q['local']);need(len(unb64(q['operatorEvidence'],8192))>=32)
+        else: raise Denied('PROVIDER_ACTION_UNAVAILABLE')
+        def operation(old,custody):
+            validate_witness_state(old,a,s)
+            # Current directory identity is supplied by the independently held
+            # gate, not copied from the Agent request. Freeze may use old identity.
+            own=identity(custody.owner) if action!='FREEZE_UNKNOWN' else old['owner']
+            x=dict(old)
+            if action=='READBACK': return None,{'snapshot':self.snapshot(old,own)}
+            need(not ordinary_pending(old))
+            if action=='READ_FROZEN':
+                t0=old['transition'];need(old.get('legacyPending') is None and old.get('legacyHistory') is None and old['state']=='FROZEN' and t0 is not None and old['head']==t0['next'] and q['local'] in (t0['previous'],t0['next']) and old['transitionSha256']==transition(t0,a,s));return None,{'snapshot':self.snapshot(old,own),'transition':t0}
+            if action!='FREEZE_UNKNOWN':
+                need(own==operator(t));need(t['kind']=='TERMINAL' or 0<t['scope']['deadlineMs']-ms()<=30000)
+                # A genuine gate must validate original authorization, exact
+                # native fence, generation and terminal evidence for THIS action.
+            if action=='PREPARE_PENDING':
+                need(old['state']=='COMMITTED' and old['head']==t['previous'])
+                active=old['active']
+                if t['kind']=='CONSUME': need(active is None)
+                else: need(active is not None and active['scope']==t['scope'] and active['leaseId']==t['leaseId'] and active['next']==t['originalConsume'])
+                x.update(state='PENDING',transition=t,transitionSha256=d,owner=own)
+            elif action=='COMPARE_APPEND':
+                need(old['state']=='PENDING' and old['transitionSha256']==d and old['transition']==t and old['head']==t['previous'])
+                x.update(state='COMMITTED',head=t['next'],owner=own,active=t if t['kind']=='CONSUME' else None)
+            else:
+                # No new unknown attempt manufactured from caller data. Lost
+                # prepare with no durable record is denied; client stays UNKNOWN.
+                need(old['transition']==t and old['transitionSha256']==d and old['head'] in (t['previous'],t['next']) and old['state'] in ('PENDING','COMMITTED','FROZEN'))
+                x.update(state='FROZEN')
+            return x,{'snapshot':self.snapshot(x)}
+        return self.j.change(action,q,principal,gate,operation,finalize)
+
+# Registration metadata only: no grant, challenge, consent, or V3 directory proof.
+# Operator-signed decision is required independently of TLS principal. This
+# additive registration endpoint is not a replacement for AI02 V3 proof routes.
+def registration(r,a,s):
+    need(exact(r,'authorityId storeId directoryId generation restoreEpoch directoryHead ownerAccountId ownerEpoch grantGeneration revokeEpoch deviceId installationId installationLineageId enrollmentId issuerPublicKeyPem issuerSpkiSha256 authenticatorPublicKeyPem authenticatorSpkiSha256 rpId credentialId windowsUserSid previousRegistrationSha256 issuedMs expiresMs'))
+    need(r['authorityId']==a and r['storeId']==s)
+    for k in ('directoryId','restoreEpoch','ownerAccountId','deviceId','installationId','installationLineageId','enrollmentId'):need(uid(r[k]))
+    need(seq(r['generation'],True) and int(r['generation'])<=9007199254740991 and seq(r['ownerEpoch'],True) and int(r['ownerEpoch'])<=9007199254740991 and digest(r['previousRegistrationSha256']) and digest(r['directoryHead']) and integer(r['grantGeneration']) and r['grantGeneration']>0 and integer(r['revokeEpoch']))
+    # PEM strings are encoded with literal LF; canonical JSON escapes them.
+    pub(r['issuerPublicKeyPem'],r['issuerSpkiSha256']);pub(r['authenticatorPublicKeyPem'],r['authenticatorSpkiSha256'],'ec')
+    need(r['issuerSpkiSha256']!=r['authenticatorSpkiSha256'] and isinstance(r['rpId'],str) and len(r['rpId'])<=253 and bool(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+',r['rpId'])) and bool(re.fullmatch(r'S-1-[0-9]+(?:-[0-9]+)+',r['windowsUserSid'])) and len(unb64(r['credentialId'],1024))>0)
+    need(integer(r['issuedMs']) and integer(r['expiresMs']) and r['issuedMs']<=ms()<r['expiresMs'] and 0<r['expiresMs']-r['issuedMs']<=30000)
+    return r
+
+class Directory:
+    def __init__(self,j,registration_key): self.j=j;self.key=registration_key
+    def run(self,q,principal,gate,finalize=None):
+        a,s=self.j.a,self.j.s;action=q['action']
+        need(q['domain']==REG)
+        if action=='REGISTER':
+            need(exact(q,'authorityId storeId domain action nonce decision') and exact(q['decision'],'payload signature'))
+            raw=unb64(q['decision']['payload'],16000);sig=unb64(q['decision']['signature'],64)
+            self.key.verify(sig,REG.encode()+b'\0'+raw);r=registration(parse(raw),a,s)
+        elif action=='CURRENT_REGISTRATION': need(exact(q,'authorityId storeId domain action nonce'))
+        else:raise Denied('PROVIDER_ACTION_UNAVAILABLE')
+        def operation(old,custody):
+            if action=='CURRENT_REGISTRATION':
+                need(old['registration'] is not None);return None,{'registration':old['registration'],'registrationSha256':old['registrationSha256'],'operatorDecision':old['operatorDecision'],'authorityGranted':False}
+            # The external adapter holds the same authority/store as the
+            # witness. Actual peer row is required for rotation on this path.
+            if callable(getattr(custody,'verify_peer',None)):
+                peer=peer_journal(custody,a,s,'witness');validate_witness_state(peer,a,s)
+                need(peer['state'] in ('COMMITTED','UNANCHORED') and peer['active'] is None and not ordinary_pending(peer))
+            prior=old['registration'];need(r['previousRegistrationSha256']==old['registrationSha256'])
+            need(int(r['generation'])==(1 if prior is None else int(prior['generation'])+1))
+            if prior is not None:
+                need(r['directoryId']==prior['directoryId'] and r['deviceId']==prior['deviceId'] and r['installationLineageId']==prior['installationLineageId'] and int(r['ownerEpoch'])>=int(prior['ownerEpoch']))
+                changed=any(r[k]!=prior[k] for k in ('ownerAccountId','installationId','enrollmentId','issuerSpkiSha256','authenticatorSpkiSha256','credentialId','rpId','windowsUserSid','restoreEpoch'))
+                need(r['directoryHead']!=prior['directoryHead'])
+                if changed: need(int(r['ownerEpoch'])>int(prior['ownerEpoch']))
+                if r['ownerEpoch']==prior['ownerEpoch']:need(r['grantGeneration']>=prior['grantGeneration'] and r['revokeEpoch']>=prior['revokeEpoch'])
+            need(ms()<r['expiresMs'])
+            new={'registration':r,'registrationSha256':dh(r),'operatorDecision':q['decision']}
+            return new,{'registrationSha256':new['registrationSha256'],'generation':r['generation'],'authorityGranted':False}
+        return self.j.change(action,q,principal,gate,operation,finalize)
+
+# Same frozen witness journal and existing legacy terminal digest, never a
+# second authority. This storage layer does not verify native proof bundles;
+# the mandatory custody gate must perform the independently authenticated
+# proof and atomic owner-directory checks before either commit.
+LEG_BOUND='authorityId storeId kind rowId originalSha256 jobSha256 originalState previousSequence previousHash'.split()
+LEG_TAIL='outcome evidenceSha256 ownerAccountId ownerEpoch directoryHead frozenWitnessSha256'.split()
+LEG_STATES={'HELPER_LEASE':('ACTIVE','COMMITTED'),'CORE_CLAIM':('RESERVED','COMMITTED'),'TRANSFER_CLAIM':('ACTIVE','UNKNOWN','SETTLED','SEALED')}
+def legacy_transition(t,a,s):
+    need(exact(t,' '.join(LEG_BOUND+['nextHash']+LEG_TAIL)))
+    need(t['authorityId']==a and t['storeId']==s and t['kind'] in LEG_STATES and t['originalState'] in LEG_STATES[t['kind']] and uid(t['rowId']) and uid(t['ownerAccountId']) and seq(t['ownerEpoch'],True) and seq(t['previousSequence']))
+    for k in ('originalSha256','jobSha256','previousHash','nextHash','evidenceSha256','directoryHead','frozenWitnessSha256'):need(digest(t[k]))
+    need(t['outcome'] in ('APPLIED','NO_EFFECT') and not(t['kind']=='TRANSFER_CLAIM' and t['originalState']=='ACTIVE' and t['outcome']=='NO_EFFECT') and (t['kind']=='TRANSFER_CLAIM' or t['jobSha256']=='0'*64))
+    n=str(int(t['previousSequence'])+1);need(seq(n))
+    prev={'sequence':t['previousSequence'],'hash':t['previousHash']};nxt={'sequence':n,'hash':t['nextHash']}
+    need(t['nextHash']==sha('|'.join(['nexowire.lifecycle.legacy-terminal.v1']+[t[k] for k in LEG_BOUND]+[n]+[t[k] for k in LEG_TAIL]).encode('ascii')))
+    return dh(['nexowire.lifecycle.legacy-terminal.pending.v1',t]),prev,nxt
+
+def legacy_run(w,q,principal,gate,finalize=None):
+    a,s=w.j.a,w.j.s;action=q['action'];p=q['payload']
+    need(exact(q,'domain action authorityId storeId nonce payload') and q['domain']==LEG)
+    actions={'READ_FROZEN_TERMINAL_STATE':'','PREPARE_FROZEN_TERMINAL':'transition challenge proofs operatorEvidence','APPEND_FROZEN_TERMINAL':'transition','FREEZE_TERMINAL_UNKNOWN':'transition','READ_FROZEN_TERMINAL_COMMIT':'transition','READ_FROZEN_TERMINAL_HISTORY':'local kind rowId operatorEvidence'}
+    need(action in actions and exact(p,actions[action]))
+    if 'transition' in p: t=p['transition'];d,prev,nxt=legacy_transition(t,a,s)
+    if 'operatorEvidence' in p:need(len(unb64(p['operatorEvidence'],8192))>=32)
+    if action=='PREPARE_FROZEN_TERMINAL': validate_legacy_challenge(p,t,prev)
+    if action=='READ_FROZEN_TERMINAL_HISTORY':head(p['local']);need(p['kind'] in LEG_STATES and uid(p['rowId']))
+    def operation(old,custody):
+        validate_witness_state(old,a,s);need(old['state']=='FROZEN');x=dict(old);lp=old.get('legacyPending');lh=old.get('legacyHistory');unknown=old.get('legacyUnknown',False)
+        own=old['owner'] if action=='FREEZE_TERMINAL_UNKNOWN' else identity(custody.owner)
+        def clean():
+            need(lp is None and not unknown and (old['transition'] is None or old['head']==old['transition']['next']))
+        def snap():return {'authorityId':a,'storeId':s,'head':old['head'],'state':'FROZEN',**own,'frozenWitnessSha256':old['transitionSha256'],'expiresMs':ms()+1500}
+        def receipt(z,state,h):return {'state':state,'transitionSha256':z,'head':h}
+        if action=='READ_FROZEN_TERMINAL_STATE':clean();return None,snap()
+        if action=='PREPARE_FROZEN_TERMINAL':
+            clean();need(old['head']==prev and old['transitionSha256']==t['frozenWitnessSha256'] and own=={k:t[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')})
+            expiry=verify_legacy_proofs(p,t,w.legacy_keys,getattr(custody,'directory_registration',None))
+            # Actual gate verifies mutation-only consent and exact permanent
+            # original fences, and must retain proof validity through append.
+            x.update(legacyPending=t,legacyUnknown=False,owner=own,legacyProofSha256=dh(p['proofs']),legacyProofExpiresMs=expiry);return x,receipt(d,'FROZEN_PENDING',prev)
+        if action=='APPEND_FROZEN_TERMINAL':
+            need(lp==t and not unknown and old.get('legacyProofSha256')==t['evidenceSha256'] and integer(old.get('legacyProofExpiresMs')) and ms()<old['legacyProofExpiresMs'] and old['head']==prev and own=={k:t[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')})
+            x.update(legacyPending=None,legacyHistory=t,legacyUnknown=False,head=nxt,transitionSha256=d,transition=None,owner=own)
+            return x,receipt(d,'FROZEN_APPENDED',nxt)
+        if action=='FREEZE_TERMINAL_UNKNOWN':
+            need((lp==t and old['head']==prev) or (lh==t and old['head']==nxt and old['transitionSha256']==d))
+            x.update(legacyUnknown=True);return x,receipt(d,'FROZEN_UNKNOWN',old['head'])
+        if action=='READ_FROZEN_TERMINAL_COMMIT':
+            need(lp is None and lh==t and old['head']==nxt and old['transitionSha256']==d);return None,receipt(d,'FROZEN_APPENDED',nxt)
+        need(lp is None and lh is not None);ld,lprev,lnext=legacy_transition(lh,a,s)
+        need(old['head']==lnext and old['transitionSha256']==ld and p['local'] in (lprev,lnext) and p['kind']==lh['kind'] and p['rowId']==lh['rowId'])
+        return None,{'snapshot':snap(),'transition':lh,'receipt':receipt(ld,'FROZEN_APPENDED',lnext)}
+    return w.j.change(action,q,principal,gate,operation,finalize)
+
+def validate_witness_state(x,a,s):
+    need(isinstance(x,dict) and set(x).issubset({'state','head','transitionSha256','transition','owner','active','legacyPending','legacyHistory','legacyUnknown','legacyProofSha256','legacyProofExpiresMs','ordinaryWriter','ackIssuance'}) and {'state','head','transitionSha256','transition','owner','active'}.issubset(x))
+    identity(x['owner']);need(x['state'] in ('UNANCHORED','COMMITTED','PENDING','FROZEN'))
+    if x['state']=='UNANCHORED':need(x['head'] is None and x['transitionSha256'] is None and x['transition'] is None and x['active'] is None)
+    else:head(x['head']);need(digest(x['transitionSha256']))
+    if x['transition'] is not None:
+        t=x['transition'];need(transition(t,a,s)==x['transitionSha256'] and x['head'] in (t['previous'],t['next']))
+        if x['state']=='PENDING':need(x['head']==t['previous'])
+        if x['state']=='COMMITTED':need(x['head']==t['next'])
+    if x['active'] is not None:need(x['active']['kind']=='CONSUME');transition(x['active'],a,s)
+    for key in ('legacyPending','legacyHistory'):
+        if x.get(key) is not None:need(x['state']=='FROZEN');legacy_transition(x[key],a,s)
+    if x.get('legacyHistory') is not None:
+        d,_,n=legacy_transition(x['legacyHistory'],a,s);need(x['head']==n and x['transitionSha256']==d)
+    if x['state']=='PENDING':need(x['transition'] is not None)
+    if x.get('ordinaryWriter') is not None:
+        v=x['ordinaryWriter'];need(exact(v,'scope reservationSha256 status proofSha256 proofExpiresMs outcome terminalEvidenceSha256') and isinstance(v['scope'],dict) and v['reservationSha256']==dh(v['scope']) and v['status'] in ('PENDING','UNKNOWN','SETTLED') and digest(v['proofSha256']) and integer(v['proofExpiresMs']))
+        if v['status']=='SETTLED':need(v['outcome'] in ('APPLIED','NO_EFFECT') and digest(v['terminalEvidenceSha256']))
+        else:need(v['outcome'] is None and v['terminalEvidenceSha256'] is None and x['state']=='COMMITTED' and x['active'] is None)
+    if x.get('ackIssuance') is not None:
+        v=x['ackIssuance'];need(exact(v,'consumeSha256 ackSha256 requestNonce proofSha256 expiresMs') and all(digest(v[k]) for k in ('consumeSha256','ackSha256','requestNonce','proofSha256')) and integer(v['expiresMs']))
+
+# Transport-only nonauthorizing server. All production trust is external;
+# no private signing key material accepted by the service config.
+
+
+def legacy_proof_expiry(proofs):
+    # This is only a structural expiry fence. The external custody gate must
+    # verify all signatures against separately registered participant pins,
+    # exact requests, current directory registration and actual held fences.
+    times=[]
+    for env in [proofs['directory'],*proofs['observations']]:
+        need(exact(env,'payload signature') and len(unb64(env['signature'],64))==64)
+        p=parse(unb64(env['payload']));need(exact(p,'domain action authorityId storeId nonce requestSha256 issuedMs expiresMs result'))
+        need(p['domain']==LEG and digest(p['nonce']) and digest(p['requestSha256']) and integer(p['issuedMs']) and integer(p['expiresMs']) and p['issuedMs']<=ms()<p['expiresMs'] and p['expiresMs']-p['issuedMs']<=5000)
+        times.append(p['expiresMs'])
+    return min(times)
+
+def validate_legacy_challenge(p,t,prev):
+    c=p['challenge'];proofs=p['proofs'];need(exact(c,'domain authorityId storeId kind rowId head originalSha256 jobSha256 devices originalState ownerAccountId ownerEpoch directoryHead frozenWitnessSha256 nonce'))
+    need(c['domain']=='nexowire.lifecycle.legacy-terminal.mutation.v1' and c['head']==prev and digest(c['nonce']))
+    for k in ('authorityId','storeId','kind','rowId','originalSha256','jobSha256','originalState','ownerAccountId','ownerEpoch','directoryHead','frozenWitnessSha256'):need(c[k]==t[k])
+    devices=c['devices'];need(isinstance(devices,list) and len(devices)==(2 if t['kind']=='TRANSFER_CLAIM' else 1) and all(uid(x) for x in devices) and len(set(devices))==len(devices))
+    need(exact(proofs,'directory observations') and isinstance(proofs['observations'],list) and len(proofs['observations'])==(1 if t['kind']=='CORE_CLAIM' else 2) and dh(proofs)==t['evidenceSha256'])
+    legacy_proof_expiry(proofs)
+
+
+TERMINAL_WRITERS={'CORE_CLAIM':['CORE_WRITER'],'HELPER_LEASE':['HELPER_RUNTIME','HELPER_DEPLOYMENT'],'TRANSFER_CLAIM':['TRANSFER_SOURCE','TRANSFER_TARGET']}
+def verify_legacy_proofs(p,t,keys,registration_record):
+    # Existing AI02 signed outer receipt format. Cryptographic verification
+    # does NOT establish physical truth; custody must recheck actual exclusion.
+    need(isinstance(keys,dict) and registration_record is not None)
+    c=p['challenge'];proofs=p['proofs'];a=t['authorityId'];s=t['storeId'];now=ms()
+    def signed_result(env,key,action,payload):
+        raw=unb64(env['payload']);key.verify(unb64(env['signature'],64),raw);r=parse(raw)
+        need(r['domain']==LEG and r['action']==action and r['authorityId']==a and r['storeId']==s)
+        expected={'domain':LEG,'action':action,'authorityId':a,'storeId':s,'nonce':r['nonce'],'payload':payload}
+        need(r['requestSha256']==dh(expected) and r['issuedMs']<=now<r['expiresMs'] and r['expiresMs']-r['issuedMs']<=5000)
+        return r['result'],r['expiresMs']
+    d,de=signed_result(proofs['directory'],keys['directory'],'VERIFY_TERMINAL_MUTATION',{'challenge':c,'operatorEvidence':p['operatorEvidence']})
+    need(exact(d,'decision challengeSha256 directoryId directoryGeneration restoreEpoch registrationSha256 ownerAccountId ownerEpoch directoryHead devices expiresMs') and d['decision']=='TERMINAL_MUTATION_ONLY' and d['challengeSha256']==dh(c) and d['devices']==c['devices'])
+    for k in ('directoryId','directoryGeneration','restoreEpoch','registrationSha256','ownerAccountId','ownerEpoch','directoryHead'):need(d[k]==registration_record[k])
+    need({k:d[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')}=={k:t[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')})
+    need(integer(d['expiresMs']) and now<d['expiresMs']<=de);expiry=d['expiresMs']
+    for i,(writer,env) in enumerate(zip(TERMINAL_WRITERS[t['kind']],proofs['observations'],strict=True)):
+        device=c['devices'][i if t['kind']=='TRANSFER_CLAIM' else 0]
+        v,e=signed_result(env,keys[writer],'READ_ORIGINAL_FENCE',{'challenge':c,'writer':writer,'deviceId':device})
+        need(exact(v,'challengeSha256 writer deviceId permanentlyFenced outcome evidenceSha256 expiresMs') and v['challengeSha256']==dh(c) and v['writer']==writer and v['deviceId']==device and v['permanentlyFenced'] is True and v['outcome']==t['outcome'] and digest(v['evidenceSha256']) and integer(v['expiresMs']) and now<v['expiresMs']<=e)
+        expiry=min(expiry,v['expiresMs'])
+    return expiry
+
+===== END FILE provider.py =====
+===== BEGIN FILE runtime_routes.py | 12181 bytes | SHA256 7a6b4f7bac91ec0e9071d2899ad53705024f424a04793220dc55c4cd77b64970 =====
+"""Additive AI02 runtime wire routes, same directory journal and custody CAS.
+Independent policy must supply exact archived evidence. No synthetic proof,
+private signing key, local fallback, effect ACK or native writer operation.
+Separate response signer profiles are explicitly provisioned by the operator.
+"""
+from provider import *
+from cryptography.exceptions import InvalidSignature
+from binding import verify_original_envelope, validate_runtime_registration, REGISTERED, REG_FIELDS, FIELDS, ORIGINAL
+ADMISSION='nexowire.lifecycle.runtime-admission.v1'
+PROOF='nexowire.lifecycle.boundary.provider.v1'
+CONSENT='nexowire.provider.original-consent-attestation.v1'
+NATIVE='nexowire.provider.native-fence-observation.v1'
+CHALLENGE='nexowire.lifecycle.boundary-evidence.v1'
+WRITERS=('PRELOGIN_AGENT','NATIVE_AGENT','SYSTEM_HUB','BROKER','HELPER_RUNTIME','HELPER_DEPLOYMENT','MANUAL','SCHEDULER_FORWARD','SCHEDULER_RELEASE','TRANSFER_SOURCE','TRANSFER_TARGET','CORE_WRITER','OWNER_DIRECTORY')
+REGISTRATION='directoryId directoryGeneration restoreEpoch registrationSha256 installationId enrollmentId grantOwnerId deviceEpoch'.split()
+ACK='ackSpkiSha256 ackServiceIdentity ackRegistrationReceiptSha256 ackCustodyReceiptSha256'.split()
+OWNER='ownerAccountId ownerEpoch directoryHead'.split()
+DIR_FIELDS='directoryId directoryGeneration restoreEpoch registrationSha256 ownerAccountId ownerEpoch directoryHead deviceId installationId installationLineageId enrollmentId resourceId bootId sessionEpoch generation'.split()
+ACTIONS={'directory':{'VERIFY_ORIGINAL_AUTHORIZATION','READ_V3_DIRECTORY_PROOF','READ_V3_WRITER_PROOF'},'writer':{'READ_V3_WRITER_PROOF'},'ack':{'ATTEST_SIGNER_CUSTODY'}}
+
+def signed(env,key):
+    try:
+        need(exact(env,'payload signature'));raw=unb64(env['payload']);sig=unb64(env['signature'],64);need(len(sig)==64);key.verify(sig,raw);return parse(raw)
+    except (InvalidSignature,ValueError,TypeError,KeyError):raise Denied('SIGNED_EVIDENCE_DENIED') from None
+def fresh(v,cap):
+    now=ms();need(integer(v.get('issuedMs')) and integer(v.get('expiresMs')) and v['issuedMs']<=now<v['expiresMs']<=cap and v['expiresMs']-v['issuedMs']<=5000);return v['expiresMs']
+def subset(v,keys):return {k:v[k] for k in keys}
+def validate_config(c):
+    v=c['runtime'];need(c['role']=='directory' and exact(v,'mode writer consentKey nativeEvidenceKey directoryKey ackIdentity') and v['mode'] in ACTIONS)
+    mode=v['mode'];need(v['writer']==('OWNER_DIRECTORY' if mode=='directory' else None) if mode!='writer' else v['writer'] in WRITERS[:-1])
+    pins=[c['signer']['spkiSha256'],c['tls']['serverSpkiSha256'],c['registrationOperator']['spkiSha256'],c['originalAuthorizationSigner']['spkiSha256']]
+    for name in ('consentKey','nativeEvidenceKey','directoryKey'):
+        need(exact(v[name],'publicKeyPem spkiSha256'));pub(v[name]['publicKeyPem'],v[name]['spkiSha256'])
+    pins += [v['consentKey']['spkiSha256'],v['nativeEvidenceKey']['spkiSha256']]
+    if mode=='directory':need(v['directoryKey']==c['signer'])
+    else:pins.append(v['directoryKey']['spkiSha256'])
+    a=v['ackIdentity'];need(exact(a,' '.join(ACK)) and all(digest(a[k]) for k in ACK if k!='ackServiceIdentity') and isinstance(a['ackServiceIdentity'],str) and bool(re.fullmatch(r'[A-Za-z0-9_.:@/-]{1,128}',a['ackServiceIdentity'])))
+    if mode=='ack':need(a['ackSpkiSha256']==c['signer']['spkiSha256'])
+    else:pins.append(a['ackSpkiSha256'])
+    need(len(pins)==len(set(pins)))
+    return ACTIONS[mode] | ({'REGISTER','CURRENT_REGISTRATION'} if mode=='directory' else set())
+
+class RuntimeRoutes:
+    def __init__(self,c,j,registration_key,signer,adapter):
+        validate_config(c);self.c=c;self.j=j;self.regkey=registration_key;self.signer=signer;self.adapter=adapter;self.cfg=c['runtime'];self.tenant=getattr(getattr(adapter,'upstream',adapter),'instance',{}).get('tenantId');need(uid(self.tenant))
+        self.consent=pub(self.cfg['consentKey']['publicKeyPem'],self.cfg['consentKey']['spkiSha256']);self.native=pub(self.cfg['nativeEvidenceKey']['publicKeyPem'],self.cfg['nativeEvidenceKey']['spkiSha256']);self.directory=pub(self.cfg['directoryKey']['publicKeyPem'],self.cfg['directoryKey']['spkiSha256'])
+    def run(self,q,path,principal,finalize):
+        need(exact(q,'domain action authorityId storeId nonce payload'));act=q['action'];p=q['payload'];mode=self.cfg['mode'];need(act in ACTIONS[mode]);a,s=self.j.a,self.j.s
+        if act=='VERIFY_ORIGINAL_AUTHORIZATION':need(q['domain']==ADMISSION and path=='/v1/lifecycle/owner-directory' and exact(p,'authorization scope'))
+        elif act=='ATTEST_SIGNER_CUSTODY':need(q['domain']==ADMISSION and path=='/v1/lifecycle/ack' and exact(p,'scopeSha256 head admissionReceipt admissionReceiptSha256 admissionExpiresMs '+' '.join(ACK)))
+        else:need(q['domain']==PROOF and path==('/v1/lifecycle/owner-directory' if act=='READ_V3_DIRECTORY_PROOF' else '/v1/lifecycle/writer-evidence') and exact(p,'challenge scope authorizationEvidence'+(' writer' if act=='READ_V3_WRITER_PROOF' else '')))
+        def operation(old,hold):
+            # Verify the actual durable registration and independently authenticated
+            # current mapping. Registration validity window is for the operator
+            # decision, not a perpetual grant; current consent remains mandatory.
+            reg=old.get('registration');op=old.get('operatorDecision');need(isinstance(reg,dict) and exact(op,'payload signature'))
+            raw_reg=unb64(op['payload'],16000);self.regkey.verify(unb64(op['signature'],64),REG.encode()+b'\0'+raw_reg);need(parse(raw_reg)==reg and old['registrationSha256']==dh(reg))
+            rr=getattr(hold,'runtime_registration',None);need(isinstance(rr,dict));validate_runtime_registration(rr,self.c['instanceScope'],hold.owner);need(rr['registrationSha256']==dh(reg) and rr['directoryGeneration']==reg['generation'] and all(rr[k]==reg[k] for k in ('authorityId','storeId','deviceId','installationLineageId','ownerAccountId','ownerEpoch','directoryHead','directoryId','restoreEpoch','installationId','enrollmentId')) and reg['issuerSpkiSha256']==self.c['originalAuthorizationSigner']['spkiSha256'])
+            # Independently fetched actual witness journal row. Anchor its exact
+            # digest against the external peer checkpoint while THIS hold is live.
+            row=getattr(hold,'witness_journal_row',None);need(exact(row,'sequence previous digest state') and seq(row['sequence'],True) and digest(row['previous']) and digest(row['digest']))
+            w=row['state'];validate_witness_state(w,a,s);need(row['digest']==dh(['nexowire.provider.journal.v1','witness',a,s,row['sequence'],row['previous'],sha(canonical(w))]));hold.verify_peer({'sequence':row['sequence'],'hash':row['digest']})
+            need(w['state']=='COMMITTED' and w['owner']==hold.owner and w['active'] is None and not ordinary_pending(w))
+            original=getattr(hold,'original_authorization',None);need(isinstance(original,bytes));envelope=parse(original);signed_scope=parse(unb64(envelope['payload'],8192))['scope'];scope={**signed_scope,'envelopeSha256':sha(original)}
+            if act!='ATTEST_SIGNER_CUSTODY':need(p['scope']==scope and unb64(p['authorization' if act=='VERIFY_ORIGINAL_AUTHORIZATION' else 'authorizationEvidence'],8192)==original)
+            verify_original_envelope(original,scope,rr,self.c['originalAuthorizationSigner'])
+            # Separate independently signed archived consent provenance. A
+            # valid original authorization signature alone cannot pass.
+            consent=signed(getattr(hold,'original_consent',None),self.consent);expected={'domain':CONSENT,'decision':'ORIGINAL_CONSENT_VERIFIED','tenantId':self.tenant,'scopeSha256':dh(scope),'envelopeSha256':scope['envelopeSha256'],'bindingSha256':scope['bindingSha256'],'registrationSha256':rr['registrationSha256'],'registrationProvenanceSha256':dh(op),**self.cfg['ackIdentity']}
+            need(exact(consent,' '.join([*expected,'ownerConsentSha256','issuedMs','expiresMs'])) and all(consent[k]==v for k,v in expected.items()) and digest(consent['ownerConsentSha256']) and consent['ownerConsentSha256']!='0'*64);expiry=fresh(consent,scope['deadlineMs'])
+            expiry=min(expiry,ms()+1500)
+            approval={'decision':'ADMISSION_EVIDENCE_ONLY','scopeSha256':dh(scope),'envelopeSha256':scope['envelopeSha256'],'bindingSha256':scope['bindingSha256'],**subset(rr,REGISTRATION+OWNER),**self.cfg['ackIdentity']}
+            if act=='VERIFY_ORIGINAL_AUTHORIZATION':return None,{**approval,'issuedMs':ms(),'expiresMs':expiry}
+            if act=='ATTEST_SIGNER_CUSTODY':
+                need(p['scopeSha256']==dh(scope) and p['head']==w['head'] and subset(p,ACK)==self.cfg['ackIdentity'] and p['admissionReceiptSha256']==dh(p['admissionReceipt']))
+                receipt=signed(p['admissionReceipt'],self.directory);need(exact(receipt,'domain action authorityId storeId nonce requestSha256 issuedMs expiresMs result') and receipt['domain']==ADMISSION and receipt['action']=='VERIFY_ORIGINAL_AUTHORIZATION' and receipt['authorityId']==a and receipt['storeId']==s and digest(receipt['nonce']))
+                rq={'domain':ADMISSION,'action':'VERIFY_ORIGINAL_AUTHORIZATION','authorityId':a,'storeId':s,'nonce':receipt['nonce'],'payload':{'authorization':b64(original),'scope':scope}};need(receipt['requestSha256']==dh(rq))
+                outer=fresh(receipt,ms()+5000);r=receipt['result'];need(exact(r,' '.join([*approval,'issuedMs','expiresMs'])) and all(r[k]==v for k,v in approval.items()));e=fresh(r,min(outer,scope['deadlineMs']));need(p['admissionExpiresMs']==e)
+                return None,{'decision':'CUSTODY_ATTESTATION_ONLY',**subset(p,['scopeSha256','head','admissionReceiptSha256','admissionExpiresMs']+ACK),'issuedMs':ms(),'expiresMs':min(expiry,e)}
+            c=p['challenge'];need(exact(c,'domain authorityId storeId scopeSha256 head nonce') and c['domain']==CHALLENGE and c['authorityId']==a and c['storeId']==s and c['scopeSha256']==dh(scope) and c['head']==w['head'] and seq(c['head']['sequence'],True) and digest(c['nonce']))
+            common={'requestSha256':dh(c),'nonce':c['nonce'],'authorityId':a,'storeId':s,'scopeSha256':dh(scope)}
+            if act=='READ_V3_DIRECTORY_PROOF':
+                result={'domain':'nexowire.lifecycle.owner-directory.v1',**common,**subset(rr,DIR_FIELDS),'originalSignerSpkiSha256':scope['signerSpkiSha256'],'state':'ACTIVE'}
+            else:
+                need(p['writer']==self.cfg['writer']);v=signed(getattr(hold,'native_observation',None),self.native)
+                base={'domain':NATIVE,**common,'tenantId':self.tenant,'writer':p['writer'],'head':c['head'],'directoryHead':scope['directoryHead'],'resourceId':scope['resourceId'],'deviceId':scope['deviceId'],'installationLineageId':scope['installationLineageId'],'bootId':scope['bootId'],'sessionEpoch':scope['sessionEpoch'],'generation':scope['generation']}
+                need(exact(v,' '.join([*base,'state','nativeFenceSha256','evidenceSha256','issuedMs','expiresMs'])) and all(v[k]==x for k,x in base.items()) and v['state'] in ('FENCED','DRAINED') and all(digest(v[k]) and v[k]!='0'*64 for k in ('nativeFenceSha256','evidenceSha256')));expiry=min(expiry,fresh(v,scope['deadlineMs']))
+                result={'domain':'nexowire.lifecycle.writer-fence.v1',**common,**subset(v,['writer','state','head','directoryHead','nativeFenceSha256','evidenceSha256'])}
+            return None,{**result,'issuedMs':ms(),'expiresMs':expiry}
+        def finish(result):
+            need(ms()<result['expiresMs'])
+            if act.startswith('READ_V3_'):
+                raw=canonical(result);sig=self.adapter.sign(raw);need(isinstance(sig,bytes) and len(sig)==64);self.signer.verify(sig,raw);need(ms()<result['expiresMs']);result={'payload':b64(raw),'signature':b64(sig)}
+            out=finalize(result)
+            # Original expiry remains controlling even if outer signing is slow.
+            if act.startswith('READ_V3_'):need(ms()<parse(unb64(result['payload']))['expiresMs'])
+            else:need(ms()<result['expiresMs'])
+            return out
+        return self.j.change(act,q,principal,self.adapter,operation,finish)
+
+===== END FILE runtime_routes.py =====
+
+===== BEGIN FILE serve.py | 13594 bytes | SHA256 44cceb4dcdf57542c60d8546b94fb370000104cac717bbedf252dda04e4c37ee =====
+import argparse, contextlib, importlib, json, ssl, socket, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from provider import *
+from binding import BoundGate, instance_scope
+from runtime_routes import RuntimeRoutes, validate_config as runtime_config, ACTIONS as RUNTIME_ACTIONS
+from durable_operations import DurableOperations, config_check as durable_config, ACTIONS as DURABLE_ACTIONS
+from pending_job_readback import PendingJobReadback, DOMAIN as PENDING_JOB_DOMAIN, ACTIONS as PENDING_JOB_ACTIONS
+
+WITNESS_ACTIONS={READ:{'READBACK'},MUT:{'PREPARE_PENDING','COMPARE_APPEND','FREEZE_UNKNOWN','READ_FROZEN'},LEG:{'READ_FROZEN_TERMINAL_STATE','PREPARE_FROZEN_TERMINAL','APPEND_FROZEN_TERMINAL','FREEZE_TERMINAL_UNKNOWN','READ_FROZEN_TERMINAL_COMMIT','READ_FROZEN_TERMINAL_HISTORY'}}
+DIR_ACTIONS={REG:{'REGISTER','CURRENT_REGISTRATION'}}
+
+def config_load(path):
+    p=Path(path);need(p.is_file() and p.stat().st_size<=MAX);c=json.loads(p.read_text(encoding='utf-8'))
+    need(exact(c,'canonical role authorityId storeId databasePath bind port tls signer registrationOperator legacyProofKeys principals adapterModule instanceScope originalAuthorizationSigner'+(' runtime' if 'runtime' in c else '')+(' durableOperations' if 'durableOperations' in c else '')+(' pendingJobReadback' if 'pendingJobReadback' in c else '')))
+    need(c['canonical']==CANONICAL and c['role'] in ('witness','directory') and uid(c['authorityId']) and uid(c['storeId']))
+    bound=instance_scope(c['instanceScope']);need(bound['authorityId']==c['authorityId'] and bound['storeId']==c['storeId'])
+    need(exact(c['originalAuthorizationSigner'],'publicKeyPem spkiSha256'));pub(c['originalAuthorizationSigner']['publicKeyPem'],c['originalAuthorizationSigner']['spkiSha256'])
+    need(isinstance(c['port'],int) and 1<=c['port']<=65535)
+    import ipaddress
+    ipaddress.ip_address(c['bind']);need(c['bind'] not in ('0.0.0.0','::'))
+    need(Path(c['databasePath']).is_absolute())
+    need(exact(c['tls'],'certificateFile keyFile clientCaFile serverSpkiSha256'))
+    for k in ('certificateFile','keyFile','clientCaFile'):need(Path(c['tls'][k]).is_absolute() and Path(c['tls'][k]).is_file())
+    cert=x509.load_pem_x509_certificate(Path(c['tls']['certificateFile']).read_bytes())
+    need(sha(cert.public_key().public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo))==c['tls']['serverSpkiSha256'])
+    need(exact(c['signer'],'publicKeyPem spkiSha256'));key=pub(c['signer']['publicKeyPem'],c['signer']['spkiSha256']);need(c['signer']['spkiSha256']!=c['tls']['serverSpkiSha256'])
+    reg=None
+    if c['role']=='directory':
+        need(exact(c['registrationOperator'],'publicKeyPem spkiSha256'));reg=pub(c['registrationOperator']['publicKeyPem'],c['registrationOperator']['spkiSha256']);need(c['registrationOperator']['spkiSha256'] not in (c['signer']['spkiSha256'],c['tls']['serverSpkiSha256']))
+    else:need(c['registrationOperator'] is None)
+    need(c['originalAuthorizationSigner']['spkiSha256'] not in (c['signer']['spkiSha256'],c['tls']['serverSpkiSha256']))
+    if c['role']=='directory':need(c['originalAuthorizationSigner']['spkiSha256']!=c['registrationOperator']['spkiSha256'])
+    if c['role']=='witness':
+        expected={'directory','CORE_WRITER','HELPER_RUNTIME','HELPER_DEPLOYMENT','TRANSFER_SOURCE','TRANSFER_TARGET'}
+        need(isinstance(c['legacyProofKeys'],dict) and set(c['legacyProofKeys'])==expected)
+        pins=[c['signer']['spkiSha256'],c['tls']['serverSpkiSha256'],c['originalAuthorizationSigner']['spkiSha256']]
+        for value in c['legacyProofKeys'].values():
+            need(exact(value,'publicKeyPem spkiSha256'));pub(value['publicKeyPem'],value['spkiSha256']);pins.append(value['spkiSha256'])
+        need(len(pins)==len(set(pins)))
+    else:need(c['legacyProofKeys'] is None)
+    allowed=runtime_config(c) if 'runtime' in c else set().union(*(WITNESS_ACTIONS if c['role']=='witness' else DIR_ACTIONS).values());
+    if 'durableOperations' in c:allowed|=durable_config(c)
+    if 'pendingJobReadback' in c:
+        need(c['pendingJobReadback'] is True and 'durableOperations' in c and c['role']=='witness');allowed|=PENDING_JOB_ACTIONS
+    seen=set()
+    need(isinstance(c['principals'],list) and 1<=len(c['principals'])<=128)
+    for p in c['principals']:
+        need(exact(p,'certificateSha256 authorityId storeId actions notBeforeMs expiresMs') and digest(p['certificateSha256']) and p['certificateSha256'] not in seen and p['authorityId']==c['authorityId'] and p['storeId']==c['storeId'])
+        need(isinstance(p['actions'],list) and bool(p['actions']) and len(set(p['actions']))==len(p['actions']) and set(p['actions'])<=allowed and integer(p['notBeforeMs']) and integer(p['expiresMs']) and p['notBeforeMs']<p['expiresMs']);seen.add(p['certificateSha256'])
+    need(isinstance(c['adapterModule'],str) and bool(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.]*',c['adapterModule'])) and not c['adapterModule'].startswith(('test','fixture')))
+    if 'runtime' in c or 'durableOperations' in c:need(c['adapterModule']=='checkpoint_adapter')
+    return c,key,reg
+
+class Application:
+    def __init__(self,c,key,reg,adapter):
+        self.c=c;self.key=key;self.adapter=adapter;need(callable(getattr(adapter,'hold',None)) and callable(getattr(adapter,'sign',None)))
+        self.j=Journal(c['databasePath'],c['role'],c['authorityId'],c['storeId']);self.impl=Witness(self.j,{name:pub(value['publicKeyPem'],value['spkiSha256']) for name,value in c.get('legacyProofKeys',{}).items()}) if c['role']=='witness' else Directory(self.j,reg)
+        self.runtime=RuntimeRoutes(c,self.j,reg,key,adapter) if 'runtime' in c else None
+        self.durable=DurableOperations(c,self.j,adapter) if 'durableOperations' in c else None
+        self.pending_jobs=None
+        if c.get('pendingJobReadback') is True:
+            need(self.durable is not None);p=c['legacyProofKeys']['directory'];self.pending_jobs=PendingJobReadback(self.j,self.durable,pub(p['publicKeyPem'],p['spkiSha256']))
+    def handle(self,path,raw,certificate):
+        start=time.monotonic();q=parse(raw);need(isinstance(q,dict) and q.get('authorityId')==self.j.a and q.get('storeId')==self.j.s and digest(q.get('nonce')))
+        action=q.get('action');domain=q.get('domain');fp=sha(certificate);now=ms()
+        principals=[p for p in self.c['principals'] if p['certificateSha256']==fp and p['notBeforeMs']<=now<p['expiresMs'] and action in p['actions']]
+        need(len(principals)==1)
+        def finalize(result):
+            # Called only after SQLite COMMIT and external checkpoint confirmation,
+            # before exiting the same independent custody hold.
+            need(time.monotonic()-start<2.0 and principals[0]['notBeforeMs']<=ms()<principals[0]['expiresMs'])
+            response={'domain':domain,'nonce':q['nonce'],'requestSha256':sha(raw)}
+            if domain in (READ,MUT):response.update(result)
+            else:
+                now=ms();response.update(action=action,authorityId=self.j.a,storeId=self.j.s,issuedMs=now,expiresMs=now+2000,result=result)
+            payload=canonical(response);sig=self.adapter.sign(payload)
+            need(isinstance(sig,bytes) and len(sig)==64);self.key.verify(sig,payload)
+            out=canonical({'payload':b64(payload),'signature':b64(sig)})
+            need(len(out)<=MAX and time.monotonic()-start<2.2 and principals[0]['notBeforeMs']<=ms()<principals[0]['expiresMs']);return out
+        if self.j.role=='witness':
+            if self.pending_jobs is not None and domain==PENDING_JOB_DOMAIN:return self.pending_jobs.run(q,path,fp,finalize)
+            if self.durable is not None and domain in DURABLE_ACTIONS:return self.durable.run(q,path,fp,finalize)
+            need(domain in WITNESS_ACTIONS and action in WITNESS_ACTIONS[domain] and path==('/v1/lifecycle/readback' if domain==READ else '/v1/lifecycle/transition'))
+            return legacy_run(self.impl,q,fp,self.adapter,finalize) if domain==LEG else self.impl.run(q,fp,self.adapter,finalize)
+        if self.runtime is not None:
+            if action in RUNTIME_ACTIONS[self.runtime.cfg['mode']]:return self.runtime.run(q,path,fp,finalize)
+            need(self.runtime.cfg['mode']=='directory')
+        # No synthetic directory consent or writer proof route.
+        need(domain==REG and action in DIR_ACTIONS[REG] and path=='/v1/directory/registration')
+        return self.impl.run(q,fp,self.adapter,finalize)
+
+class Server(ThreadingHTTPServer):
+    daemon_threads=True;request_queue_size=16
+    def __init__(self,address,app,tls):
+        self.app=app;self.tls=tls;self.slots=threading.BoundedSemaphore(16);super().__init__(address,Handler)
+    def get_request(self):
+        sock,addr=super().get_request();sock.settimeout(2)
+        try:return self.tls.wrap_socket(sock,server_side=True),addr
+        except BaseException:sock.close();raise
+    def process_request(self,request,address):
+        if not self.slots.acquire(blocking=False):request.close();return
+        try:super().process_request(request,address)
+        except BaseException:self.slots.release();raise
+    def process_request_thread(self,request,address):
+        try:super().process_request_thread(request,address)
+        finally:self.slots.release()
+    def handle_error(self,request,client_address):pass
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version='HTTP/1.1'
+    def log_message(self,*args):pass
+    def setup(self):
+        super().setup();self.connection.settimeout(2.5)
+        def expire():
+            with contextlib.suppress(OSError):self.connection.shutdown(socket.SHUT_RDWR)
+        self.deadline=threading.Timer(3.0,expire);self.deadline.daemon=True;self.deadline.start()
+    def finish(self):
+        self.deadline.cancel();super().finish()
+    def do_POST(self):
+        self.close_connection=True
+        try:
+            need(self.connection.version()=='TLSv1.3' and self.connection.getpeercert(binary_form=True))
+            need(self.headers.get_all('Content-Type')==['application/json'] and not self.headers.get_all('Transfer-Encoding') and not self.headers.get_all('Content-Encoding') and not self.headers.get_all('Expect'))
+            lengths=self.headers.get_all('Content-Length');need(lengths is not None and len(lengths)==1 and bool(re.fullmatch(r'[1-9][0-9]{0,4}',lengths[0])));n=int(lengths[0]);need(n<=MAX)
+            raw=self.rfile.read(n);need(len(raw)==n);out=self.server.app.handle(self.path,raw,self.connection.getpeercert(binary_form=True));status=200
+        except Exception:out=b'{"error":"unavailable"}';status=503
+        try:
+            self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(out)));self.send_header('Connection','close');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(out)
+        except OSError:pass
+
+def tls_context(c):
+    t=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);t.minimum_version=t.maximum_version=ssl.TLSVersion.TLSv1_3;t.verify_mode=ssl.CERT_REQUIRED;t.load_cert_chain(c['tls']['certificateFile'],c['tls']['keyFile']);t.load_verify_locations(cafile=c['tls']['clientCaFile']);t.options|=ssl.OP_NO_TICKET;return t
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('--config',required=True);p.add_argument('--initialize',metavar='OPERATOR_APPROVAL_FILE');args=p.parse_args()
+    try:
+        c,k,r=config_load(args.config);module=importlib.import_module(c['adapterModule']);adapter=BoundGate(module.create_adapter(c),c['instanceScope'],c['originalAuthorizationSigner']);app=Application(c,k,r,adapter)
+        if args.initialize:
+            # No public initialization endpoint. Real independent custodian
+            # must authenticate approval, prove new store/restore separation,
+            # and durably anchor the exact initialized checkpoint.
+            need(callable(getattr(adapter,'bootstrap',None)));approval=Path(args.initialize);need(approval.is_file() and approval.stat().st_size<=MAX)
+            with adapter.bootstrap(c['role'],c['authorityId'],c['storeId'],approval.read_bytes()) as custody:
+                need(custody is not None and callable(getattr(custody,'prepare',None)) and callable(getattr(custody,'committed',None)))
+                state=custody.initial_state
+                if c['role']=='witness':
+                    validate_witness_state(state,c['authorityId'],c['storeId']);need(state['transition'] is None and state['active'] is None and state['state'] in ('UNANCHORED','COMMITTED','FROZEN') and not state.get('legacyPending') and not state.get('legacyHistory'))
+                else:need(state=={'registration':None,'registrationSha256':'0'*64})
+                checkpoint={'sequence':'1','hash':dh(['nexowire.provider.journal.v1',c['role'],c['authorityId'],c['storeId'],'1','0'*64,sha(canonical(state))])}
+                custody.prepare(checkpoint);app.j.initialize(state);custody.committed(checkpoint)
+            print('STORE_INITIALIZED_NOT_AUTHORITY');return
+        # Existing store only; startup doesn't create or migrate any state.
+        with contextlib.closing(app.j.connect()) as db:app.j.latest(db)
+        server=Server((c['bind'],c['port']),app,tls_context(c));print('PROVIDER_LISTENING_NOT_PHYSICAL_ACCEPTANCE',flush=True)
+        try:server.serve_forever()
+        finally:server.server_close()
+    except Exception:raise SystemExit('PROVIDER_STARTUP_DENIED') from None
+if __name__=='__main__':main()
+
+===== END FILE serve.py =====
