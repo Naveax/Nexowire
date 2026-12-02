@@ -1,0 +1,34 @@
+name: AI-01 isolated native review packaging acceptance
+on:
+  push:
+    branches: ['agent/nx-01-native-review-isolation-20261202']
+permissions:
+  contents: read
+concurrency:
+  group: ai01-native-review-isolation-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  review-isolation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Targeted native review and release isolation only
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test ! -e src/security/windows-prelogin-native-drain-review.ts
+          git hash-object test/ai01/windows-prelogin-native-drain-review.ts
+          git hash-object test/windows-prelogin-native-drain-review.test.ts
+          git hash-object test/release-review-isolation.test.ts
+          node --test --test-reporter=tap --import tsx test/windows-prelogin-native-drain-review.test.ts test/release-review-isolation.test.ts
