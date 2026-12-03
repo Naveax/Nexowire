@@ -16,6 +16,8 @@ const input=JSON.parse(readFileSync(0,'utf8'));
 const {config,scope,status,settlement,action}=input;
 const w=new witnessModule.ProtectedRecoveryWitnessReadback(config.witness);
 config.evidence.witness=w;
+// Explicit disposable acceptance configuration only; production client never reads env.
+if(process.env.NX_TEST_PRECISE_CLOCK_PATH){const p=process.env.NX_TEST_PRECISE_CLOCK_PATH;config.preciseClock={modulePath:p,moduleSha256:createHash('sha256').update(readFileSync(p)).digest('hex')};}
 const client=new ProtectedRecoveryRuntimeAdmission(config);
 (async()=>{
  const op=()=>client.settleHistoricalOrdinaryWriter(scope,settlement,Buffer.from(input.operatorEvidence,'base64url'));
