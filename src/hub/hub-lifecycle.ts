@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import * as z from 'zod';
 
+/* Keep the lifecycle control flow type-checked even while the mandatory boundary denies. */
+function requireManualHubAdmission():void { requireWindowsProtectedWriterAdmission('MANUAL'); }
+
 const WINDOWS_TASK_DEFAULT = 'Nexowire Hub';
 const HUB_SYSTEM32 = 'C:\\Windows\\System32';
 const HUB_POWERSHELL = HUB_SYSTEM32 + '\\WindowsPowerShell\\v1.0\\powershell.exe';
@@ -532,7 +535,7 @@ export async function installHubLifecycle(
   options: HubLifecycleOptions = {},
 ): Promise<HubLifecycleStatus> {
   assertWindows();
-  requireWindowsProtectedWriterAdmission('MANUAL');
+  requireManualHubAdmission();
   persistedHubEnvironment(options.env ?? process.env);
   await assertNoLegacyStackSupervisor(options.env ?? process.env);
   const root = rootDir(options);
@@ -649,7 +652,7 @@ async function controlHub(
 ): Promise<HubLifecycleStatus> {
   assertWindows();
   if (action !== 'stop') {
-    requireWindowsProtectedWriterAdmission('MANUAL');
+    requireManualHubAdmission();
     await assertNoLegacyStackSupervisor(options.env ?? process.env);
   }
   const commands =
@@ -697,7 +700,7 @@ export async function uninstallHubLifecycle(
   options: HubLifecycleOptions = {},
 ): Promise<{ removed: boolean; name: string }> {
   assertWindows();
-  requireWindowsProtectedWriterAdmission('MANUAL');
+  requireManualHubAdmission();
   const result = await runPowerShellJson<{ removed: boolean }>(
     [
       "$ErrorActionPreference='Stop'",
