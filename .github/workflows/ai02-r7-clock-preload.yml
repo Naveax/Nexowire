@@ -1,0 +1,69 @@
+name: AI-02 Precise Clock Protected Preload
+on:
+  push:
+    branches: [agent/nx-02-r7-supervisor-link-20261203]
+    paths:
+      - 'native/windows-recovery-precise-clock-load-custody.h'
+      - 'test/fixtures/windows-recovery-clock-preload-native.c'
+      - '.github/workflows/ai02-r7-clock-preload.yml'
+permissions:
+  contents: read
+jobs:
+  preload:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ai02
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 477134c25aaef6ff0614fcf1904f77f56092266f
+          path: ai01
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: f68948c8b8b40905b731dba593d3c20a0d974fe2
+          path: ai05
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build actual precise UTC module, no signing
+        working-directory: ai02
+        shell: powershell
+        run: |
+          npm exec --yes --package=node-gyp@11.5.0 -- node-gyp rebuild --directory native/recovery-precise-clock
+          if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
+      - name: Actual existing native signature and custody negative pre-load
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $a=(Resolve-Path ai01).Path;$b=(Resolve-Path ai05).Path;$c=(Resolve-Path ai02).Path
+          if((git -C $a rev-parse HEAD).Trim() -cne '477134c25aaef6ff0614fcf1904f77f56092266f'){throw 'AI01_HEAD'}
+          if((git -C $b rev-parse HEAD).Trim() -cne 'f68948c8b8b40905b731dba593d3c20a0d974fe2'){throw 'AI05_HEAD'}
+          if((git -C $b rev-parse HEAD:native/windows-native-installer.c).Trim() -cne '198dec88934eb265f1827ae7d49c46b4e27f3e43'){throw 'INSTALLER_PIN'}
+          if((git -C $a rev-parse HEAD:native/windows-protected-supervisor.h).Trim() -cne 'd4cc46358cbddb991c1cb9f88f3671d1d403938b'){throw 'SUPERVISOR_PIN'}
+          $clock=(Resolve-Path 'ai02/native/recovery-precise-clock/build/Release/nx_recovery_clock.node').Path
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath|Select-Object -First 1)
+          if(-not $vs){throw 'MSVC_NOT_FOUND'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $work=Join-Path $env:RUNNER_TEMP ('nx-clock-preload-'+[guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $work|Out-Null
+          try{
+            $exe=Join-Path $work 'fixture.exe';$obj=Join-Path $work 'fixture.obj';$batch=Join-Path $work 'build.cmd'
+            $source=Join-Path $c 'test/fixtures/windows-recovery-clock-preload-native.c'
+            $commands=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
+              ('cl.exe /nologo /W4 /WX /wd4505 /O2 /utf-8 /I"'+(Join-Path $b 'native')+'" /I"'+(Join-Path $a 'native')+'" /Fo:"'+$obj+'" /Fe:"'+$exe+'" "'+$source+'" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib'),
+              'exit /b %errorlevel%')
+            [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
+            & cmd.exe /d /c $batch
+            if($LASTEXITCODE -ne 0){throw 'BUILD_FAILED'}
+            & $exe $clock (Join-Path $work 'protected')
+            if($LASTEXITCODE -ne 0){throw 'PRELOAD_FAILED'}
+          }finally{Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop}
