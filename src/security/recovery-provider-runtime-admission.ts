@@ -7,6 +7,7 @@ import {checkServerIdentity} from 'node:tls';
 import {readFileSync,realpathSync} from 'node:fs';
 import {isAbsolute,normalize} from 'node:path';
 import {createRequire} from 'node:module';
+import {Readable,Writable} from 'node:stream';
 import type {Head,Scope,EffectAck,Transition,IndependentRecoveryBoundary} from './recovery-authority-contract.js';
 import type {DispatchStoreConnection,DispatchStorePool} from '../agent/postgres-broker-dispatch-authority.js';
 import {ProtectedRecoveryWitnessReadback,createRecoveryCommitReadback} from './recovery-provider-readback.js';
@@ -113,7 +114,7 @@ export interface RecoveryRuntimeProviderConfig {
   ack:RecoveryProviderEndpoint;
   ackRegistration:Readonly<{serviceIdentity:string;registrationReceiptSha256:string;custodyReceiptSha256:string}>;
   // Explicit independently enrolled configuration; never inferred from owner/device IDs.
-  durableOperations?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:RecoveryProviderEndpoint;issuance:RecoveryProviderEndpoint}>;
+  durableOperations?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:RecoveryProviderEndpoint;issuance:RecoveryProviderEndpoint;supervisorStatusPipe?:ProtectedSupervisorStatusPipe}>;
 }
 function publicKey(p:PublicSigner):KeyObject{
   if(!p||!hex(p.spkiSha256)||typeof p.publicKeyPem!=='string'||!/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/.test(p.publicKeyPem))return deny('PUBLIC_PIN_DENIED');
@@ -127,9 +128,56 @@ function verifiedEnvelope(raw:unknown,key:KeyObject){
   const p=object(parse(bytes.toString('utf8')));if(!bytes.equals(Buffer.from(json(p))))return deny('CANONICAL_DENIED');
   return {value:p,envelope:Object.freeze({payload:env.payload,signature:env.signature})};
 }
+
+/** Private inherited process streams supplied only by the protected
+ * composition. This is a bounded status transport, NOT process attestation,
+ * effect admission, or a public IPC listener. The parent owns the exact
+ * enrolled supervisor, device TLS principal and fixed provider endpoint. */
+export class ProtectedSupervisorStatusPipe{
+  #used=false;#failed=false;
+  readonly #input:Readable;readonly #output:Writable;
+  constructor(input:Readable,output:Writable){
+    if(!(input instanceof Readable)||!(output instanceof Writable)||input.destroyed||output.destroyed)return deny('SUPERVISOR_PIPE_REQUIRED');
+    this.#input=input;this.#output=output;input.pause();
+  }
+  async exchange(raw:Buffer,timeout:number,signal?:AbortSignal):Promise<Buffer>{
+    if(this.#used||this.#failed||this.#input.destroyed||this.#output.destroyed||raw.length<1||raw.length>32768||
+      raw.includes(10)||!Number.isSafeInteger(timeout)||timeout<100||timeout>2500)return deny('SUPERVISOR_PIPE_DENIED');
+    signal?.throwIfAborted();
+    const q=object(parse(raw.toString('utf8')));
+    if(!raw.equals(Buffer.from(json(q)))||q.domain!=='nexowire.lifecycle.ordinary-writer.provider.v1'||
+      !['RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER'].includes(String(q.action)))return deny('SUPERVISOR_PIPE_DENIED');
+    fields(q,['domain','action','authorityId','storeId','nonce','payload']);
+    this.#used=true;
+    try{return await new Promise<Buffer>((resolve,reject)=>{
+      let done=false,buf=Buffer.alloc(0),timer:ReturnType<typeof setTimeout>|undefined;
+      const finish=(error?:string,result?:Buffer)=>{
+        if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);
+        this.#input.pause();this.#input.off('data',data);this.#input.off('error',lost);this.#input.off('end',lost);this.#input.off('close',lost);this.#output.off('error',lost);this.#output.off('close',lost);
+        if(error){this.#failed=true;this.#input.destroy();this.#output.destroy();reject(Error('RECOVERY_RUNTIME_SUPERVISOR_'+error));}
+        else resolve(result!);
+      };
+      const abort=()=>finish('CANCELLED'),lost=()=>finish('UNKNOWN');
+      const data=(chunk:Buffer|string)=>{
+        const b=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);
+        if(buf.length+b.length>32769){finish('SIZE_DENIED');return;}
+        buf=Buffer.concat([buf,b]);const n=buf.indexOf(10);if(n<0)return;
+        if(n!==buf.length-1||n===0){finish('FORMAT_DENIED');return;}
+        finish(undefined,buf.subarray(0,n));
+      };
+      signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted){abort();return;}
+      this.#input.on('data',data);this.#input.once('error',lost);this.#input.once('end',lost);this.#input.once('close',lost);
+      this.#output.once('error',lost);this.#output.once('close',lost);
+      timer=setTimeout(()=>finish('TIMEOUT'),timeout);
+      this.#input.resume();
+      try{this.#output.write(Buffer.concat([raw,Buffer.from([10])]),e=>{if(e)lost();});}catch{lost();}
+    });}finally{this.#used=false;}
+  }
+}
+
 // A remote signer is a pinned transport, never a locally supplied signing
 // callback. This transport accepts only bounded request-bound signed replies.
-function channel(config:RecoveryProviderEndpoint,path:string,domain:string,r:Pick<RecoveryRuntimeRegistration,'authorityId'|'storeId'>,clock:RuntimeClock,wire:'payload'|'reboot-admin'='payload'){
+function channel(config:RecoveryProviderEndpoint,path:string,domain:string,r:Pick<RecoveryRuntimeRegistration,'authorityId'|'storeId'>,clock:RuntimeClock,wire:'payload'|'reboot-admin'='payload',supervisor?:ProtectedSupervisorStatusPipe){
   const c=Object.freeze({...config}),key=publicKey(c),url=new URL(c.endpoint),timeout=c.timeoutMs??2200;
   if(url.protocol!=='https:'||url.username||url.password||url.search||url.hash||url.pathname!==path||!hex(c.serverSpkiSha256)||c.serverSpkiSha256===c.spkiSha256||!Number.isSafeInteger(timeout)||timeout<100||timeout>2500||!c.caPem?.includes('BEGIN CERTIFICATE')||!c.clientCertificatePem?.includes('BEGIN CERTIFICATE')||!c.clientKeyPem?.includes('PRIVATE KEY-----'))deny('ENDPOINT_DENIED');
   return async(action:string,payload:unknown,signal?:AbortSignal)=>{
@@ -143,7 +191,7 @@ function channel(config:RecoveryProviderEndpoint,path:string,domain:string,r:Pic
       return deny('REBOOT_ADMIN_ACTION_DENIED');
     })();
     const raw=Buffer.from(json(req));if(raw.length>32768)deny('SIZE_DENIED');const clockStart=clock.sample(),started=process.hrtime.bigint();
-    const body=await new Promise<Buffer>((resolve,reject)=>{
+    const body=supervisor?await supervisor.exchange(raw,timeout,signal):await new Promise<Buffer>((resolve,reject)=>{
       let http:ReturnType<typeof request>|undefined,timer:ReturnType<typeof setTimeout>|undefined,done=false;
       const finish=(error?:string,bytes?:Buffer)=>{if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',cancel);if(error){http?.destroy();reject(Error('RECOVERY_RUNTIME_'+error));}else resolve(bytes!);};
       const cancel=()=>finish('CANCELLED');signal?.addEventListener('abort',cancel,{once:true});if(signal?.aborted){cancel();return;}
@@ -206,10 +254,10 @@ export class ProtectedRecoveryRuntimeAdmission {
     this.#ackPublic=Object.freeze({publicKeyPem:c.ack.publicKeyPem,spkiSha256:c.ack.spkiSha256});
     if(c.durableOperations!==undefined){
       const d=c.durableOperations;
-      if(!uuid(d.tenantId)||!hex(d.fileIdentitySha256)||d.fileIdentitySha256==='0'.repeat(64)||
+      if((d.supervisorStatusPipe!==undefined&&!(d.supervisorStatusPipe instanceof ProtectedSupervisorStatusPipe))||!uuid(d.tenantId)||!hex(d.fileIdentitySha256)||d.fileIdentitySha256==='0'.repeat(64)||
         [d.writer,d.issuance].some(x=>x.spkiSha256!==e.restoreWitnessSpkiSha256||pins.includes(x.serverSpkiSha256)))deny('DURABLE_CONFIG_DENIED');
       this.#durable=Object.freeze({tenantId:d.tenantId,fileIdentitySha256:d.fileIdentitySha256,
-        writer:channel(d.writer,'/v1/lifecycle/ordinary-writer','nexowire.lifecycle.ordinary-writer.provider.v1',r,this.#clock),
+        writer:channel(d.writer,'/v1/lifecycle/ordinary-writer','nexowire.lifecycle.ordinary-writer.provider.v1',r,this.#clock,'payload',d.supervisorStatusPipe),
         issuance:channel(d.issuance,'/v1/lifecycle/ack-issuance','nexowire.lifecycle.consume-ack-issuance.provider.v1',r,this.#clock)});
     }
     this.#directory=channel(c.directory,'/v1/lifecycle/owner-directory',admissionDomain,r,this.#clock);this.#directoryProof=channel(c.directory,'/v1/lifecycle/owner-directory',proofDomain,r,this.#clock);this.#ack=channel(c.ack,'/v1/lifecycle/ack',admissionDomain,r,this.#clock);
@@ -293,20 +341,20 @@ export class ProtectedRecoveryRuntimeAdmission {
    * Lost response is UNKNOWN; never retry automatically or synthesize settlement. */
   async reserveOrdinaryWriter(input:OrdinaryWriterOperation,signal?:AbortSignal){
     assertOutsideLegacyObserver();signal?.throwIfAborted();const scope=this.#ordinaryScope(input);
-    const {value:v}=await this.#durable!.writer('RESERVE_ORDINARY_WRITER',{scope},signal);
+    const {value:v,assertFresh}=await this.#durable!.writer('RESERVE_ORDINARY_WRITER',{scope},signal);
     fields(v,['status','reservationSha256','effectAuthorized']);
     if(v.status!=='PENDING'||v.reservationSha256!==digest(scope)||v.effectAuthorized!==false)deny('ORDINARY_RESERVATION_DENIED');
-    signal?.throwIfAborted();
+    signal?.throwIfAborted();assertFresh();
     return Object.freeze({status:'PENDING' as const,reservationSha256:digest(scope),effectAuthorized:false as const});
   }
   async settleOrdinaryWriter(input:OrdinaryWriterOperation,settlement:OrdinaryWriterSettlement,signal?:AbortSignal){
     assertOutsideLegacyObserver();signal?.throwIfAborted();const scope=this.#ordinaryScope(input),v=object(parse(json(settlement)));
     fields(v,['reservationSha256','outcome','terminalEvidenceSha256']);
     if(v.reservationSha256!==digest(scope)||!['APPLIED','NO_EFFECT'].includes(String(v.outcome))||!hex(v.terminalEvidenceSha256)||v.terminalEvidenceSha256==='0'.repeat(64))deny('ORDINARY_SETTLEMENT_DENIED');
-    const {value:x}=await this.#durable!.writer('SETTLE_ORDINARY_WRITER',{scope,...v},signal);
+    const {value:x,assertFresh}=await this.#durable!.writer('SETTLE_ORDINARY_WRITER',{scope,...v},signal);
     fields(x,['status','reservationSha256','effectAuthorized']);
     if(x.status!=='SETTLED'||x.reservationSha256!==v.reservationSha256||x.effectAuthorized!==false)deny('ORDINARY_SETTLEMENT_DENIED');
-    signal?.throwIfAborted();
+    signal?.throwIfAborted();assertFresh();
     return Object.freeze({status:'SETTLED' as const,reservationSha256:digest(scope),effectAuthorized:false as const});
   }
 
