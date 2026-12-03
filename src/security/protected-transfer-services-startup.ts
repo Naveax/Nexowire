@@ -78,7 +78,7 @@ export function assertIndependentRecoverySigner(config:{
 export async function startProtectedTransferAndCoreServices(config:ProtectedTransferServicesStartup){
   if(config.r6RuntimeAdmission!==undefined){
     if(!(config.r6RuntimeAdmission instanceof ProtectedRecoveryRuntimeAdmission))throw Error('TRANSFER_R6_PROVIDER_REQUIRED');
-    config.r6RuntimeAdmission.assertComposition(config);
+    config.r6RuntimeAdmission.bindCompositionClock(config);
     // The existing factory owns only UNANCHORED legacy writers. R6 admission
     // evidence is COMMITTED anchored and cannot authorize those writers.
     // AI01's real native supervisor has deny-only product entrypoints; no

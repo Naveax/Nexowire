@@ -183,6 +183,7 @@ export class ProtectedRecoveryRuntimeAdmission {
   constructor(c:RecoveryRuntimeProviderConfig){
     this.#clock=resolveRecoveryRuntimeClock(c.preciseClock,c.sharedClock);
     const r=Object.freeze({...c.registration}),e=c.evidence,ack=Object.freeze({...c.ackRegistration});
+    if(e.clock!==undefined&&e.clock!==this.#clock)deny('CLOCK_CONFIG_CONFLICT');
     for(const k of [...registrationIds,'authorityId','storeId','ownerAccountId','deviceId','installationLineageId','resourceId','bootId','sessionEpoch'] as const)if(!uuid(r[k]))deny('REGISTRATION_DENIED');
     if(!positive(r.ownerEpoch)||!positive(r.generation)||!positive(r.directoryGeneration)||!hex(r.registrationSha256)||!hex(r.directoryHead)||!r||typeof ack.serviceIdentity!=='string'||!/^[A-Za-z0-9_.:@/-]{1,128}$/.test(ack.serviceIdentity)||!hex(ack.registrationReceiptSha256)||!hex(ack.custodyReceiptSha256))deny('REGISTRATION_DENIED');
     if(!(e.witness instanceof ProtectedRecoveryWitnessReadback)||e.authorityId!==r.authorityId||e.storeId!==r.storeId||e.directoryId!==r.directoryId||e.installationId!==r.installationId||e.enrollmentId!==r.enrollmentId||!e.witness.matchesSignerRegistration(e.restoreWitnessSpkiSha256,e.recoveryAckSpkiSha256))deny('WITNESS_PIN_DENIED');
@@ -401,6 +402,13 @@ export class ProtectedRecoveryRuntimeAdmission {
   }
   /** Share the exact configured clock, not a caller timestamp or new loader. */
   runtimeClock():RuntimeClock{return this.#clock;}
+  /** Bind read-only evidence clocks in the existing configuration, before any
+   * listeners/pools are created. No writer or activation permission. */
+  bindCompositionClock(c:ProtectedTransferServicesStartup):ProtectedTransferServicesStartup{
+    this.assertComposition(c);const clock=this.#clock;
+    if(!this.#w.matchesRuntimeClock(clock)||c.selection.nativeEvidence?.clock!==undefined&&c.selection.nativeEvidence.clock!==clock||c.core.nativeCompletion?.clock!==undefined&&c.core.nativeCompletion.clock!==clock)deny('COMPOSITION_CLOCK_DIVERGED');
+    return Object.freeze({...c,selection:Object.freeze({...c.selection,nativeEvidence:Object.freeze({...c.selection.nativeEvidence,clock})}),core:Object.freeze({...c.core,nativeCompletion:c.core.nativeCompletion===undefined?undefined:Object.freeze({...c.core.nativeCompletion,clock})})});
+  }
   /** Validate existing three-listener configuration without opening pools or
    * listeners. Do not replace existing provenance or transfer callbacks. */
   assertComposition(c:ProtectedTransferServicesStartup){const r=this.#r,s=c.selection.authority.scope;
@@ -564,5 +572,5 @@ export class ProtectedRecoveryRebootAdmin{
 /** Preparation only. Actual startup factory and all old checks remain intact.
  * The provider persistence and native supervision gates are still external. */
 export async function prepareProtectedRecoveryRuntimeComposition(c:ProtectedTransferServicesStartup,provider:ProtectedRecoveryRuntimeAdmission,raw:Uint8Array,signal?:AbortSignal){
-  assertOutsideLegacyObserver();if(!(provider instanceof ProtectedRecoveryRuntimeAdmission))deny('PROVIDER_REQUIRED');provider.assertComposition(c);const custody=await provider.readAckCustody(raw,signal);provider.assertComposition(c);signal?.throwIfAborted();return Object.freeze({status:'PROVIDER_COMPOSITION_EVIDENCE_MATCHED' as const,custody,runtimeAuthorized:false as const,activationAuthorized:false as const,releaseAuthorized:false as const,effectAuthorized:false as const});
+  assertOutsideLegacyObserver();if(!(provider instanceof ProtectedRecoveryRuntimeAdmission))deny('PROVIDER_REQUIRED');provider.bindCompositionClock(c);const custody=await provider.readAckCustody(raw,signal);provider.assertComposition(c);signal?.throwIfAborted();return Object.freeze({status:'PROVIDER_COMPOSITION_EVIDENCE_MATCHED' as const,custody,runtimeAuthorized:false as const,activationAuthorized:false as const,releaseAuthorized:false as const,effectAuthorized:false as const});
 }
