@@ -17,10 +17,10 @@ pins={
  'serve.py':'cf4177d8eaaa37cdcff05d1e582c650756b984c617e0dbd5d8cddcf277c89963'}
 seen=set();pos=0
 while pos<len(raw):
-    m=re.match(rb'===== FILE ([a-z0-9_]+[.]py) \\| bytes=(\\d+) \\| SHA256=([0-9a-f]{64}) =====\\n',raw[pos:])
+    m=re.match(rb'===== FILE ([a-z0-9_]+[.]py) \| bytes=(\d+) \| SHA256=([0-9a-f]{64}) =====\n',raw[pos:])
     assert m
     n=m[1].decode();start=pos+m.end();end=start+int(m[2]);b=raw[start:end]
-    assert n in pins and n not in seen and len(b)==int(m[2]) and raw[end:end+1]==b'\\n'
+    assert n in pins and n not in seen and len(b)==int(m[2]) and raw[end:end+1]==b'\n'
     assert hashlib.sha256(b).hexdigest()==m[3].decode()==pins[n],n
     (out/n).write_bytes(b);seen.add(n);pos=end+1
 assert seen==set(pins)
