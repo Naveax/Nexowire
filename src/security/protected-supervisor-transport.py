@@ -543,6 +543,7 @@ class EffectSupervisor(Supervisor):
     def _result(self,q,result):
         if q['action']==RESERVE:
             wanted=super()._result(q,result)
+            need(result['effectAuthorized'] is False)
             self._common={'scopeSha256':self.scope_sha,'reservationSha256':self.scope_sha,
                 'operationNonce':self.scope['operationNonce'],'intentSha256':self.scope['intentSha256'],
                 'principal':self.e.device_principal,'fileIdentitySha256':self.scope['fileIdentitySha256'],
@@ -588,7 +589,9 @@ class EffectSupervisor(Supervisor):
             raw,consumed,e,deadline=self._slot
             now=utc();mono=time.monotonic();need(now<min(e,expires) and mono<deadline)
             self._slot=(raw,consumed,min(e,expires),min(deadline,mono+(expires-now)/1000))
-        else:need(utc()<self._ticket_value['expiresMs'] and time.monotonic()<self._ticket_deadline)
+        else:
+            now=utc();mono=time.monotonic();need(now<min(expires,self._ticket_value['expiresMs']) and mono<self._ticket_deadline)
+            self._ticket_deadline=min(self._ticket_deadline,mono+(expires-now)/1000)
     def _take_verified_consumption(self,raw):
         """Private live slot, not an exported permit. Product-specific action
         must be bound and performed by the protected host; no generic callback."""

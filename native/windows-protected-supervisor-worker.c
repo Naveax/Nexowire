@@ -86,7 +86,7 @@ static BOOL ordinary(NX_PROTECTED_SUPERVISOR *s,NX_R9_SLOT *g,const wchar_t *lin
     a,(unsigned)65,b,(unsigned)65,c,(unsigned)65,d,(unsigned)65,extra,(unsigned)2);
   if(!wcschr(line,L'\n')||!live(s))return FALSE;
   if(n==1&&!wcscmp(op,L"CHECK"))return TRUE;
-  if(!wcsncmp(op,L"EFFECT_",7))return effect_observe(s,g,line);
+  if(n>0&&!wcsncmp(op,L"EFFECT_",7))return effect_observe(s,g,line);
   if(g->phase)return FALSE;
   if(n==3||n==5){
     BYTE request[32],principal[32];NX_ORDINARY_TERMINAL terminal={0};
