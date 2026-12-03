@@ -1,0 +1,1545 @@
+===== FILE binding.py | bytes=7997 | SHA256=41463064025553532f3343ffd4f8b0cca42d7b0c906b93db9e46c49908821602 =====
+"""Verification-only bindings for the existing V3 provider.
+
+No registration authority, signer, effect ACK, native callback or fallback.
+The caller of these checks must obtain the registration and archived envelope
+from the independently authenticated provider, not from Agent request fields.
+"""
+from provider import *
+
+ORIGINAL='nexowire.recovery.original-authorization.v1'
+REGISTERED='authorityId storeId ownerAccountId ownerEpoch directoryHead deviceId installationLineageId resourceId bootId sessionEpoch generation'.split()
+IDS='authorityId storeId ownerAccountId deviceId installationLineageId resourceId bootId sessionEpoch authorizationId attemptId requestId'.split()
+HASHES='directoryHead transactionSha256 challenge requestSha256 bindingSha256 signerSpkiSha256'.split()
+FIELDS=IDS+HASHES+['ownerEpoch','generation','purpose','deadlineMs']
+REG_IDS='directoryId restoreEpoch installationId enrollmentId grantOwnerId deviceEpoch'.split()
+REG_FIELDS=REGISTERED+REG_IDS+['directoryGeneration','registrationSha256']
+
+
+def verify_original_envelope(raw, expected_scope, registration_record, issuer_pin, *, now=None):
+    """AI02 8e865765 exact envelope verification. Non-authorizing.
+
+    Verification is not admission: external ownership, archived consent, native
+    exclusion, pending CAS and restore continuity must still be established.
+    """
+    now=ms() if now is None else now
+    need(integer(now) and isinstance(raw,bytes) and 32<=len(raw)<=8192)
+    need(exact(issuer_pin,'publicKeyPem spkiSha256'))
+    key=pub(issuer_pin['publicKeyPem'],issuer_pin['spkiSha256'])
+    env=parse(raw);need(exact(env,'payload signature'))
+    payload=unb64(env['payload'],8192);sig=unb64(env['signature'],64)
+    need(len(sig)==64);key.verify(sig,payload)
+    signed=parse(payload);need(exact(signed,'domain scope') and signed['domain']==ORIGINAL)
+    scope=signed['scope'];need(exact(scope,' '.join(FIELDS)))
+    need(all(uid(scope[k]) for k in IDS) and all(digest(scope[k]) for k in HASHES))
+    need(seq(scope['ownerEpoch'],True) and seq(scope['generation'],True))
+    need(scope['purpose'] in ('rollback','coordinated-uninstall') and integer(scope['deadlineMs']) and 0<scope['deadlineMs']-now<=30000)
+    need(scope['signerSpkiSha256']==issuer_pin['spkiSha256'])
+    need(exact(registration_record,' '.join(REG_FIELDS)))
+    need(all(uid(registration_record[k]) for k in REG_IDS) and seq(registration_record['directoryGeneration'],True) and digest(registration_record['registrationSha256']))
+    need(all(scope[k]==registration_record[k] for k in REGISTERED))
+    expected={**scope,'envelopeSha256':sha(raw)}
+    need(expected_scope==expected)
+    return {'status':'ORIGINAL_ENVELOPE_SIGNATURE_MATCHED','scopeSha256':dh(expected),'envelopeSha256':sha(raw),'authorityGranted':False,'consentVerified':False,'effectAuthorized':False}
+
+
+INSTANCE_FIELDS='authorityId storeId deviceId installationLineageId'.split()
+
+def instance_scope(record):
+    need(exact(record,' '.join(INSTANCE_FIELDS)) and all(uid(record[k]) for k in INSTANCE_FIELDS))
+    return dict(record)
+
+
+def check_instance_record(value,expected):
+    # Do not infer lineage from installation ID or tenant from owner string.
+    need(isinstance(value,dict) and all(value.get(k)==expected[k] for k in INSTANCE_FIELDS))
+
+
+def validate_runtime_registration(r,scope,owner):
+    check_instance_record(r,scope)
+    need(exact(r,' '.join(REG_FIELDS)))
+    need(all(uid(r[k]) for k in REG_IDS+['resourceId','bootId','sessionEpoch','ownerAccountId']))
+    need(all(seq(r[k],True) for k in ('ownerEpoch','generation','directoryGeneration')) and digest(r['registrationSha256']) and digest(r['directoryHead']))
+    need(identity(owner)=={k:r[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')})
+
+
+class BoundGate:
+    """Additional instance isolation within the existing external hold.
+
+    This wrapper does not implement the upstream hold, checkpoint CAS or signer.
+    The upstream registration must already be independently authenticated.
+    """
+    def __init__(self,upstream,scope,issuer_pin):
+        self.upstream=upstream;self.scope=instance_scope(scope)
+        need(exact(issuer_pin,'publicKeyPem spkiSha256'));pub(issuer_pin['publicKeyPem'],issuer_pin['spkiSha256'])
+        self.issuer_pin=dict(issuer_pin)
+    @contextlib.contextmanager
+    def hold(self,role,a,s,action,principal,request,checkpoint,state):
+        need(a==self.scope['authorityId'] and s==self.scope['storeId'])
+        t=request.get('transition')
+        if isinstance(t,dict) and 'scope' in t:check_instance_record(t['scope'],self.scope)
+        if role=='directory' and action=='REGISTER':
+            # Signature and generation are verified by Directory.run itself.
+            check_instance_record(parse(unb64(request['decision']['payload'],16000)),self.scope)
+        if role=='witness':
+            for name in ('transition','active'):
+                prior=state.get(name)
+                if prior is not None:check_instance_record(prior['scope'],self.scope)
+        else:
+            prior=state.get('registration')
+            if prior is not None:check_instance_record(prior,self.scope)
+        with self.upstream.hold(role,a,s,action,principal,request,checkpoint,state) as custody:
+            # This record is obtained from upstream custody, not the request.
+            r=getattr(custody,'runtime_registration',None)
+            check_instance_record(r,self.scope)
+            validate_runtime_registration(r,self.scope,custody.owner)
+            if role=='directory' and action=='CURRENT_REGISTRATION':
+                # An old valid local registration is not the current externally
+                # authenticated registration, even if its instance scope matches.
+                need(prior is not None and state['registrationSha256']==dh(prior)==r['registrationSha256'])
+                for k in ('directoryId','restoreEpoch','installationId','enrollmentId','ownerAccountId','ownerEpoch','directoryHead'):need(prior[k]==r[k])
+                need(prior['generation']==r['directoryGeneration'])
+            # Check the durable original, not an authorization reissued from
+            # the requested scope. No signature result is exposed to the Agent.
+            if role=='witness' and action in ('PREPARE_PENDING','COMPARE_APPEND') and t['kind']=='CONSUME':
+                verify_original_envelope(getattr(custody,'original_authorization',None),t['scope'],r,self.issuer_pin)
+            yield custody
+    def ack_boundary(self,q,principal):
+        need(callable(getattr(self.upstream,'ack_boundary',None)))
+        return self.upstream.ack_boundary(q,principal)
+    def writer_boundary(self,q,principal):
+        need(callable(getattr(self.upstream,'writer_boundary',None)))
+        return self.upstream.writer_boundary(q,principal)
+    def pending_job_boundary(self,q,principal):
+        need(callable(getattr(self.upstream,'pending_job_boundary',None)))
+        return self.upstream.pending_job_boundary(q,principal)
+    def historical_writer_boundary(self,q,principal):
+        need(callable(getattr(self.upstream,'historical_writer_boundary',None)))
+        return self.upstream.historical_writer_boundary(q,principal)
+    def sign(self,raw):
+        return self.upstream.sign(raw)
+    @contextlib.contextmanager
+    def bootstrap(self,role,a,s,approval):
+        # Preserve explicit operator bootstrap only with independent registered
+        # mapping and actual external custody; never synthesize a genesis.
+        need(role in ('witness','directory') and a==self.scope['authorityId'] and s==self.scope['storeId'])
+        need(isinstance(approval,bytes) and 32<=len(approval)<=MAX and callable(getattr(self.upstream,'bootstrap',None)))
+        with self.upstream.bootstrap(role,a,s,approval) as custody:
+            validate_runtime_registration(getattr(custody,'runtime_registration',None),self.scope,custody.owner)
+            if role=='witness':need(custody.initial_state['owner']==custody.owner)
+            yield custody
+
+===== FILE checkpoint_adapter.py | bytes=5939 | SHA256=92462a5f01167c005de191e9cf46e293a73aacfe31fd3c54db575bbc58f1d39f =====
+"""R2 adapter hook implementation. Requires independent evidence/signer policy.
+No bundled policy, local fallback, bootstrap or ACK issuer.
+"""
+import contextlib, importlib, json, os, threading, time
+from cryptography.exceptions import InvalidSignature
+from pathlib import Path
+from provider import need, exact, Denied, sha
+from external_checkpoint import scope, RemoteCheckpoint
+
+class CustodyAdapter:
+    def __init__(self,remote,instance,policy,*,shared_authority=False):
+        self.remote=remote;self.instance=scope(instance);self.policy=policy;self.local=threading.local();self.shared_authority=shared_authority is True
+        need(all(callable(getattr(policy,k,None)) for k in ('preflight','hold','sign')))
+    @contextlib.contextmanager
+    def hold(self,role,a,s,action,principal,request,checkpoint,state):
+        need((a,s)==(self.instance['authorityId'],self.instance['storeId']) and getattr(self.local,'hold',None) is None)
+        # Duplicate scope validation also protects direct use of the adapter.
+        def bound(t):
+            if t is not None:
+                v=t['scope'];need(all(v.get(k)==self.instance[k] for k in (('authorityId','storeId') if self.shared_authority else ('authorityId','storeId','deviceId','installationLineageId'))))
+        if role=='witness':
+            bound(request.get('transition'));bound(state.get('transition'));bound(state.get('active'))
+        args=(role,a,s,action,principal,request,checkpoint,state)
+        # Preflight is deliberately non-authorizing and non-mutating. A fresh
+        # independent policy hold is mandatory after ACQUIRE. No cached evidence.
+        # Explicit read-only policy contract. No fallback to hold(), which
+        # might acquire physical exclusion or consume independent evidence.
+        start=time.monotonic();need(self.policy.preflight(*args) is None and time.monotonic()-start<0.75)
+        token=self.remote.call('ACQUIRE',self.instance,role,checkpoint)
+        outer=self
+        attempted=False
+        finished=False
+        try:
+            with self.policy.hold(*args) as evidence:
+                need(getattr(evidence,'tenant_id',None)==self.instance['tenantId'])
+                class Hold:
+                    prepared=None;confirmed=None
+                    hold_token_sha256=sha(token.encode('ascii'))
+                    def __getattr__(self,k):return getattr(evidence,k)
+                    def verify_peer(self,peer):
+                        need(not attempted and self.confirmed is None)
+                        outer.remote.call('CHECK_PEER',outer.instance,role,peer,token)
+                    def prepare(self,new):
+                        nonlocal attempted
+                        need(self.prepared is None and self.confirmed is None)
+                        attempted=True # BEFORE network IO: a lost reply is ambiguous.
+                        outer.remote.call('PREPARE',outer.instance,role,new,token);self.prepared=dict(new)
+                    def committed(self,new):
+                        nonlocal attempted
+                        need(self.confirmed is None and new==(self.prepared if self.prepared is not None else checkpoint))
+                        attempted=True
+                        outer.remote.call('CONFIRM',outer.instance,role,new,token);self.confirmed=dict(new)
+                h=Hold();self.local.hold=h
+                try:yield h;need(h.confirmed is not None);finished=True
+                finally:self.local.hold=None
+        except (Denied,InvalidSignature):
+            # Only a deterministic rejection before ANY checkpoint mutation
+            # attempt. The journal has no committed state at this point.
+            # Transport exceptions, policy exit failures after confirmation,
+            # and unknown PREPARE/CONFIRM never take this path.
+            if not attempted and not finished:
+                self.remote.call('ABORT_UNPREPARED',self.instance,role,checkpoint,token)
+            raise
+        self.remote.call('RELEASE',self.instance,role,h.confirmed,token)
+    def ack_boundary(self,q,principal):
+        # Enter BEFORE Journal.change / ACQUIRE, and retain until signer reply.
+        need(callable(getattr(self.policy,'ack_boundary',None)))
+        return self.policy.ack_boundary(q,principal)
+    def writer_boundary(self,q,principal):
+        need(callable(getattr(self.policy,'writer_boundary',None)))
+        return self.policy.writer_boundary(q,principal)
+    def pending_job_boundary(self,q,principal):
+        need(callable(getattr(self.policy,'pending_job_boundary',None)))
+        return self.policy.pending_job_boundary(q,principal)
+    def historical_writer_boundary(self,q,principal):
+        need(callable(getattr(self.policy,'historical_writer_boundary',None)))
+        return self.policy.historical_writer_boundary(q,principal)
+    def sign(self,raw):
+        h=getattr(self.local,'hold',None);need(h is not None and h.confirmed is not None);return self.policy.sign(raw)
+
+def create_adapter(c):
+    # R2 config unchanged. A separately ACL-protected operator config identifies
+    # independent checkpoint host and real policy implementation. No defaults.
+    path=os.environ.get('NEXOWIRE_EXTERNAL_CUSTODY_CONFIG');need(isinstance(path,str) and Path(path).is_absolute() and Path(path).is_file());v=json.loads(Path(path).read_text())
+    need(exact(v,'scope endpoint caFile certificateFile keyFile serverSpkiSha256 policyModule'))
+    instance=scope(v['scope']);need(all(instance[k]==c['instanceScope'][k] for k in c['instanceScope']))
+    name=v['policyModule'];need(isinstance(name,str) and name not in ('checkpoint_adapter','external_checkpoint') and not name.startswith(('test','fixture')))
+    policy=importlib.import_module(name).create_policy(c,instance)
+    remote=RemoteCheckpoint(v['endpoint'],v['caFile'],v['certificateFile'],v['keyFile'],v['serverSpkiSha256'])
+    return CustodyAdapter(remote,instance,policy,shared_authority='multiDevice' in c)
+
+===== FILE durable_operations.py | bytes=14316 | SHA256=4157dfd49a4e8496a28fe43f2cd71560333b8e8d599073ef0945b348f9327a9f =====
+"""Review-only durable writer reservation and one-use consume ACK issuance.
+Same witness Journal.change and external checkpoint CAS, no extra ledger.
+Independent registered evidence and remote signer transport are mandatory.
+Wire contract is additive and requires AI01/AI02 review; no effect integration.
+"""
+import contextlib,http.client,ssl,threading,socket,time
+from urllib.parse import urlsplit
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from provider import *
+from binding import validate_runtime_registration,verify_original_envelope
+from runtime_routes import WRITERS,signed,fresh,subset
+from ack_custody import RESERVATION
+from historical_writer import STATUS, SETTLE, run_historical
+WRITER='nexowire.lifecycle.ordinary-writer.provider.v1'
+ISSUE='nexowire.lifecycle.consume-ack-issuance.provider.v1'
+ACK_DOMAIN='nexowire.recovery.consume-ack.v1'
+WRITER_EVIDENCE='nexowire.provider.ordinary-writer-evidence.v1'
+ACK_EVIDENCE='nexowire.provider.consume-ack-evidence.v1'
+WRITER_SCOPE='tenantId authorityId storeId ownerAccountId ownerEpoch directoryHead directoryId directoryGeneration restoreEpoch registrationSha256 deviceId installationLineageId resourceId bootId sessionEpoch generation fileIdentitySha256 writer operationId operationNonce intentSha256 head'.split()
+ACTIONS={WRITER:{'RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER',STATUS,SETTLE},ISSUE:{'ISSUE_COMMITTED_ACK'}}
+
+def config_check(c):
+    v=c['durableOperations'];need(c['role']=='witness' and exact(v,'directoryOperatorKey writerKeys ackEvidenceKey ackSigner') and isinstance(v['writerKeys'],dict) and set(v['writerKeys'])==set(WRITERS))
+    keys=[v['directoryOperatorKey'],v['ackEvidenceKey'],*v['writerKeys'].values()];pins=[c['signer']['spkiSha256'],c['tls']['serverSpkiSha256'],c['originalAuthorizationSigner']['spkiSha256']]
+    for k in keys:need(exact(k,'publicKeyPem spkiSha256'));pub(k['publicKeyPem'],k['spkiSha256']);pins.append(k['spkiSha256'])
+    ack=v['ackSigner'];need(exact(ack,'publicKeyPem spkiSha256 endpoint caFile certificateFile keyFile serverSpkiSha256'));pub(ack['publicKeyPem'],ack['spkiSha256']);pins.extend([ack['spkiSha256'],ack['serverSpkiSha256']]);need(digest(ack['serverSpkiSha256']) and len(pins)==len(set(pins)))
+    # No private ACK signer key: keyFile is mTLS client credential only.
+    u=urlsplit(ack['endpoint']);need(u.scheme=='https' and u.hostname and u.port and u.path=='/v1/lifecycle/sign-reserved-ack' and not(u.username or u.password or u.query or u.fragment))
+    for f in ('caFile','certificateFile','keyFile'):need(Path(ack[f]).is_absolute() and Path(ack[f]).is_file())
+    return set().union(*ACTIONS.values())
+
+class RemoteAckSigner:
+    def __init__(self,c):
+        u=urlsplit(c['endpoint']);self.host=u.hostname;self.port=u.port;self.path=u.path;self.pin=c['serverSpkiSha256'];self.key=pub(c['publicKeyPem'],c['spkiSha256']);self.tls=ssl.create_default_context(cafile=c['caFile']);self.tls.minimum_version=self.tls.maximum_version=ssl.TLSVersion.TLSv1_3;self.tls.load_cert_chain(c['certificateFile'],c['keyFile'])
+    def sign_reserved(self,request,ack):
+        raw=canonical(request);need(len(raw)<=MAX);start=time.monotonic()
+        with contextlib.closing(http.client.HTTPSConnection(self.host,self.port,context=self.tls,timeout=.75)) as con:
+            con.connect();need(con.sock.version()=='TLSv1.3');cert=x509.load_der_x509_certificate(con.sock.getpeercert(binary_form=True));need(sha(cert.public_key().public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo))==self.pin)
+            sock=con.sock
+            def expire():
+                with contextlib.suppress(OSError):sock.shutdown(socket.SHUT_RDWR)
+            timer=threading.Timer(1.25,expire);timer.daemon=True;timer.start()
+            try:
+                con.request('POST',self.path,body=raw,headers={'Content-Type':'application/json','Connection':'close'});res=con.getresponse();need(res.status==200 and res.getheader('Content-Type')=='application/json' and not res.getheader('Transfer-Encoding') and not res.getheader('Content-Encoding'));out=parse(res.read(MAX+1))
+            finally:timer.cancel()
+        need(time.monotonic()-start<2 and ms()<ack['expiresMs']);need(signed(out,self.key)==ack);return out
+
+class DurableOperations:
+    def __init__(self,c,j,adapter):
+        config_check(c);self.c=c;self.j=j;self.adapter=adapter;self.cfg=c['durableOperations'];self.tenant=getattr(getattr(adapter,'upstream',adapter),'instance',{}).get('tenantId');need(uid(self.tenant));self.regkey=pub(self.cfg['directoryOperatorKey']['publicKeyPem'],self.cfg['directoryOperatorKey']['spkiSha256']);self.writerkeys={k:pub(v['publicKeyPem'],v['spkiSha256']) for k,v in self.cfg['writerKeys'].items()};self.ackkey=pub(self.cfg['ackEvidenceKey']['publicKeyPem'],self.cfg['ackEvidenceKey']['spkiSha256']);self.signer=RemoteAckSigner(self.cfg['ackSigner'])
+    def directory(self,hold):
+        x=peer_journal(hold,self.j.a,self.j.s,'directory')
+        if getattr(hold,'selected_entry',None) is not None:
+            from multi_device import device_entry_record
+            r,op,rr=device_entry_record(hold.selected_entry);need(rr==hold.runtime_registration);return rr
+        r=x.get('registration');op=x.get('operatorDecision');need(isinstance(r,dict) and exact(op,'payload signature'));raw=unb64(op['payload'],16000);self.regkey.verify(unb64(op['signature'],64),REG.encode()+b'\0'+raw);need(parse(raw)==r and x['registrationSha256']==dh(r));rr=getattr(hold,'runtime_registration',None);need(isinstance(rr,dict));validate_runtime_registration(rr,self.c['instanceScope'],hold.owner);need(rr['registrationSha256']==dh(r) and rr['directoryGeneration']==r['generation'] and all(rr[k]==r[k] for k in ('authorityId','storeId','deviceId','installationLineageId','ownerAccountId','ownerEpoch','directoryHead','directoryId','restoreEpoch','installationId','enrollmentId')));return rr
+    def run(self,q,path,principal,finalize):
+        a,s=self.j.a,self.j.s;need(exact(q,'domain action authorityId storeId nonce payload') and q['domain'] in ACTIONS and q['action'] in ACTIONS[q['domain']]);act=q['action'];p=q['payload'];evidence=None;live=None;active_hold=None
+        if act in (STATUS,SETTLE):return run_historical(self,q,path,principal,finalize)
+        if q['domain']==WRITER:need(path=='/v1/lifecycle/ordinary-writer' and exact(p,'scope'+(' reservationSha256 outcome terminalEvidenceSha256' if act=='SETTLE_ORDINARY_WRITER' else '')))
+        else:need(path=='/v1/lifecycle/ack-issuance' and exact(p,'transition ack'));t=p['transition'];d=transition(t,a,s);need(t['kind']=='CONSUME')
+        def operation(old,hold):
+            nonlocal evidence,active_hold
+            active_hold=hold
+            check_live('BEFORE_RESERVATION')
+            validate_witness_state(old,a,s);rr=self.directory(hold);need(old['state']=='COMMITTED' and old['owner']==hold.owner and old.get('legacyPending') is None and not old.get('legacyUnknown'));x=dict(old)
+            if q['domain']==WRITER:
+                v=p['scope'];need(exact(v,' '.join(WRITER_SCOPE)) and v['tenantId']==self.tenant and v['writer'] in WRITERS and v['head']==old['head'] and old['active'] is None)
+                need(all(v[k]==rr[k] for k in ('authorityId','storeId','ownerAccountId','ownerEpoch','directoryHead','directoryId','directoryGeneration','restoreEpoch','registrationSha256','deviceId','installationLineageId','resourceId','bootId','sessionEpoch','generation')) and uid(v['operationId']) and all(digest(v[k]) and v[k]!='0'*64 for k in ('operationNonce','intentSha256','fileIdentitySha256')) and v['fileIdentitySha256']==getattr(hold,'enrolled_file_identity_sha256',None))
+                receipt=getattr(hold,'ordinary_writer_evidence',None);ev=signed(receipt,self.writerkeys[v['writer']]);base={'domain':WRITER_EVIDENCE,'decision':'RESERVE_HELD_WRITER' if act=='RESERVE_ORDINARY_WRITER' else 'SETTLE_HELD_WRITER','scopeSha256':dh(v),'nonce':q['nonce'],'requestSha256':dh(q)}
+                if act=='SETTLE_ORDINARY_WRITER':base.update(reservationSha256=p['reservationSha256'],outcome=p['outcome'],terminalEvidenceSha256=p['terminalEvidenceSha256'])
+                need(exact(ev,' '.join([*base,'issuedMs','expiresMs'])) and all(ev[k]==val for k,val in base.items()));expiry=fresh(ev,ms()+5000)
+                if act=='RESERVE_ORDINARY_WRITER':need(not ordinary_pending(old));rec={'scope':v,'reservationSha256':dh(v),'status':'PENDING','outcome':None,'terminalEvidenceSha256':None}
+                else:
+                    rec=old.get('ordinaryWriter');need(rec is not None and rec['status'] in ('PENDING','UNKNOWN') and rec['scope']==v and rec['reservationSha256']==p['reservationSha256'] and p['outcome'] in ('APPLIED','NO_EFFECT') and digest(p['terminalEvidenceSha256']) and p['terminalEvidenceSha256']!='0'*64);rec={**rec,'status':'SETTLED','outcome':p['outcome'],'terminalEvidenceSha256':p['terminalEvidenceSha256']}
+                x['ordinaryWriter']={**rec,'proofSha256':dh(receipt),'proofExpiresMs':expiry};return x,{'status':rec['status'],'reservationSha256':rec['reservationSha256'],'effectAuthorized':False}
+            need(not ordinary_pending(old) and old['active']==t and old['transition']==t and old['transitionSha256']==d and old['head']==t['next'])
+            scope=t['scope'];verify_original_envelope(getattr(hold,'original_authorization',None),scope,rr,self.c['originalAuthorizationSigner']);ack=p['ack'];need(exact(ack,'domain scope leaseId head state issuedMs expiresMs') and ack['domain']==ACK_DOMAIN and ack['scope']==scope and ack['leaseId']==t['leaseId'] and ack['head']==t['next'] and ack['state']=='CONSUMED');expiry=fresh(ack,scope['deadlineMs'])
+            evidence=getattr(hold,'ack_commit_evidence',None);ev=signed(evidence,self.ackkey);base={'domain':ACK_EVIDENCE,'decision':'EXACT_CONSUME_COMMITTED_AND_FENCE_HELD','tenantId':self.tenant,'consumeSha256':d,'ackSha256':dh(ack),'nonce':q['nonce'],'requestSha256':dh(q),'registrationSha256':rr['registrationSha256']}
+            need(exact(ev,' '.join([*base,'pgCommitSha256','nativeFenceSha256','originalConsentSha256','issuedMs','expiresMs'])) and all(ev[k]==v for k,v in base.items()) and all(digest(ev[k]) and ev[k]!='0'*64 for k in ('pgCommitSha256','nativeFenceSha256','originalConsentSha256')));proof_expiry=fresh(ev,scope['deadlineMs']);need(ack['expiresMs']<=proof_expiry);expiry=min(expiry,proof_expiry)
+            x['ackIssuance']={'consumeSha256':d,'ackSha256':dh(ack),'requestNonce':q['nonce'],'proofSha256':dh(evidence),'expiresMs':expiry}
+            return x,{'ack':ack,'issuance':x['ackIssuance']}
+        def finish(result):
+            if act!='ISSUE_COMMITTED_ACK':
+                check_live('AFTER_CONFIRM');out=finalize(result);check_live('AFTER_RESPONSE_SIGN');return out
+            # Journal COMMIT and external confirmation happened before this
+            # single outbound signer call. Any failure burns this attempt.
+            check_live('AFTER_CONFIRM');need(ms()<result['issuance']['expiresMs']);
+            need(active_hold.confirmed is not None and digest(active_hold.hold_token_sha256))
+            scope_value=getattr(getattr(self.adapter,'upstream',self.adapter),'instance',None)
+            with contextlib.closing(self.j.connect()) as db:
+                n,d,st=self.j.latest(db);prev=db.execute('SELECT previous FROM journal WHERE seq=?',(n,)).fetchone()[0]
+            need(active_hold.confirmed=={'sequence':str(n),'hash':d} and st.get('ackIssuance')==result['issuance'])
+            # Compact only redundant fields; signer reconstructs the exact original row digest.
+            need(st['transition']==t and st['active']==t)
+            journal_row={'sequence':str(n),'previous':prev,'state':{k:v for k,v in st.items() if k not in ('transition','active')}}
+            route=None
+            if getattr(active_hold,'selected_entry',None) is not None:
+                dr=active_hold.directory_row;ds=dr['state'];need(parse(unb64(ds['operatorDecision']['payload'],16000))==ds['registration'] and parse(unb64(ds['deviceSetDecision']['payload']))==ds['deviceSet'])
+                route={'directoryRow':{**dr,'state':{k:v for k,v in ds.items() if k not in ('registration','deviceSet')}},'callerCertificateSha256':active_hold.route_principal}
+            reservation={'route':route,'journalRow':journal_row,'domain':RESERVATION,'scope':scope_value,'checkpoint':active_hold.confirmed,'holdTokenSha256':active_hold.hold_token_sha256,'transition':t,'issuance':result['issuance'],'ackSha256':dh(result['ack']),'evidenceSha256':dh(evidence),'liveBinding':live.binding,'issuedMs':ms(),'expiresMs':result['issuance']['expiresMs']}
+            raw=canonical(reservation);signature=self.adapter.sign(raw);pub(self.c['signer']['publicKeyPem'],self.c['signer']['spkiSha256']).verify(signature,raw)
+            envelope={'payload':b64(raw),'signature':b64(signature)};request={'domain':ISSUE,'action':'SIGN_RESERVED_ACK','authorityId':a,'storeId':s,'nonce':q['nonce'],'payload':{**result,'evidence':evidence,'reservation':envelope}}
+            signature=self.signer.sign_reserved(request,result['ack']);check_live('AFTER_SIGNER');need(ms()<result['issuance']['expiresMs']);return finalize({'status':'ACK_ISSUED_ONCE','ack':signature,'issuanceSha256':dh(result['issuance'])})
+        def check_live(stage):
+            need(live is not None and digest(getattr(live,'binding',None)) and callable(getattr(live,'assert_held',None)))
+            if q['domain']==WRITER:need(getattr(live,'file_identity_sha256',None)==p['scope']['fileIdentitySha256'])
+            need(live.assert_held(stage,q) is None)
+        if act=='ISSUE_COMMITTED_ACK':
+            need(callable(getattr(self.adapter,'ack_boundary',None)))
+            with self.adapter.ack_boundary(q,principal) as live:
+                check_live('BEFORE_JOURNAL');result=self.j.change(act,q,principal,self.adapter,operation,finish,live_guard=check_live);check_live('AFTER_RELEASE');return result
+        need(callable(getattr(self.adapter,'writer_boundary',None)))
+        with self.adapter.writer_boundary(q,principal) as live:
+            check_live('BEFORE_JOURNAL');result=self.j.change(act,q,principal,self.adapter,operation,finish,live_guard=check_live);check_live('AFTER_RELEASE');return result
+
+===== FILE historical_writer.py | bytes=7121 | SHA256=91c5fa953287e87d8aed2a738206991337221ffe77bf3da7f158c15bf46593c5 =====
+"""Status and explicit historical settlement on the existing ordinaryWriter journal.
+Never reissue effect, rewrite original scope, infer terminal outcome, or expire a
+reservation. Independent enrollment and original archived evidence are mandatory.
+"""
+import contextlib
+from provider import *
+from runtime_routes import signed, fresh
+
+STATUS='READ_ORDINARY_WRITER_STATUS'
+SETTLE='SETTLE_HISTORICAL_ORDINARY_WRITER'
+CONSENT='nexowire.provider.historical-ordinary-consent.v1'
+FENCE='nexowire.provider.historical-ordinary-fence.v1'
+TERMINAL='nexowire.provider.original-ordinary-terminal.v1'
+STABLE=('authorityId','storeId','deviceId','installationLineageId','resourceId','ownerAccountId')
+
+def historical_record(j,old,reservation,nonce):
+    # Journal.change has already verified the immutable chain under the hold.
+    # Historical reads never open a second authority or create another ledger.
+    found=None
+    with contextlib.closing(j.connect()) as db:
+        for (raw,) in db.execute('SELECT state FROM journal ORDER BY seq'):
+            state=parse(raw);r=state.get('ordinaryWriter')
+            if r is None or r['reservationSha256']!=reservation:continue
+            validate_witness_state(state,j.a,j.s);need(r['scope']['operationNonce']==nonce)
+            if found is not None:
+                need(found['scope']==r['scope'] and (found['status']!='SETTLED' or found==r))
+            found=r
+    need(found is not None);return found
+
+def run_historical(service,q,path,principal,finalize):
+    from durable_operations import WRITER_SCOPE, WRITERS
+    j=service.j;a,s=j.a,j.s;act=q['action'];p=q['payload'];need(path=='/v1/lifecycle/ordinary-writer' and act in (STATUS,SETTLE))
+    need(exact(p,'reservationSha256 operationNonce currentRegistrationSha256' if act==STATUS else 'scope reservationSha256 outcome terminalEvidenceSha256 currentRegistrationSha256 operatorEvidence'))
+    need(digest(p['reservationSha256']) and digest(p['currentRegistrationSha256']))
+    if act==SETTLE:
+        v=p['scope'];need(exact(v,' '.join(WRITER_SCOPE)) and dh(v)==p['reservationSha256'] and p['outcome'] in ('APPLIED','NO_EFFECT') and digest(p['terminalEvidenceSha256']) and p['terminalEvidenceSha256']!='0'*64 and 32<=len(unb64(p['operatorEvidence'],8192)))
+    nonce=p['operationNonce'] if act==STATUS else p['scope']['operationNonce'];need(digest(nonce) and nonce!='0'*64)
+    live=None;active_hold=None;expiry=None;registration=None;binding=None
+    request_sha=dh(q)
+    def check_live(stage):
+        need(dh(q)==request_sha and live is not None and digest(getattr(live,'binding',None)) and callable(getattr(live,'assert_held',None)))
+        need(live.binding==binding and getattr(live,'file_identity_sha256',None)==p['scope']['fileIdentitySha256'])
+        need(live.assert_held(stage,q) is None)
+        if expiry is not None:need(ms()<expiry)
+    def operation(old,hold):
+        nonlocal active_hold,expiry,registration
+        active_hold=hold;validate_witness_state(old,a,s);rr=service.directory(hold);registration=rr['registrationSha256'];need(registration==p['currentRegistrationSha256'] and old['owner']==hold.owner)
+        r=historical_record(j,old,p['reservationSha256'],nonce);v=r['scope'];need(exact(v,' '.join(WRITER_SCOPE)) and v['tenantId']==service.tenant and v['writer'] in WRITERS and all(v[k]==rr[k] for k in STABLE) and v['fileIdentitySha256']==getattr(hold,'enrolled_file_identity_sha256',None))
+        if act==STATUS:return None,r
+        check_live('BEFORE_HISTORICAL_SETTLEMENT')
+        # Only the still-current unresolved reservation can be settled. Older
+        # settled history is read-only even if a new reservation is now active.
+        need(old['state']=='COMMITTED' and old['active'] is None and old.get('legacyPending') is None and not old.get('legacyUnknown') and old.get('pendingJob') is None and old['ordinaryWriter']==r and r['status'] in ('PENDING','UNKNOWN') and p['scope']==v and old['head']==v['head'])
+        need(getattr(live,'current_registration_sha256',None)==registration)
+        common={'tenantId':service.tenant,'authorityId':a,'storeId':s,'scopeSha256':dh(v),'reservationSha256':r['reservationSha256'],'operationNonce':v['operationNonce'],'intentSha256':v['intentSha256'],'originalBootId':v['bootId'],'fileIdentitySha256':v['fileIdentitySha256'],'outcome':p['outcome']}
+        archive=getattr(hold,'historical_writer_terminal',None);terminal=signed(archive,service.writerkeys[v['writer']]);need(dh(archive)==p['terminalEvidenceSha256'])
+        expected={'domain':TERMINAL,'decision':'ORIGINAL_TERMINAL_EVIDENCE',**common};need(exact(terminal,' '.join([*expected,'evidenceSha256','issuedMs'])) and all(terminal[k]==z for k,z in expected.items()) and digest(terminal['evidenceSha256']) and terminal['evidenceSha256']!='0'*64 and integer(terminal['issuedMs']) and 0<terminal['issuedMs']<=ms())
+        current={**common,'terminalEvidenceSha256':dh(archive),'currentRegistrationSha256':registration,'currentRuntimeRegistrationSha256':dh(rr),'currentOwnerAccountId':rr['ownerAccountId'],'currentOwnerEpoch':rr['ownerEpoch'],'currentDirectoryHead':rr['directoryHead'],'nonce':q['nonce'],'requestSha256':request_sha,'liveBinding':binding}
+        consent=getattr(hold,'historical_writer_consent',None);cv=signed(consent,service.regkey);expected={'domain':CONSENT,'decision':'HISTORICAL_SETTLEMENT_ONLY',**current,'operatorEvidenceSha256':sha(unb64(p['operatorEvidence'],8192))};need(exact(cv,' '.join([*expected,'issuedMs','expiresMs'])) and all(cv[k]==z for k,z in expected.items()));ce=fresh(cv,ms()+5000)
+        fence=getattr(hold,'historical_writer_fence',None);fv=signed(fence,service.writerkeys[v['writer']]);expected={'domain':FENCE,'decision':'ORIGINAL_OPERATION_PERMANENTLY_FENCED',**current,'permanentlyFenced':True};need(exact(fv,' '.join([*expected,'issuedMs','expiresMs'])) and all(fv[k]==z for k,z in expected.items()));fe=fresh(fv,ms()+5000)
+        expiry=min(ce,fe);need(ms()<expiry)
+        new={**r,'status':'SETTLED','outcome':p['outcome'],'terminalEvidenceSha256':dh(archive),'proofSha256':dh({'consent':consent,'fence':fence,'terminal':archive}),'proofExpiresMs':expiry}
+        return {**old,'ordinaryWriter':new},new
+    def finish(r):
+        if act==SETTLE:check_live('AFTER_CONFIRM')
+        need(active_hold.confirmed is not None)
+        out=finalize({'originalScope':r['scope'],'status':r['status'],'reservationSha256':r['reservationSha256'],'outcome':r['outcome'],'terminalEvidenceSha256':r['terminalEvidenceSha256'],'currentRegistrationSha256':registration,'checkpoint':active_hold.confirmed,'effectAuthorized':False})
+        if act==SETTLE:check_live('AFTER_RESPONSE_SIGN')
+        return out
+    if act==STATUS:return j.change(act,q,principal,service.adapter,operation,finish)
+    need(callable(getattr(service.adapter,'historical_writer_boundary',None)))
+    with service.adapter.historical_writer_boundary(q,principal) as live:
+        binding=getattr(live,'binding',None);check_live('BEFORE_JOURNAL');out=j.change(act,q,principal,service.adapter,operation,finish,live_guard=check_live);check_live('AFTER_RELEASE');return out
+
+===== FILE multi_device.py | bytes=14607 | SHA256=622f6b3f97ee83440c3411cb8110830467de115568469e30409b3d5f9cf640ae =====
+"""Signed multi-device enrollment/routing in the existing directory journal.
+One physical checkpoint slot per authority/store; no per-device witness.
+A signed registry does not itself grant an effect or live native custody.
+"""
+import contextlib
+from provider import *
+from binding import INSTANCE_FIELDS, validate_runtime_registration, check_instance_record, verify_original_envelope
+from external_checkpoint import scope as anchor_scope
+
+DOMAIN='nexowire.owner-directory.device-set.v1'
+ACTIONS={'REGISTER_DEVICE_SET','READ_DEVICE_SET'}
+OWNER=('ownerAccountId','ownerEpoch','directoryHead')
+SHARED=('authorityId','storeId','directoryId','restoreEpoch','ownerAccountId','ownerEpoch','directoryHead')
+SET_FIELDS='domain tenantId authorityId storeId rootRegistrationSha256 directoryId directoryGeneration restoreEpoch ownerAccountId ownerEpoch directoryHead version previousSetSha256 entries issuedMs expiresMs'
+ENTRY_FIELDS='registrationDecision runtimeRegistration principals fileIdentitySha256'
+
+def key_for(pin):
+    need(exact(pin,'publicKeyPem spkiSha256'));return pub(pin['publicKeyPem'],pin['spkiSha256'])
+
+def config_check(c):
+    v=c['multiDevice'];need(exact(v,'registryOperator adminPrincipals') and isinstance(v['adminPrincipals'],list) and 0<len(v['adminPrincipals'])<=16 and all(digest(p) and p!='0'*64 for p in v['adminPrincipals']) and len(set(v['adminPrincipals']))==len(v['adminPrincipals']));key_for(v['registryOperator']);need(v['registryOperator']['spkiSha256'] not in (c['signer']['spkiSha256'],c['tls']['serverSpkiSha256'],c['originalAuthorizationSigner']['spkiSha256']))
+    if c['role']=='directory':need(c['registrationOperator']==v['registryOperator'])
+    elif 'durableOperations' in c:need(c['durableOperations']['directoryOperatorKey']==v['registryOperator'])
+    return ACTIONS if c['role']=='directory' and ('runtime' not in c or c['runtime']['mode']=='directory') else set()
+
+def envelope_value(env,key,domain,limit=MAX):
+    need(exact(env,'payload signature'));raw=unb64(env['payload'],limit);sig=unb64(env['signature'],64);need(len(sig)==64);key.verify(sig,domain.encode('ascii')+b'\0'+raw);return parse(raw)
+
+def registration_entry(entry,key,root,issuer_pin,*,new=False):
+    need(exact(entry,ENTRY_FIELDS) and isinstance(entry['principals'],list) and 1<=len(entry['principals'])<=16 and all(digest(x) and x!='0'*64 for x in entry['principals']) and len(set(entry['principals']))==len(entry['principals']) and digest(entry['fileIdentitySha256']) and entry['fileIdentitySha256']!='0'*64)
+    r=envelope_value(entry['registrationDecision'],key,REG,16000);registration(r,root['authorityId'],root['storeId'],require_fresh=new);rr=entry['runtimeRegistration'];validate_runtime_registration(rr,{k:r[k] for k in INSTANCE_FIELDS},{k:root[k] for k in OWNER});need(all(r[k]==root[k] for k in SHARED) and r['generation']==root['generation'] and r['issuerSpkiSha256']==issuer_pin['spkiSha256'] and r['issuerPublicKeyPem']==issuer_pin['publicKeyPem'])
+    need(rr['registrationSha256']==dh(r) and rr['directoryGeneration']==r['generation'] and all(rr[k]==r[k] for k in (*SHARED,'deviceId','installationLineageId','installationId','enrollmentId')))
+    return r,rr
+
+def registry(state,anchor,pin,issuer_pin,admin_principals,*,new_env=None):
+    """Authenticate exact current set against the already anchored root row."""
+    anchor=anchor_scope(anchor);key=key_for(pin);root=state.get('registration');need(isinstance(root,dict) and state['registrationSha256']==dh(root) and envelope_value(state['operatorDecision'],key,REG,16000)==root);registration(root,anchor['authorityId'],anchor['storeId'],require_fresh=False);need(all(root[k]==anchor[k] for k in INSTANCE_FIELDS))
+    env=new_env if new_env is not None else state.get('deviceSetDecision');r=envelope_value(env,key,DOMAIN);need(exact(r,SET_FIELDS) and r['domain']==DOMAIN and all(r[k]==anchor[k] for k in ('tenantId','authorityId','storeId')) and r['rootRegistrationSha256']==dh(root) and r['directoryGeneration']==root['generation'] and all(r[k]==root[k] for k in ('directoryId','restoreEpoch',*OWNER)) and seq(r['version'],True) and digest(r['previousSetSha256']) and integer(r['issuedMs']) and integer(r['expiresMs']) and r['issuedMs']<=ms() and 0<r['expiresMs']-r['issuedMs']<=30000)
+    if new_env is not None:need(ms()<r['expiresMs'])
+    else:need(state.get('deviceSet')==r and state.get('deviceSetSha256')==dh(r))
+    entries=r['entries'];need(isinstance(entries,list) and 1<=len(entries)<=16);by_device={};by_principal={};unique={k:set() for k in ('installationLineageId','installationId','enrollmentId','resourceId')}
+    for entry in entries:
+        reg,rr=registration_entry(entry,key,root,issuer_pin);device=rr['deviceId'];need(device not in by_device)
+        for k,seen in unique.items():need(rr[k] not in seen);seen.add(rr[k])
+        for fp in entry['principals']:need(fp not in by_principal and fp not in admin_principals);by_principal[fp]=entry
+        by_device[device]=entry
+    need(list(by_device)==sorted(by_device) and root['deviceId'] in by_device and by_device[root['deviceId']]['registrationDecision']==state['operatorDecision'])
+    return r,by_device,by_principal
+
+def selected_registration(state,anchor,pin,issuer_pin,admin_principals,principal):
+    r,devices,principals=registry(state,anchor,pin,issuer_pin,admin_principals);entry=principals.get(principal);need(entry is not None);return r,devices,entry
+
+def device_entry_record(entry):
+    rr=entry['runtimeRegistration'];return parse(unb64(entry['registrationDecision']['payload'],16000)),entry['registrationDecision'],rr
+
+class RegistryService:
+    def __init__(self,c,j,adapter):self.c=c;self.j=j;self.adapter=adapter;self.cfg=c['multiDevice'];self.anchor=adapter.upstream.instance;need(j.role=='directory' and config_check(c)==ACTIONS)
+    def run(self,q,path,principal,finalize):
+        need(path=='/v1/directory/devices' and q['domain']==DOMAIN and q['action'] in ACTIONS and principal in self.cfg['adminPrincipals']);act=q['action'];need(exact(q,'domain action authorityId storeId nonce'+(' decision' if act=='REGISTER_DEVICE_SET' else '')))
+        if act=='REGISTER_DEVICE_SET':envelope_value(q['decision'],key_for(self.cfg['registryOperator']),DOMAIN)
+        def operation(old,hold):
+            pin=self.cfg['registryOperator'];issuer=self.c['originalAuthorizationSigner'];admins=self.cfg['adminPrincipals']
+            if act=='READ_DEVICE_SET':r,_,_=registry(old,self.anchor,pin,issuer,admins);return None,{'deviceSet':r,'deviceSetSha256':dh(r),'decision':old['deviceSetDecision'],'authorityGranted':False}
+            peer=peer_journal(hold,self.j.a,self.j.s,'witness');validate_witness_state(peer,self.j.a,self.j.s);need(peer['state'] in ('UNANCHORED','COMMITTED') and peer['active'] is None and not ordinary_pending(peer) and peer.get('pendingJob') is None)
+            r,new,_=registry(old,self.anchor,pin,issuer,admins,new_env=q['decision']);need(all(r[k]==hold.owner[k] for k in OWNER));prev=old.get('deviceSet');need(r['version']==('1' if prev is None else str(int(prev['version'])+1)) and r['previousSetSha256']==('0'*64 if prev is None else old['deviceSetSha256']))
+            prior={} if prev is None else {e['runtimeRegistration']['deviceId']:e for e in prev['entries']};historical={};fp_history={};identity_history={k:{} for k in ('installationLineageId','installationId','enrollmentId','resourceId')}
+            with contextlib.closing(self.j.connect()) as db:
+                for raw, in db.execute('SELECT state FROM journal'):
+                    hist=parse(raw).get('deviceSet');
+                    if hist is None:continue
+                    for e in hist['entries']:
+                        rr=e['runtimeRegistration'];dev=rr['deviceId'];historical[dev]=rr['installationLineageId']
+                        for k,seen in identity_history.items():need(seen.get(rr[k],dev)==dev);seen[rr[k]]=dev
+                        for fp in e['principals']:need(fp_history.get(fp,dev)==dev);fp_history[fp]=dev
+            for dev,e in new.items():
+                reg,rr=registration_entry(e,key_for(pin),old['registration'],issuer);old_entry=prior.get(dev);need(dev not in historical or old_entry is not None)
+                for k,seen in identity_history.items():need(seen.get(rr[k],dev)==dev)
+                for fp in e['principals']:need(fp_history.get(fp,dev)==dev)
+                if old_entry is None:
+                    if dev!=self.anchor['deviceId']:registration(reg,self.j.a,self.j.s)
+                else:
+                    prev_reg,_,prev_rr=device_entry_record(old_entry);need(rr['installationLineageId']==prev_rr['installationLineageId'] and int(rr['generation'])>=int(prev_rr['generation']))
+                    if reg!=prev_reg:need(reg['previousRegistrationSha256']==dh(prev_reg) and int(reg['generation'])>int(prev_reg['generation']));registration(reg,self.j.a,self.j.s,require_fresh=dev!=self.anchor['deviceId'])
+                    if any(rr[k]!=prev_rr[k] for k in ('resourceId','bootId','sessionEpoch','installationId','enrollmentId','deviceEpoch')) or e['fileIdentitySha256']!=old_entry['fileIdentitySha256']:need(int(rr['generation'])>int(prev_rr['generation']))
+            need(ms()<r['expiresMs']);newstate={**old,'deviceSet':r,'deviceSetSha256':dh(r),'deviceSetDecision':q['decision']};return newstate,{'deviceSetSha256':dh(r),'version':r['version'],'deviceCount':len(new),'authorityGranted':False}
+        return self.j.change(act,q,principal,self.adapter,operation,finalize)
+
+class MultiDeviceGate:
+    """Route by authenticated TLS principal, revalidate against exact directory
+    journal under one root external authority hold. No caller-selected mapping."""
+    def __init__(self,upstream,c):
+        self.upstream=upstream;self.c=c;self.cfg=c['multiDevice'];config_check(c);need(getattr(upstream,'shared_authority',False) is True);self.anchor=upstream.instance;need(all(c['instanceScope'][k]==self.anchor[k] for k in INSTANCE_FIELDS));self.issuer=c['originalAuthorizationSigner']
+    @contextlib.contextmanager
+    def hold(self,role,a,s,action,principal,request,checkpoint,state):
+        need((a,s)==(self.anchor['authorityId'],self.anchor['storeId']))
+        admin=principal in self.cfg['adminPrincipals'];admin_action=action in ACTIONS or action=='REGISTER'
+        need(admin==admin_action)
+        with self.upstream.hold(role,a,s,action,principal,request,checkpoint,state) as hold:
+            if admin:
+                need(role=='directory' and (action in ACTIONS or action=='REGISTER'));validate_runtime_registration(getattr(hold,'runtime_registration',None),self.c['instanceScope'],hold.owner)
+                if action=='REGISTER':check_instance_record(parse(unb64(request['decision']['payload'],16000)),self.c['instanceScope'])
+                yield hold;return
+            ds=state if role=='directory' else peer_journal(hold,a,s,'directory');r,devices,entry=selected_registration(ds,self.anchor,self.cfg['registryOperator'],self.issuer,self.cfg['adminPrincipals'],principal);rr=entry['runtimeRegistration'];selected={k:rr[k] for k in INSTANCE_FIELDS};need(getattr(hold,'runtime_registration',None)==rr and all(hold.owner[k]==rr[k] for k in OWNER));validate_runtime_registration(rr,selected,hold.owner)
+            p=request.get('payload',{});t=request.get('transition') or (p.get('transition') if isinstance(p,dict) else None)
+            if isinstance(t,dict) and 'scope' in t:check_instance_record(t['scope'],selected)
+            if isinstance(p,dict) and 'scope' in p:check_instance_record(p['scope'],selected)
+            if action in ('RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER','READ_ORDINARY_WRITER_STATUS','SETTLE_HISTORICAL_ORDINARY_WRITER'):need(getattr(hold,'enrolled_file_identity_sha256',None)==entry['fileIdentitySha256'])
+            if role=='witness' and action=='READ_FROZEN':need(state.get('transition') is not None);check_instance_record(state['transition']['scope'],selected)
+            # Historical terminal and pending-job actions cannot expose another
+            # device's record. Their actual two-device ancestry is additionally
+            # checked by the existing legacy / AI07 service.
+            ch=p.get('challenge') if isinstance(p,dict) else None;bound_devices=ch.get('devices') if isinstance(ch,dict) else None
+            if request.get('domain')==LEG and action not in ('READ_FROZEN_TERMINAL_STATE','PREPARE_FROZEN_TERMINAL'):bound_devices=state.get('legacyDeviceBindings')
+            if request.get('domain')=='nexowire.lifecycle.transfer-pending.provider.v1' and action not in ('READ_FROZEN_PENDING_JOB_STATE','READ_PENDING_TERMINAL_CLAIM','PREPARE_FROZEN_PENDING_JOB','READ_PENDING_JOB_FENCE','VERIFY_PENDING_JOB_MUTATION','VERIFY_PENDING_JOB_RECONSTRUCTION'):
+                pj=state.get('pendingJob');bound_devices=None if pj is None else pj['challenge']['devices'];need(bound_devices is not None)
+            if request.get('domain')==LEG and action not in ('READ_FROZEN_TERMINAL_STATE',):need(bound_devices is not None)
+            if bound_devices is not None:need(isinstance(bound_devices,list) and rr['deviceId'] in bound_devices and all(d in devices for d in bound_devices) and len(set(bound_devices))==len(bound_devices))
+            if action=='READ_PENDING_JOB_FENCE':need(p['deviceId']==rr['deviceId'])
+            if action in ('PREPARE_PENDING','COMPARE_APPEND') and t['kind']=='CONSUME':verify_original_envelope(getattr(hold,'original_authorization',None),t['scope'],rr,self.issuer)
+            class Routed:
+                selected_entry=entry;device_entries=devices;registry_value=r;route_principal=principal
+                def __getattr__(self,k):return getattr(hold,k)
+            # This is the authenticated peer directory row already compared to
+            # the external checkpoint. It is included in an ACK reservation.
+            route=Routed();route.directory_row=getattr(hold,'directory_journal_row',None) if role=='witness' else None
+            yield route
+    def ack_boundary(self,q,principal):return self.upstream.ack_boundary(q,principal)
+    def writer_boundary(self,q,principal):return self.upstream.writer_boundary(q,principal)
+    def pending_job_boundary(self,q,principal):
+        need(callable(getattr(self.upstream,'pending_job_boundary',None)))
+        return self.upstream.pending_job_boundary(q,principal)
+    def historical_writer_boundary(self,q,principal):
+        need(callable(getattr(self.upstream,'historical_writer_boundary',None)))
+        return self.upstream.historical_writer_boundary(q,principal)
+    def sign(self,raw):return self.upstream.sign(raw)
+
+===== FILE pending_job_boundary.py | bytes=3352 | SHA256=dfda6edc9a5ee5e7f1c3b58cdc38dd97ae2dd8894c111288d57b580c73f1ea1a =====
+"""Authenticated read-only observation of AI07's existing PostgreSQL transaction.
+No PG connection/lock acquisition here. The independently enrolled observer
+must query actual locks, committed MVCC rows and transaction-local markers.
+A stage marker reports the transaction owner's stage result, NOT visibility
+of uncommitted DML to an independent reader. No signature alone is a lease.
+"""
+import secrets, time
+from provider import need, exact, digest, dh, uid, seq, head, ms, integer
+from runtime_routes import signed, fresh
+
+DOMAIN='nexowire.provider.pending-job-live-observation.v1'
+MUTATIONS={'PREPARE_FROZEN_PENDING_JOB','APPEND_FROZEN_PENDING_JOB'}
+
+class PendingLiveGuard:
+    def __init__(self, observer, key, tenant, q, principal, transition_digest):
+        need(q['action'] in MUTATIONS and digest(principal) and uid(tenant) and callable(getattr(observer,'observe',None)))
+        self.observer=observer;self.key=key;self.tenant=tenant;self.q=q;self.request_sha=dh(q);self.principal=principal;self.t=q['payload']['transition'];self.transition_digest=transition_digest;self.binding=None;self.stage_receipt=None
+    def check(self,stage):
+        need(dh(self.q)==self.request_sha)
+        t=self.t;prev={'sequence':t['previousSequence'],'hash':t['previousHash']};nxt={'sequence':str(int(t['previousSequence'])+1),'hash':t['nextHash']}
+        request={'domain':DOMAIN,'tenantId':self.tenant,'authorityId':t['authorityId'],'storeId':t['storeId'],'principalSha256':self.principal,'action':self.q['action'],'requestSha256':self.request_sha,'transitionSha256':self.transition_digest,'stage':stage,'nonce':secrets.token_hex(32)}
+        started=time.monotonic();v=signed(self.observer.observe(request),self.key);need(time.monotonic()-started<.5)
+        need(exact(v,'domain challengeSha256 transaction committedOriginal locks markerSha256 stageHead stageReceiptSha256 issuedMs expiresMs') and v['domain']==DOMAIN and v['challengeSha256']==dh(request));fresh(v,ms()+1000)
+        tx=v['transaction'];need(exact(tx,'pid xid vxid database serverStartedUs') and all(seq(tx[k],True) for k in ('pid','xid','database','serverStartedUs')) and isinstance(tx['vxid'],str) and len(tx['vxid'].split('/'))==2 and all(seq(x,True) for x in tx['vxid'].split('/')))
+        orig={'head':prev,'jobId':t['jobId'],'requestId':t['requestId'],'jobSha256':t['jobSha256'],'claimSha256':t['claimSha256']};need(v['committedOriginal']==orig)
+        # Observer is responsible for reading actual tuple-lock ownership and
+        # exclusive live transaction lock, not merely checking advisory markers.
+        need(v['locks']=={'anchor':'EXACT_TRANSACTION','job':'EXACT_TRANSACTION','claim':'EXACT_TRANSACTION','transaction':'EXCLUSIVE_LIVE'})
+        binding=dh([DOMAIN,'transaction',self.tenant,self.principal,self.transition_digest,orig,tx]);need(v['markerSha256']==binding)
+        if self.q['action']=='PREPARE_FROZEN_PENDING_JOB':need(v['stageHead'] is None and v['stageReceiptSha256'] is None)
+        else:
+            need(v['stageHead']==nxt and v['stageReceiptSha256']==dh([DOMAIN,'stage-result',binding,nxt,t['planSha256']]))
+            if self.stage_receipt is None:self.stage_receipt=v['stageReceiptSha256']
+            need(self.stage_receipt==v['stageReceiptSha256'])
+        if self.binding is None:self.binding=binding
+        need(self.binding==binding)
+
+===== FILE pending_job_service.py | bytes=32188 | SHA256=594bf83dbb14a8e97956edd3b53713b2eedd29ed2d9b33dfdc2227bd4bcf1272 =====
+"""AI07 pending-job wire on the existing immutable witness/directory journals.
+No PG DML, effect, permit, synthetic original receipt or alternative ledger.
+The operator supplies independent current consent and permanent fence sources.
+"""
+import contextlib, json, ntpath
+from provider import *
+from runtime_routes import signed, fresh
+from binding import validate_runtime_registration
+from pending_job_readback import DOMAIN, MAPPING, MAP_FIELDS, CH_FIELDS, ancestor, PendingJobReadback
+from pending_job_boundary import PendingLiveGuard, MUTATIONS
+
+MUTATION='nexowire.lifecycle.transfer-pending-job.mutation.v1'
+RECON='nexowire.lifecycle.transfer-pending-job.reconstruction.v1'
+ATTEST='nexowire.provider.pending-job-independent-attestation.v1'
+REVALIDATE='nexowire.provider.pending-job-revalidation.v1'
+NATIVE='nexowire.native-transfer.pending-durable.v1'
+SIDES=('TRANSFER_SOURCE','TRANSFER_TARGET')
+READ_ACTIONS={'READ_FROZEN_PENDING_JOB_STATE','READ_PENDING_TERMINAL_CLAIM'}
+WITNESS_ACTIONS=READ_ACTIONS|{'PREPARE_FROZEN_PENDING_JOB','APPEND_FROZEN_PENDING_JOB','FREEZE_PENDING_JOB_UNKNOWN','READ_FROZEN_PENDING_JOB_HISTORY'}
+DIR_ACTIONS={'VERIFY_PENDING_JOB_MUTATION','VERIFY_PENDING_JOB_RECONSTRUCTION'}
+WRITER_ACTIONS={'READ_PENDING_JOB_FENCE'}
+FIRST='authorityId storeId jobId requestId jobSha256 claimSha256 terminalHead planSha256 previousSequence previousHash'.split()
+LAST='evidenceSha256 ownerAccountId ownerEpoch directoryHead frozenWitnessSha256'.split()
+RECON_FIELDS='domain authorityId storeId jobId requestId local transitionSha256 devices ownerAccountId ownerEpoch directoryHead nonce'
+KEYS='witnessKey directoryKey sourceKey targetKey consentKey sourceEvidenceKey targetEvidenceKey originalNativeKey originalTransferAuthorityKey'.split()
+REG_FIELDS='directoryId directoryGeneration restoreEpoch registrationSha256 ownerAccountId ownerEpoch directoryHead'.split()
+
+def config_check(c):
+    p=c['pendingJob'];need(exact(p,' '.join(KEYS)) or (c['role']=='witness' and exact(p,' '.join(KEYS+['liveObserverKey']))))
+    for k in KEYS:need(exact(p[k],'publicKeyPem spkiSha256'));pub(p[k]['publicKeyPem'],p[k]['spkiSha256'])
+    pins=[p[k]['spkiSha256'] for k in KEYS];need(len(set(pins+[c['tls']['serverSpkiSha256']]))==len(pins)+1)
+    if c['role']=='witness':
+        if 'liveObserverKey' in p:
+            k=p['liveObserverKey'];need(exact(k,'publicKeyPem spkiSha256'));pub(k['publicKeyPem'],k['spkiSha256']);need(k['spkiSha256'] not in pins+[c['tls']['serverSpkiSha256'],c['originalAuthorizationSigner']['spkiSha256'],c['durableOperations']['directoryOperatorKey']['spkiSha256'],c['durableOperations']['ackEvidenceKey']['spkiSha256'],c['durableOperations']['ackSigner']['spkiSha256'],c['durableOperations']['ackSigner']['serverSpkiSha256'],*[v['spkiSha256'] for v in c['durableOperations']['writerKeys'].values()]])
+        need('durableOperations' in c and c['signer']==p['witnessKey'] and c['legacyProofKeys']['directory']==p['directoryKey'] and c['legacyProofKeys']['TRANSFER_SOURCE']==p['sourceKey'] and c['legacyProofKeys']['TRANSFER_TARGET']==p['targetKey']);return WITNESS_ACTIONS
+    mode=c['runtime']['mode'];writer=c['runtime']['writer']
+    if mode=='directory':need(c['signer']==p['directoryKey']);return DIR_ACTIONS
+    need(mode=='writer' and writer in SIDES and c['signer']==p['sourceKey' if writer==SIDES[0] else 'targetKey']);return WRITER_ACTIONS
+
+def ptransition(t,a,s):
+    need(exact(t,' '.join(FIRST+LAST+['nextHash'])) and (t['authorityId'],t['storeId'])==(a,s) and all(uid(t[k]) for k in ('jobId','requestId','ownerAccountId')) and seq(t['ownerEpoch'],True) and seq(t['previousSequence']) and int(t['previousSequence'])<9223372036854775807)
+    need(all(digest(t[k]) for k in ('jobSha256','claimSha256','terminalHead','planSha256','previousHash','evidenceSha256','directoryHead','frozenWitnessSha256','nextHash')))
+    n=str(int(t['previousSequence'])+1);want=sha('|'.join(['nexowire.lifecycle.transfer-pending-job.v1',*[t[k] for k in FIRST],n,*[t[k] for k in LAST]]).encode('ascii'));need(t['nextHash']==want and t['nextHash']!=t['previousHash'])
+    return dh(['nexowire.lifecycle.transfer-pending-job.pending.v1',t]),{'sequence':t['previousSequence'],'hash':t['previousHash']},{'sequence':n,'hash':want}
+
+def validate_pending_state(x,a,s):
+    p=x.get('pendingJob');
+    if p is None:return
+    need((exact(p,'status transition challenge proofs originalJob originalClaim expiresMs') or (exact(p,'status transition challenge proofs originalJob originalClaim expiresMs custodyBinding') and digest(p['custodyBinding']))) and p['status'] in ('PENDING','APPENDED','UNKNOWN_PENDING','UNKNOWN_APPENDED') and integer(p['expiresMs']) and x['state']=='FROZEN' and x['active'] is None and x.get('legacyPending') is None and not ordinary_pending(x))
+    t=p['transition'];d,prev,nxt=ptransition(t,a,s);need(x['head']==(prev if p['status'] in ('PENDING','UNKNOWN_PENDING') else nxt))
+    need(dh(p['proofs'])==t['evidenceSha256'] and sha(p['originalJob'].encode('ascii'))==t['jobSha256'] and sha(p['originalClaim'].encode('ascii'))==t['claimSha256'])
+    if p['status'] in ('APPENDED','UNKNOWN_APPENDED'):need(x['transitionSha256']==d and x['transition'] is None and x.get('legacyHistory') is None)
+
+def pending_unresolved(x):
+    p=x.get('pendingJob');return p is not None and p['status']!='APPENDED'
+
+def raw_object(raw):
+    need(isinstance(raw,str) and raw.isascii() and 0<len(raw.encode('ascii'))<=MAX)
+    def pairs(a):
+        d={}
+        for k,v in a:need(k not in d);d[k]=v
+        return d
+    try:v=json.loads(raw,object_pairs_hook=pairs,parse_constant=lambda _:need(False))
+    except (ValueError,TypeError):raise Denied('ORIGINAL_JSON_DENIED') from None
+    need(isinstance(v,dict));canonical(v);return v
+
+def original_text(raw,state):
+    # Preserve exact PostgreSQL row text, including whitespace and field order.
+    raw_object(raw);dec=json.JSONDecoder();i=0;spans=[]
+    def ws(i):
+        while i<len(raw) and raw[i].isspace():i+=1
+        return i
+    i=ws(i);need(raw[i]=='{');i+=1
+    while True:
+        i=ws(i)
+        if raw[i]=='}':break
+        k,end=dec.raw_decode(raw,i);i=ws(end);need(raw[i]==':');start=ws(i+1);v,end=dec.raw_decode(raw,start)
+        if k in ('state','legacy_terminal'):spans.append((start,end,canonical(state if k=='state' else None).decode('ascii')))
+        i=ws(end)
+        if raw[i]==',':i+=1;continue
+        need(raw[i]=='}');break
+    need(len(spans)==2 and ws(i+1)==len(raw))
+    for start,end,new in reversed(spans):raw=raw[:start]+new+raw[end:]
+    return raw
+
+def windows_path(p):
+    return isinstance(p,str) and len(p)<=4096 and bool(re.match(r'^[A-Za-z]:\\',p)) and p==ntpath.normpath(p) and '/' not in p and ':' not in p[2:] and all(z and not z.endswith(('.', ' ')) and not re.search(r'[\x00-\x1f<>:"/|?*]',z) and not re.match(r'^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9]|LPT[1-9])(?:\.|$)',z,re.I) for z in p.split('\\')[1:])
+
+def check_binding(b,devices):
+    need(exact(b,'id ownerId projectId sourceDeviceId targetDeviceId sourcePath targetPath stagePath size sha256') and uid(b['id']) and uid(b['ownerId']) and [b['sourceDeviceId'],b['targetDeviceId']]==devices and isinstance(b['projectId'],str) and bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:@+\-]{0,255}',b['projectId'])) and all(windows_path(b[k]) for k in ('sourcePath','targetPath','stagePath')) and b['targetPath'].lower().startswith('c:\\programdata\\') and '.nexowire-upload-' not in b['targetPath'].lower() and b['stagePath']==b['targetPath']+'.nexowire-upload-'+b['id']+'.part' and integer(b['size']) and digest(b['sha256']) and (b['size']!=0 or b['sha256']==sha(b'')))
+
+def check_challenge(c,a,s):
+    need(exact(c,CH_FIELDS) and c['domain']==MUTATION and (c['authorityId'],c['storeId'])==(a,s) and c['jobState']=='ACTIVE' and c['outcome'] in ('APPLIED','NO_EFFECT') and all(uid(c[k]) for k in ('jobId','requestId','claimId','ownerAccountId')) and seq(c['ownerEpoch'],True) and all(digest(c[k]) for k in ('jobSha256','claimSha256','terminalHead','terminalSha256','claimLeaseHash','intentSha256','jobLeaseHash','nonce','operatorEvidenceSha256','directoryHead','frozenWitnessSha256')))
+    head(c['head']);devices=c['devices'];need(isinstance(devices,list) and len(devices)==2 and all(uid(d) for d in devices) and devices[0]!=devices[1]);b=c['binding'];check_binding(b,devices);need(b['id']==c['jobId'])
+    p=c['intent'];need(exact(p,'kind requestId epoch offset length sha256 dispatched') and p['kind'] in ('write','publish') and p['requestId']==c['requestId'] and p['dispatched'] is True and all(integer(v) for v in (p['epoch'],p['offset'],p['length'],c['claimEpoch'],c['jobEpoch'],c['confirmedOffset'])) and 1<=c['claimEpoch']<=c['jobEpoch'] and p['epoch']==c['claimEpoch'] and (c['claimEpoch']!=c['jobEpoch'] or c['claimLeaseHash']==c['jobLeaseHash']) and p['offset']==c['confirmedOffset'] and p['offset']<=b['size'] and p['length']<=min(65536,b['size']-p['offset']) and digest(p['sha256']) and type(c['stageCreated']) is bool and (p['offset']==0 or c['stageCreated']))
+    if p['kind']=='publish':need(p['offset']==b['size'] and p['length']==0 and p['sha256']==b['sha256'] and c['stageCreated'] and c['claimEpoch']==c['jobEpoch'])
+    elif p['length']==0:need(b['size']==0 and p['offset']==0 and not c['stageCreated'] and p['sha256']==b['sha256'])
+    return c
+
+def validate_original(job,claim,ch,terminal):
+    j=raw_object(job);c=raw_object(claim);b=ch['binding'];p=ch['intent'];a=ch['authorityId'];s=ch['storeId']
+    need(exact(j,'id authority_id owner_id project_id source_device_id target_device_id target_path_key binding epoch lease_hash confirmed_offset stage_created pending_id state final_receipt final_commit') and exact(c,'request_id job_id claim_id epoch lease_hash intent_hash intent state legacy_terminal'))
+    need(all(integer(j[k]) for k in ('epoch','confirmed_offset')) and integer(c['epoch']) and canonical(j['binding'])==canonical(b) and canonical(c['intent'])==canonical(p))
+    need(sha(job.encode('ascii'))==ch['jobSha256'] and sha(claim.encode('ascii'))==ch['claimSha256'] and j['id']==b['id'] and j['authority_id']==a and j['owner_id']==b['ownerId'] and j['project_id']==b['projectId'] and [j['source_device_id'],j['target_device_id']]==ch['devices'] and j['target_path_key']==b['targetPath'].lower() and j['binding']==b and j['epoch']==ch['jobEpoch'] and j['lease_hash']==ch['jobLeaseHash'] and j['confirmed_offset']==ch['confirmedOffset'] and type(j['stage_created']) is bool and j['stage_created']==ch['stageCreated'] and j['pending_id']==ch['requestId'] and j['state']=='ACTIVE' and j['final_receipt'] is None and j['final_commit'] is None)
+    need(c['request_id']==ch['requestId'] and c['job_id']==j['id'] and c['claim_id']==ch['claimId'] and c['epoch']==ch['claimEpoch'] and c['lease_hash']==ch['claimLeaseHash'] and c['intent_hash']==ch['intentSha256'] and c['intent']==p and c['state']==ch['outcome'] and c['legacy_terminal']==terminal)
+    ld,_,n=legacy_transition(terminal,a,s);need(terminal['kind']=='TRANSFER_CLAIM' and terminal['rowId']==ch['requestId'] and terminal['jobSha256']==ch['jobSha256'] and terminal['originalSha256']==sha(original_text(claim,terminal['originalState']).encode('ascii')) and terminal['outcome']==ch['outcome'] and ch['terminalHead']==n['hash'] and ch['terminalSha256']==ld and int(n['sequence'])<=int(ch['head']['sequence']))
+
+def outer(env,k,action,a,s,payload,historical=False):
+    v=signed(env,k);need(exact(v,'domain action authorityId storeId nonce requestSha256 issuedMs expiresMs result') and v['domain']==DOMAIN and v['action']==action and (v['authorityId'],v['storeId'])==(a,s) and digest(v['nonce']))
+    need(v['requestSha256']==dh({'domain':DOMAIN,'action':action,'authorityId':a,'storeId':s,'nonce':v['nonce'],'payload':payload}) and integer(v['issuedMs']) and integer(v['expiresMs']) and v['issuedMs']<=ms() and 0<v['expiresMs']-v['issuedMs']<=5000)
+    if not historical:need(ms()<v['expiresMs'])
+    return v
+
+def archived_commit(a,ch,plan,transfer_key):
+    need(exact(a,'request response') and exact(a['response'],'payload proof'));req=raw_object(a['request']);raw=a['response']['payload'];r=raw_object(raw);sig=unb64(a['response']['proof'],64);need(len(sig)==64);transfer_key.verify(sig,raw.encode('ascii'))
+    b=ch['binding'];p=ch['intent'];sc={k:b[k] for k in ('ownerId','projectId','sourceDeviceId','targetDeviceId')};dom='nexowire.large-transfer-authority.v1'
+    need(exact(req,'domain authorityId role scope action nonce args') and req['domain']==dom and req['authorityId']==ch['authorityId'] and req['role']=='hub' and req['scope']==sc and req['action'] in ('recover-commit','commit-recovered') and digest(req['nonce']))
+    need(exact(r,'domain authorityId nonce action requestSha256 result') and all(r[k]==req[k] for k in ('domain','authorityId','nonce','action')) and r['requestSha256']==sha(a['request'].encode('ascii')))
+    if req['action']=='recover-commit':need(req['args']=={'binding':b,'intent':p} and r['result']=={'receipt':plan['finalReceipt'],'commit':plan['finalCommit']})
+    else:need(req['args']=={'binding':b,'intent':p,'receipt':plan['finalReceipt']} and r['result']==plan['finalCommit'])
+
+def check_plan(ch,plan,native,after,archive,native_key,transfer_key):
+    b=ch['binding'];p=ch['intent'];need(exact(plan,'outcome offset stageCreated state finalReceipt finalCommit') and plan['outcome']==ch['outcome'] and integer(plan['offset']) and type(plan['stageCreated']) is bool)
+    if ch['outcome']=='NO_EFFECT':
+        need(plan=={'outcome':'NO_EFFECT','offset':ch['confirmedOffset'],'stageCreated':ch['stageCreated'],'state':'ACTIVE','finalReceipt':None,'finalCommit':None} and native is None and archive is None);return
+    if p['kind']=='write':need(plan=={'outcome':'APPLIED','offset':p['offset']+p['length'],'stageCreated':True,'state':'ACTIVE','finalReceipt':None,'finalCommit':None} and archive is None)
+    else:
+        r=plan['finalReceipt'];cm=plan['finalCommit'];need(plan['offset']==p['offset'] and plan['stageCreated'] is True and plan['state']=='COMPLETE' and exact(r,'jobId requestId epoch targetDeviceId targetPath size sha256 proof') and exact(cm,'jobId requestId epoch sha256 commitId') and uid(cm['commitId']))
+        need(r['jobId']==b['id'] and r['requestId']==p['requestId'] and r['epoch']==p['epoch'] and r['targetDeviceId']==b['targetDeviceId'] and r['targetPath']==b['targetPath'] and r['size']==b['size'] and r['sha256']==b['sha256'] and all(cm[k]==r[k] for k in ('jobId','requestId','epoch','sha256')))
+        native_key.verify(unb64(r['proof'],64),canonical(['nexowire.native-transfer.final.v1',*[b[k] for k in ('ownerId','projectId','sourceDeviceId','sourcePath','targetDeviceId','targetPath','stagePath','id','size','sha256')],*[r[k] for k in ('jobId','requestId','epoch','targetDeviceId','targetPath','size','sha256')]]));archived_commit(archive,ch,plan,transfer_key)
+    v=signed(native,native_key);need(v=={'domain':NATIVE,'authorityId':ch['authorityId'],'storeId':ch['storeId'],'jobId':b['id'],'requestId':p['requestId'],'claimId':ch['claimId'],'epoch':p['epoch'],'leaseHash':ch['claimLeaseHash'],'intentSha256':ch['intentSha256'],'offset':p['offset'],'length':p['length'],'sha256':p['sha256'],'plan':plan,'durableStateSha256':after})
+
+def fence_result(v,ch,writer,expiry,*,historical=False):
+    i=SIDES.index(writer);p=ch['intent'];need(exact(v,'challengeSha256 writer deviceId permanentlyFenced intentSha256 offset length sha256 beforeSha256 afterSha256 noWriteOrPublication planSha256 nativeReceiptSha256 archivedCommitSha256 evidence expiresMs') and v['challengeSha256']==dh(ch) and v['writer']==writer and v['deviceId']==ch['devices'][i] and v['permanentlyFenced'] is True and v['intentSha256']==ch['intentSha256'] and all(v[k]==p[k] for k in ('offset','length','sha256')) and all(digest(v[k]) and v[k]!='0'*64 for k in ('beforeSha256','afterSha256','planSha256','nativeReceiptSha256','archivedCommitSha256')) and v['noWriteOrPublication'] is (ch['outcome']=='NO_EFFECT') and (ch['outcome']!='NO_EFFECT' or v['beforeSha256']==v['afterSha256']) and integer(v['expiresMs']) and v['expiresMs']<=expiry)
+    if not historical:need(ms()<v['expiresMs'])
+    if i==0:need(v['evidence'] is None)
+    else:
+        e=v['evidence'];need(exact(e,'plan nativeReceipt archivedCommit') and all(dh(e[k])==v[k+'Sha256'] for k in ('plan','nativeReceipt','archivedCommit')))
+    return v
+
+class PendingJobService:
+    def __init__(self,c,j,adapter,durable=None,runtime=None):
+        self.c=c;self.j=j;self.adapter=adapter;self.durable=durable;self.runtime=runtime;self.actions=config_check(c);self.cfg=c['pendingJob'];self.keys={k:pub(self.cfg[k]['publicKeyPem'],self.cfg[k]['spkiSha256']) for k in KEYS};self.tenant=getattr(getattr(adapter,'upstream',adapter),'instance',{}).get('tenantId');need(uid(self.tenant))
+        self.read=PendingJobReadback(j,durable,self.keys['directoryKey']) if durable else None
+    def owner(self,ch,w,hold):
+        need(ch['authorityId']==self.j.a and ch['storeId']==self.j.s and all(ch[k]==hold.owner[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')) and w['owner']==hold.owner)
+    def mapping(self,hold,rr,ch):
+        v=signed(getattr(hold,'pending_job_mapping',None),self.keys['directoryKey']);exp={'domain':MAPPING,'decision':'EXACT_DEVICE_MAPPING_ONLY','tenantId':self.tenant,'authorityId':self.j.a,'storeId':self.j.s,'challengeSha256':dh(ch),'registrationSha256':rr['registrationSha256'],**hold.owner}
+        need(exact(v,' '.join([*exp,'devices','issuedMs','expiresMs'])) and all(v[k]==x for k,x in exp.items()));e=fresh(v,ms()+5000);maps=v['devices'];need(isinstance(maps,list) and len(maps)==2)
+        for m,d in zip(maps,ch['devices'],strict=True):need(exact(m,MAP_FIELDS) and m['deviceId']==d and all(m[k]==v[k] for k in ('tenantId','authorityId','storeId')) and all(uid(m[k]) for k in ('installationLineageId','installationId','enrollmentId')) and digest(m['registrationSha256']))
+        need(all(maps[0][k]!=maps[1][k] for k in ('deviceId','installationLineageId','installationId','enrollmentId')) and any(all(m[k]==rr[k] for k in ('deviceId','installationLineageId','installationId','enrollmentId','registrationSha256')) for m in maps))
+        if getattr(hold,'device_entries',None) is not None:
+            for m in maps:
+                record=hold.device_entries.get(m['deviceId']);need(record is not None and all(m[k]==record['runtimeRegistration'][k] for k in ('deviceId','installationLineageId','installationId','enrollmentId','registrationSha256')))
+        return e
+    def registration(self,old,hold):
+        if self.durable:return self.durable.directory(hold)
+        if getattr(hold,'selected_entry',None) is not None:
+            from multi_device import device_entry_record
+            _,_,rr=device_entry_record(hold.selected_entry);need(rr==hold.runtime_registration);return rr
+        r=old.get('registration');op=old.get('operatorDecision');need(isinstance(r,dict) and exact(op,'payload signature'));raw=unb64(op['payload'],16000);self.runtime.regkey.verify(unb64(op['signature'],64),REG.encode()+b'\0'+raw);need(parse(raw)==r and old['registrationSha256']==dh(r));rr=getattr(hold,'runtime_registration',None);validate_runtime_registration(rr,self.c['instanceScope'],hold.owner);need(rr['registrationSha256']==dh(r) and rr['directoryGeneration']==r['generation'] and all(rr[k]==r[k] for k in ('authorityId','storeId','deviceId','installationLineageId','ownerAccountId','ownerEpoch','directoryHead','directoryId','restoreEpoch','installationId','enrollmentId')));return rr
+    def clean(self,w):
+        validate_witness_state(w,self.j.a,self.j.s);need(w['state']=='FROZEN' and w['active'] is None and w.get('legacyPending') is None and not w.get('legacyUnknown') and not ordinary_pending(w) and not pending_unresolved(w) and (w['transition'] is None or w['head']==w['transition']['next']))
+    def dir_result(self,ch,rr,decision,expiry):
+        return {'decision':decision,'challengeSha256':dh(ch),**{k:rr[k] for k in REG_FIELDS},'devices':ch['devices'],'originalNativeSpkiSha256':self.cfg['originalNativeKey']['spkiSha256'],'originalTransferAuthoritySpkiSha256':self.cfg['originalTransferAuthorityKey']['spkiSha256'],'expiresMs':expiry}
+    def attested(self,hold,attr,key,action,q,result=None):
+        v=signed(getattr(hold,attr,None),self.keys[key]);exp={'domain':ATTEST,'action':action,'tenantId':self.tenant,'requestSha256':dh(q),'nonce':q['nonce']};need(exact(v,' '.join([*exp,'result','issuedMs','expiresMs'])) and all(v[k]==x for k,x in exp.items()));expiry=fresh(v,ms()+5000)
+        if result is not None:need(v['result']==result)
+        return v['result'],expiry
+    def proofs(self,p,t,rr,hold,historical=False):
+        ch=p['challenge'];a,s=self.j.a,self.j.s;check_challenge(ch,a,s);bundle=p['proofs'];need(exact(bundle,'terminal directory source target'));op=p['operatorEvidence'];need(32<=len(unb64(op,8192)) and sha(unb64(op,8192))==ch['operatorEvidenceSha256']);d,prev,nxt=ptransition(t,a,s)
+        e=outer(bundle['terminal'],self.keys['witnessKey'],'READ_PENDING_TERMINAL_CLAIM',a,s,{'challenge':ch},historical);terminal=e['result'];need(exact(terminal,'challengeSha256 currentHead terminal receipt') and terminal['challengeSha256']==dh(ch) and terminal['currentHead']==ch['head']);lt=terminal['terminal'];ld,_,ln=legacy_transition(lt,a,s);need(terminal['receipt']=={'state':'FROZEN_APPENDED','transitionSha256':ld,'head':ln});validate_original(p['originalJob'],p['originalClaim'],ch,lt)
+        de=outer(bundle['directory'],self.keys['directoryKey'],'VERIFY_PENDING_JOB_MUTATION',a,s,{'challenge':ch,'operatorEvidence':op},historical);dr=de['result'];need(integer(dr.get('expiresMs')) and de['issuedMs']<dr['expiresMs']<=de['expiresMs']);need(dr==self.dir_result(ch,rr,'PENDING_JOB_MUTATION_ONLY',dr['expiresMs']));expiry=min(e['expiresMs'],dr['expiresMs']);issued=max(e['issuedMs'],de['issuedMs']);facts=[]
+        for writer,name,k in zip(SIDES,('source','target'),('sourceKey','targetKey'),strict=True):
+            o=outer(bundle[name],self.keys[k],'READ_PENDING_JOB_FENCE',a,s,{'challenge':ch,'writer':writer,'deviceId':ch['devices'][SIDES.index(writer)]},historical);f=fence_result(o['result'],ch,writer,o['expiresMs'],historical=historical);need(o['issuedMs']<f['expiresMs']);issued=max(issued,o['issuedMs']);expiry=min(expiry,f['expiresMs']);facts.append(f)
+        need(issued<expiry and all(facts[0][k]==facts[1][k] for k in ('beforeSha256','afterSha256','planSha256','nativeReceiptSha256','archivedCommitSha256')));ev=facts[1]['evidence'];check_plan(ch,ev['plan'],ev['nativeReceipt'],facts[1]['afterSha256'],ev['archivedCommit'],self.keys['originalNativeKey'],self.keys['originalTransferAuthorityKey']);
+        expected={k:ch[k] for k in ('authorityId','storeId','jobId','requestId','jobSha256','claimSha256','terminalHead','ownerAccountId','ownerEpoch','directoryHead','frozenWitnessSha256')};expected.update(planSha256=dh(ev['plan']),previousSequence=ch['head']['sequence'],previousHash=ch['head']['hash'],evidenceSha256=dh(bundle),nextHash=nxt['hash']);need(t==expected and prev==ch['head']);return lt,expiry
+    def receipt(self,t,state):
+        d,p,n=ptransition(t,self.j.a,self.j.s);return {'state':state,'transitionSha256':d,'head':p if state=='FROZEN_PENDING' else n}
+    def snapshot(self,w):return {'authorityId':self.j.a,'storeId':self.j.s,'head':w['head'],'state':'FROZEN',**w['owner'],'frozenWitnessSha256':w['transitionSha256'],'expiresMs':ms()+1500}
+    def revalidate(self,hold,q,p):
+        v=signed(getattr(hold,'pending_job_revalidation',None),self.keys['consentKey']);exp={'domain':REVALIDATE,'tenantId':self.tenant,'action':q['action'],'requestSha256':dh(q),'nonce':q['nonce'],'transitionSha256':ptransition(p['transition'],self.j.a,self.j.s)[0],'proofsSha256':dh(p['proofs']),'decision':'PERMANENT_FENCES_AND_CURRENT_CONSENT_REVALIDATED'};need(exact(v,' '.join([*exp,'issuedMs','expiresMs'])) and all(v[k]==z for k,z in exp.items()));return fresh(v,ms()+5000)
+    def run(self,q,path,principal,finalize):
+        need(exact(q,'domain action authorityId storeId nonce payload') and q['domain']==DOMAIN and q['action'] in self.actions);act=q['action'];p=q['payload'];a,s=self.j.a,self.j.s
+        if act in READ_ACTIONS:return self.read.run(q,path,principal,finalize)
+        if act in DIR_ACTIONS:need(path=='/v1/lifecycle/owner-directory' and exact(p,'challenge operatorEvidence'))
+        elif act in WRITER_ACTIONS:need(path=='/v1/lifecycle/writer-evidence' and exact(p,'challenge writer deviceId'))
+        else:
+            need(path=='/v1/lifecycle/transition' and exact(p,{'PREPARE_FROZEN_PENDING_JOB':'transition challenge proofs originalJob originalClaim operatorEvidence','APPEND_FROZEN_PENDING_JOB':'transition','FREEZE_PENDING_JOB_UNKNOWN':'transition','READ_FROZEN_PENDING_JOB_HISTORY':'jobId requestId local operatorEvidence'}[act]))
+        reply_expiry=None;live=None
+        def operation(old,hold):
+            nonlocal reply_expiry
+            rr=self.registration(old,hold);w=old if self.durable else peer_journal(hold,a,s,'witness');validate_witness_state(w,a,s);need(w['state']=='FROZEN' and w['owner']==hold.owner and w['active'] is None and not ordinary_pending(w));existing=w.get('pendingJob')
+            if act in DIR_ACTIONS|WRITER_ACTIONS:
+                ch=p['challenge'];self.owner(ch,w,hold)
+                if act=='VERIFY_PENDING_JOB_RECONSTRUCTION':
+                    need(exact(ch,RECON_FIELDS) and ch['domain']==RECON and digest(ch['nonce']) and existing is not None and existing['status'] in ('APPENDED','UNKNOWN_APPENDED'));t=existing['transition'];d,prev,nxt=ptransition(t,a,s);need(ch['local'] in (prev,nxt) and w['head']==nxt and ch['transitionSha256']==d and ch['jobId']==t['jobId'] and ch['requestId']==t['requestId'] and ch['devices']==existing['challenge']['devices']);need(32<=len(unb64(p['operatorEvidence'],8192)))
+                else:
+                    self.clean(w);check_challenge(ch,a,s);need(ch['head']==w['head'] and ch['frozenWitnessSha256']==w['transitionSha256'])
+                mapping_exp=self.mapping(hold,rr,ch)
+                if act in DIR_ACTIONS:
+                    if act=='VERIFY_PENDING_JOB_MUTATION':need(32<=len(unb64(p['operatorEvidence'],8192)) and sha(unb64(p['operatorEvidence'],8192))==ch['operatorEvidenceSha256'])
+                    v,ex=self.attested(hold,'pending_job_consent','consentKey',act,q);decision='PENDING_JOB_MUTATION_ONLY' if act=='VERIFY_PENDING_JOB_MUTATION' else 'PENDING_JOB_RECONSTRUCTION_ONLY';need(integer(v.get('expiresMs')) and v==self.dir_result(ch,rr,decision,v['expiresMs']) and ms()<v['expiresMs']<=ex);return None,{**v,'expiresMs':min(v['expiresMs'],ex,mapping_exp,ms()+1500)}
+                writer=p['writer'];need(writer==self.runtime.cfg['writer'] and writer in SIDES and p['deviceId']==ch['devices'][SIDES.index(writer)]);v,ex=self.attested(hold,'pending_job_fence','sourceEvidenceKey' if writer==SIDES[0] else 'targetEvidenceKey',act,q);fence_result(v,ch,writer,ex)
+                # SOURCE attests all original artifacts, but returns digests only.
+                full=getattr(hold,'pending_job_original_artifacts',None);need(exact(full,'plan nativeReceipt archivedCommit') and all(dh(full[k])==v[k+'Sha256'] for k in full));check_plan(ch,full['plan'],full['nativeReceipt'],v['afterSha256'],full['archivedCommit'],self.keys['originalNativeKey'],self.keys['originalTransferAuthorityKey']);return None,{**v,'expiresMs':min(v['expiresMs'],ex,mapping_exp,ms()+1500)}
+            if act=='PREPARE_FROZEN_PENDING_JOB':
+                self.clean(w);ch=p['challenge'];check_challenge(ch,a,s);self.owner(ch,w,hold);need(ch['head']==w['head'] and ch['frozenWitnessSha256']==w['transitionSha256']);t=p['transition'];ld,e=self.proofs(p,t,rr,hold);need(ancestor(self.j,w,ch,getattr(hold,'device_entries',None) is not None)==ld)
+                with contextlib.closing(self.j.connect()) as db:
+                    for (raw,) in db.execute('SELECT state FROM journal'):
+                        oldp=parse(raw).get('pendingJob')
+                        if oldp:need(oldp['transition']['jobId']!=t['jobId'] or oldp['transition']['requestId']!=t['requestId'])
+                expiry=min(e,self.mapping(hold,rr,ch),self.revalidate(hold,q,p));need(ms()<expiry);new={k:p[k] for k in ('transition','challenge','proofs','originalJob','originalClaim')};need(live is not None and digest(live.binding));new.update(status='PENDING',expiresMs=expiry,custodyBinding=live.binding);reply_expiry=expiry;return {**old,'pendingJob':new},self.receipt(t,'FROZEN_PENDING')
+            if act=='READ_FROZEN_PENDING_JOB_HISTORY':
+                need(existing is not None and existing['status'] in ('APPENDED','UNKNOWN_APPENDED') and uid(p['jobId']) and uid(p['requestId']) and 32<=len(unb64(p['operatorEvidence'],8192)));t=existing['transition'];d,prev,nxt=ptransition(t,a,s);need(w['head']==nxt and w['transitionSha256']==d and p['local'] in (prev,nxt) and (p['jobId'],p['requestId'])==(t['jobId'],t['requestId']));v,ex=self.attested(hold,'pending_job_history_access','consentKey',act,q);need(v=={'decision':'EXACT_HISTORY_STATUS_ONLY','transitionSha256':d,'local':p['local']} and ms()<ex);reply_expiry=min(ex,ms()+1500);return None,{'snapshot':{**self.snapshot(w),'expiresMs':reply_expiry},'transition':t,'receipt':self.receipt(t,'FROZEN_APPENDED'),**{k:existing[k] for k in ('originalJob','originalClaim','challenge','proofs')}}
+            t=p['transition'];d,prev,nxt=ptransition(t,a,s);need(existing is not None and existing['transition']==t)
+            if act=='APPEND_FROZEN_PENDING_JOB':
+                need(live is not None and existing.get('custodyBinding')==live.binding and existing['status']=='PENDING' and w['head']==prev and w['transitionSha256']==t['frozenWitnessSha256'] and all(t[k]==hold.owner[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')) and ms()<existing['expiresMs']);expiry=min(existing['expiresMs'],self.mapping(hold,rr,existing['challenge']),self.revalidate(hold,q,existing));need(ms()<expiry);reply_expiry=expiry;return {**old,'pendingJob':{**existing,'status':'APPENDED','expiresMs':expiry},'head':nxt,'transitionSha256':d,'transition':None,'legacyHistory':None},self.receipt(t,'FROZEN_APPENDED')
+            need(existing['status'] in ('PENDING','APPENDED','UNKNOWN_PENDING','UNKNOWN_APPENDED'));status='UNKNOWN_PENDING' if w['head']==prev else 'UNKNOWN_APPENDED';need(w['head'] in (prev,nxt));return {**old,'pendingJob':{**existing,'status':status}},{'state':'FROZEN_UNKNOWN','transitionSha256':d,'head':w['head']}
+        def check_live(stage):
+            need(live is not None);live.check(stage)
+            # A fresh PG observation must not extend the original proof window.
+            # Recheck AFTER the independent I/O and before any durable step.
+            if reply_expiry is not None:need(ms()<reply_expiry)
+        def finish(r):
+            if live is not None:check_live('AFTER_CONFIRM')
+            if isinstance(r,dict) and 'expiresMs' in r:need(ms()<r['expiresMs'])
+            if reply_expiry is not None:need(ms()<reply_expiry)
+            out=finalize(r)
+            if live is not None:check_live('AFTER_RESPONSE_SIGN')
+            if reply_expiry is not None:need(ms()<reply_expiry)
+            if isinstance(r,dict) and 'expiresMs' in r:need(ms()<r['expiresMs'])
+            return out
+        if act not in MUTATIONS:
+            # Exact attempted FREEZE is deliberately possible after PG custody loss.
+            return self.j.change(act,q,principal,self.adapter,operation,finish)
+        need('liveObserverKey' in self.cfg and callable(getattr(self.adapter,'pending_job_boundary',None)))
+        t=p['transition'];td,_,_=ptransition(t,a,s);k=self.cfg['liveObserverKey'];key=pub(k['publicKeyPem'],k['spkiSha256'])
+        with self.adapter.pending_job_boundary(q,principal) as observer:
+            live=PendingLiveGuard(observer,key,self.tenant,q,principal,td);check_live('BEFORE_JOURNAL')
+            result=self.j.change(act,q,principal,self.adapter,operation,finish,live_guard=check_live)
+            check_live('AFTER_RELEASE');need(reply_expiry is not None);return result
+
+===== FILE provider.py | bytes=35575 | SHA256=bf7310e1690238bda260b1728297218646364287e83ee98038d92231d3400d20 =====
+"""Detached V3 witness storage and authenticated service component.
+No effect ACK, native operation, grant issuer, or default trust provider.
+"""
+import base64, binascii, contextlib, hashlib, json, re, sqlite3, time
+from pathlib import Path
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519, ec
+
+CANONICAL='5d03f105b5a67960f3a7d3468cf03a1fe061c7c2'
+AI02='5bee84db121bc6ec1fa16a859d2d1429e7cf2700'
+MAX=32768
+READ='nexowire.lifecycle.witness.readback.v1'
+MUT='nexowire.lifecycle.witness.transition.v1'
+LEG='nexowire.lifecycle.legacy-terminal.provider.v1'
+REG='nexowire.owner-directory.registration.operator.v1'
+UUID=re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+HEX=re.compile(r'[0-9a-f]{64}')
+ZERO='00000000-0000-0000-0000-000000000000'
+class Denied(Exception): pass
+def need(x):
+    if not x: raise Denied('PROVIDER_DENIED')
+def uid(x): return isinstance(x,str) and bool(UUID.fullmatch(x)) and x!=ZERO
+def digest(x): return isinstance(x,str) and bool(HEX.fullmatch(x))
+def seq(x,positive=False): return isinstance(x,str) and bool(re.fullmatch(r'0|[1-9][0-9]{0,18}',x)) and int(x)<=9223372036854775807 and (not positive or x!='0')
+def ms(): return time.time_ns()//1000000
+def integer(x): return type(x) is int and 0<=x<=9007199254740991
+def exact(x,keys): return isinstance(x,dict) and set(x)==set(keys.split())
+def canonical(x):
+    # V3 wire fields are ASCII; reject floats and non-ASCII rather than
+    # silently produce bytes different from JSON.stringify / UTF-16 sorting.
+    def check(v):
+        if isinstance(v,str): need(v.isascii() and all(32<=ord(c)<=126 or c in '\n\r\t' for c in v))
+        elif isinstance(v,dict):
+            for k,z in v.items(): check(k);check(z)
+        elif isinstance(v,list):
+            for z in v: check(z)
+        else: need(v is None or type(v) is bool or integer(v))
+    check(x)
+    return json.dumps(x,ensure_ascii=True,sort_keys=True,separators=(',',':'),allow_nan=False).encode('ascii')
+def sha(x): return hashlib.sha256(x).hexdigest()
+def dh(x): return sha(canonical(x))
+def parse(raw):
+    need(isinstance(raw,bytes) and len(raw)<=MAX)
+    try:obj=json.loads(raw)
+    except (ValueError,UnicodeError):raise Denied('CANONICAL_JSON_DENIED') from None
+    need(canonical(obj)==raw);return obj
+
+def b64(x): return base64.urlsafe_b64encode(x).decode().rstrip('=')
+def unb64(x,limit=MAX):
+    need(isinstance(x,str) and bool(re.fullmatch(r'[A-Za-z0-9_-]+',x)))
+    try:v=base64.urlsafe_b64decode(x+'='*((-len(x))%4))
+    except (ValueError,binascii.Error):raise Denied('BASE64_DENIED') from None
+    need(len(v)<=limit and b64(v)==x);return v
+
+def pub(pem,pin,kind='ed25519'):
+    need(isinstance(pem,str) and bool(re.fullmatch(r'-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*',pem)) and digest(pin))
+    k=serialization.load_pem_public_key(pem.encode())
+    need(isinstance(k,ed25519.Ed25519PublicKey) if kind=='ed25519' else isinstance(k,ec.EllipticCurvePublicKey) and isinstance(k.curve,ec.SECP256R1))
+    need(sha(k.public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo))==pin)
+    return k
+
+def head(v):
+    need(exact(v,'sequence hash') and seq(v['sequence']) and digest(v['hash']));return v
+
+def identity(v):
+    need(exact(v,'ownerAccountId ownerEpoch directoryHead') and uid(v['ownerAccountId']) and seq(v['ownerEpoch'],True) and digest(v['directoryHead']));return v
+
+def operator(t):
+    x=t['scope'] if t['kind']=='CONSUME' else t['operator']
+    return {k:x[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')}
+
+def transition(t,a,s):
+    need(isinstance(t,dict) and t.get('kind') in ('CONSUME','TERMINAL'))
+    kind=t['kind'];need(exact(t,'kind scope leaseId previous next'+(' originalConsume terminal operator' if kind=='TERMINAL' else '')))
+    v=t['scope'];need(exact(v,'authorityId storeId ownerAccountId ownerEpoch directoryHead deviceId installationLineageId resourceId bootId sessionEpoch generation purpose transactionSha256 authorizationId attemptId requestId challenge requestSha256 bindingSha256 envelopeSha256 signerSpkiSha256 deadlineMs'))
+    need(v['authorityId']==a and v['storeId']==s and uid(t['leaseId']))
+    for k in ('ownerAccountId','deviceId','installationLineageId','resourceId','bootId','sessionEpoch','authorizationId','attemptId','requestId'): need(uid(v[k]))
+    for k in ('directoryHead','transactionSha256','challenge','requestSha256','bindingSha256','envelopeSha256','signerSpkiSha256'): need(digest(v[k]))
+    need(seq(v['ownerEpoch'],True) and seq(v['generation'],True) and integer(v['deadlineMs']) and v['purpose'] in ('rollback','coordinated-uninstall'))
+    prev=head(t['previous']);nxt=head(t['next']);need(int(nxt['sequence'])==int(prev['sequence'])+1)
+    body=[kind,v,t['leaseId']]
+    if kind=='TERMINAL':
+        orig=head(t['originalConsume']);term=t['terminal'];identity(t['operator'])
+        need(int(orig['sequence'])<=int(prev['sequence']) and exact(term,'outcome evidenceSha256') and term['outcome'] in ('APPLIED','NO_EFFECT') and digest(term['evidenceSha256']))
+        body += [orig,term,t['operator']]
+    need(nxt['hash']==dh(['nexowire.lifecycle.transition.v1',prev['sequence'],prev['hash'],nxt['sequence'],body]))
+    return dh(['nexowire.lifecycle.pending.v1',t])
+
+SCHEMA='''CREATE TABLE journal(seq INTEGER PRIMARY KEY, previous TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, state BLOB NOT NULL) STRICT;
+CREATE TRIGGER journal_no_update BEFORE UPDATE ON journal BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER journal_no_delete BEFORE DELETE ON journal BEGIN SELECT RAISE(ABORT,'immutable'); END;'''
+class Journal:
+    """Single durable witness journal OR directory journal, never the PG recovery ledger.
+    No auto-init, no reset, no deletion. External checkpoint/custody required on every service operation.
+    """
+    def __init__(self,path,role,a,s):
+        need(role in ('witness','directory') and uid(a) and uid(s));self.path=Path(path).resolve();self.role=role;self.a=a;self.s=s
+    def connect(self):
+        need(self.path.is_file());db=sqlite3.connect(self.path.as_uri()+'?mode=rw',uri=True,timeout=1,isolation_level=None)
+        try:
+            need(db.execute('PRAGMA journal_mode').fetchone()[0]=='wal');db.execute('PRAGMA synchronous=FULL');need(db.execute('PRAGMA synchronous').fetchone()[0]==2)
+            db.execute('PRAGMA busy_timeout=1000');db.execute('PRAGMA trusted_schema=OFF');return db
+        except BaseException: db.close();raise
+    def initialize(self,state):
+        # Protected operator bootstrap only, called after independent gate accepts
+        # existing genesis / migration. Never invoked from HTTP or startup.
+        need(not self.path.exists() and self.path.parent.is_dir())
+        import os
+        fd=os.open(self.path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600);os.close(fd)
+        db=sqlite3.connect(self.path,isolation_level=None)
+        try:
+            need(db.execute('PRAGMA journal_mode=WAL').fetchone()[0]=='wal');db.execute('PRAGMA synchronous=FULL');db.executescript(SCHEMA)
+            db.execute('BEGIN IMMEDIATE');self.write(db,None,state);db.execute('COMMIT')
+        finally: db.close()
+    def latest(self,db):
+        # Verify whole chain on every operation (bounded small service; no pruning).
+        # Detect accidental corruption, NOT restoration of an entire valid prefix.
+        last=None
+        for n,prev,h,raw in db.execute('SELECT seq,previous,digest,state FROM journal ORDER BY seq'):
+            need(n==(1 if last is None else last[0]+1) and prev==('0'*64 if last is None else last[1]))
+            need(h==dh(['nexowire.provider.journal.v1',self.role,self.a,self.s,str(n),prev,sha(raw)]));last=(n,h,parse(raw))
+        need(last is not None);return last
+    def write(self,db,last,state):
+        n=1 if last is None else last[0]+1;prev='0'*64 if last is None else last[1];raw=canonical(state);need(len(raw)<=MAX)
+        h=dh(['nexowire.provider.journal.v1',self.role,self.a,self.s,str(n),prev,sha(raw)])
+        db.execute('INSERT INTO journal VALUES (?,?,?,?)',(n,prev,h,raw));return n,h,state
+    def change(self,action,request,principal,gate,fn,finalize=None,live_guard=None):
+        """Gate must hold independent restore/current directory/authorization CAS across local commit.
+        Its acknowledge hook must durably confirm exact new journal checkpoint before response.
+        Never treat a failed or missing hook as authorization. No default gate.
+        """
+        need(request.get('authorityId')==self.a and request.get('storeId')==self.s and request.get('action')==action and digest(request.get('nonce')))
+        if action in ('ISSUE_COMMITTED_ACK','RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER','SETTLE_HISTORICAL_ORDINARY_WRITER','PREPARE_FROZEN_PENDING_JOB','APPEND_FROZEN_PENDING_JOB'):need(callable(live_guard));live_guard('BEFORE_LOCAL_LOCK')
+        with contextlib.closing(self.connect()) as db:
+            db.execute('BEGIN IMMEDIATE');last=self.latest(db)
+            try:
+                with gate.hold(self.role,self.a,self.s,action,principal,request,{'sequence':str(last[0]),'hash':last[1]},last[2]) as custody:
+                    need(custody is not None and callable(getattr(custody,'committed',None)) and callable(getattr(custody,'prepare',None)))
+                    if action in ('SETTLE_HISTORICAL_ORDINARY_WRITER','PREPARE_FROZEN_PENDING_JOB','APPEND_FROZEN_PENDING_JOB'):live_guard('AFTER_ACQUIRE')
+                    state,result=fn(last[2],custody)
+                    if self.role=='witness' and action=='PREPARE_PENDING' and request['transition']['kind']=='CONSUME':
+                        scope=request['transition']['scope']
+                        for (raw,) in db.execute('SELECT state FROM journal'):
+                            old=parse(raw);t=old.get('transition')
+                            if t and t['kind']=='CONSUME':
+                                prior=t['scope'];need(all(prior[k]!=scope[k] for k in ('transactionSha256','authorizationId','attemptId','requestId')) and t['leaseId']!=request['transition']['leaseId'])
+                    if action in ('RESERVE_ORDINARY_WRITER','ISSUE_COMMITTED_ACK'):
+                        # Existing immutable journal is the replay tombstone.
+                        for (raw,) in db.execute('SELECT state FROM journal'):
+                            prior=parse(raw)
+                            if action=='RESERVE_ORDINARY_WRITER':
+                                old=prior.get('ordinaryWriter');new=state['ordinaryWriter']
+                                if old is not None:
+                                    need(all(old['scope'][k]!=new['scope'][k] for k in ('operationId','operationNonce','intentSha256')))
+                            else:
+                                old=prior.get('ackIssuance');new=state['ackIssuance']
+                                if old is not None:need(old['consumeSha256']!=new['consumeSha256'])
+                    if action in ('RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER','SETTLE_HISTORICAL_ORDINARY_WRITER'):need(ms()<state['ordinaryWriter']['proofExpiresMs'])
+                    if action=='ISSUE_COMMITTED_ACK':need(ms()<state['ackIssuance']['expiresMs'])
+                    if action in ('PREPARE_FROZEN_PENDING_JOB','APPEND_FROZEN_PENDING_JOB'):need(ms()<state['pendingJob']['expiresMs'])
+                    if action=='REGISTER_DEVICE_SET':need(ms()<state['deviceSet']['expiresMs'])
+                    end=last if state is None else self.write(db,last,state)
+                    if state is not None:
+                        if live_guard is not None:live_guard('BEFORE_PREPARE')
+                        custody.prepare({'sequence':str(end[0]),'hash':end[1]})
+                        if action in ('PREPARE_PENDING','COMPARE_APPEND') and request['transition']['kind']=='CONSUME':need(ms()<request['transition']['scope']['deadlineMs'])
+                        if action in ('PREPARE_FROZEN_TERMINAL','APPEND_FROZEN_TERMINAL'):need(ms()<state['legacyProofExpiresMs'])
+                        if action=='REGISTER':need(ms()<state['registration']['expiresMs'])
+                        if action in ('RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER','SETTLE_HISTORICAL_ORDINARY_WRITER'):need(ms()<state['ordinaryWriter']['proofExpiresMs'])
+                        if action=='ISSUE_COMMITTED_ACK':need(ms()<state['ackIssuance']['expiresMs'])
+                        if action in ('PREPARE_FROZEN_PENDING_JOB','APPEND_FROZEN_PENDING_JOB'):need(ms()<state['pendingJob']['expiresMs'])
+                        if action=='REGISTER_DEVICE_SET':need(ms()<state['deviceSet']['expiresMs'])
+                    if live_guard is not None:live_guard('BEFORE_COMMIT')
+                    db.execute('COMMIT') # durable before any reply/signature
+                    if live_guard is not None:live_guard('BEFORE_CONFIRM')
+                    custody.committed({'sequence':str(end[0]),'hash':end[1]})
+                    # Keep the external hold until the exact response has been signed.
+                    # A failed/late signer leaves the committed record intact.
+                    return result if finalize is None else finalize(result)
+            except BaseException:
+                if db.in_transaction: db.execute('ROLLBACK')
+                raise
+
+def peer_journal(custody,a,s,role):
+    row=getattr(custody,role+'_journal_row',None)
+    need(exact(row,'sequence previous digest state') and seq(row['sequence'],True) and digest(row['previous']) and digest(row['digest']))
+    need(row['digest']==dh(['nexowire.provider.journal.v1',role,a,s,row['sequence'],row['previous'],sha(canonical(row['state']))]))
+    need(callable(getattr(custody,'verify_peer',None)))
+    custody.verify_peer({'sequence':row['sequence'],'hash':row['digest']});return row['state']
+
+def ordinary_pending(x):
+    return x.get('ordinaryWriter') is not None and x['ordinaryWriter']['status'] in ('PENDING','UNKNOWN')
+
+class Witness:
+    def __init__(self,j,legacy_keys=None): self.j=j;self.legacy_keys=legacy_keys
+    def snapshot(self,x,owner=None):
+        if x['state']=='UNANCHORED': owner={'ownerAccountId':None,'ownerEpoch':None,'directoryHead':(owner or x['owner'])['directoryHead']}
+        return {'authorityId':self.j.a,'storeId':self.j.s,'head':x['head'],'state':x['state'],'transitionSha256':x['transitionSha256'],**(owner or x['owner']),'issuedMs':ms(),'expiresMs':ms()+2000}
+    def run(self,q,principal,gate,finalize=None):
+        action=q['action'];a,s=self.j.a,self.j.s
+        if action=='READBACK': need(exact(q,'authorityId storeId action nonce domain') and q['domain']==READ)
+        elif action in ('PREPARE_PENDING','COMPARE_APPEND','FREEZE_UNKNOWN'):
+            need(exact(q,'authorityId storeId action nonce domain transition transitionSha256'+(' reason' if action=='FREEZE_UNKNOWN' else '')) and q['domain']==MUT)
+            t=q['transition'];d=transition(t,a,s);need(d==q['transitionSha256'])
+            if action=='FREEZE_UNKNOWN': need(isinstance(q['reason'],str) and bool(re.fullmatch(r'[A-Z][A-Z0-9_]{0,95}',q['reason'])))
+        elif action=='READ_FROZEN':
+            need(exact(q,'authorityId storeId action nonce domain local operatorEvidence') and q['domain']==MUT);head(q['local']);need(len(unb64(q['operatorEvidence'],8192))>=32)
+        else: raise Denied('PROVIDER_ACTION_UNAVAILABLE')
+        def operation(old,custody):
+            validate_witness_state(old,a,s)
+            # Current directory identity is supplied by the independently held
+            # gate, not copied from the Agent request. Freeze may use old identity.
+            own=identity(custody.owner) if action!='FREEZE_UNKNOWN' else old['owner']
+            x=dict(old)
+            if action=='READBACK': return None,{'snapshot':self.snapshot(old,own)}
+            need(not ordinary_pending(old) and old.get('pendingJob') is None)
+            if action=='READ_FROZEN':
+                t0=old['transition'];need(old.get('legacyPending') is None and old.get('legacyHistory') is None and old['state']=='FROZEN' and t0 is not None and old['head']==t0['next'] and q['local'] in (t0['previous'],t0['next']) and old['transitionSha256']==transition(t0,a,s));return None,{'snapshot':self.snapshot(old,own),'transition':t0}
+            if action!='FREEZE_UNKNOWN':
+                need(own==operator(t));need(t['kind']=='TERMINAL' or 0<t['scope']['deadlineMs']-ms()<=30000)
+                # A genuine gate must validate original authorization, exact
+                # native fence, generation and terminal evidence for THIS action.
+            if action=='PREPARE_PENDING':
+                need(old['state']=='COMMITTED' and old['head']==t['previous'])
+                active=old['active']
+                if t['kind']=='CONSUME': need(active is None)
+                else: need(active is not None and active['scope']==t['scope'] and active['leaseId']==t['leaseId'] and active['next']==t['originalConsume'])
+                x.update(state='PENDING',transition=t,transitionSha256=d,owner=own)
+            elif action=='COMPARE_APPEND':
+                need(old['state']=='PENDING' and old['transitionSha256']==d and old['transition']==t and old['head']==t['previous'])
+                x.update(state='COMMITTED',head=t['next'],owner=own,active=t if t['kind']=='CONSUME' else None)
+            else:
+                # No new unknown attempt manufactured from caller data. Lost
+                # prepare with no durable record is denied; client stays UNKNOWN.
+                need(old['transition']==t and old['transitionSha256']==d and old['head'] in (t['previous'],t['next']) and old['state'] in ('PENDING','COMMITTED','FROZEN'))
+                x.update(state='FROZEN')
+            return x,{'snapshot':self.snapshot(x)}
+        return self.j.change(action,q,principal,gate,operation,finalize)
+
+# Registration metadata only: no grant, challenge, consent, or V3 directory proof.
+# Operator-signed decision is required independently of TLS principal. This
+# additive registration endpoint is not a replacement for AI02 V3 proof routes.
+def registration(r,a,s,*,require_fresh=True):
+    need(exact(r,'authorityId storeId directoryId generation restoreEpoch directoryHead ownerAccountId ownerEpoch grantGeneration revokeEpoch deviceId installationId installationLineageId enrollmentId issuerPublicKeyPem issuerSpkiSha256 authenticatorPublicKeyPem authenticatorSpkiSha256 rpId credentialId windowsUserSid previousRegistrationSha256 issuedMs expiresMs'))
+    need(r['authorityId']==a and r['storeId']==s)
+    for k in ('directoryId','restoreEpoch','ownerAccountId','deviceId','installationId','installationLineageId','enrollmentId'):need(uid(r[k]))
+    need(seq(r['generation'],True) and int(r['generation'])<=9007199254740991 and seq(r['ownerEpoch'],True) and int(r['ownerEpoch'])<=9007199254740991 and digest(r['previousRegistrationSha256']) and digest(r['directoryHead']) and integer(r['grantGeneration']) and r['grantGeneration']>0 and integer(r['revokeEpoch']))
+    # PEM strings are encoded with literal LF; canonical JSON escapes them.
+    pub(r['issuerPublicKeyPem'],r['issuerSpkiSha256']);pub(r['authenticatorPublicKeyPem'],r['authenticatorSpkiSha256'],'ec')
+    need(r['issuerSpkiSha256']!=r['authenticatorSpkiSha256'] and isinstance(r['rpId'],str) and len(r['rpId'])<=253 and bool(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+',r['rpId'])) and bool(re.fullmatch(r'S-1-[0-9]+(?:-[0-9]+)+',r['windowsUserSid'])) and len(unb64(r['credentialId'],1024))>0)
+    need(integer(r['issuedMs']) and integer(r['expiresMs']) and r['issuedMs']<=ms() and 0<r['expiresMs']-r['issuedMs']<=30000)
+    if require_fresh:need(ms()<r['expiresMs'])
+    return r
+
+class Directory:
+    def __init__(self,j,registration_key): self.j=j;self.key=registration_key
+    def run(self,q,principal,gate,finalize=None):
+        a,s=self.j.a,self.j.s;action=q['action']
+        need(q['domain']==REG)
+        if action=='REGISTER':
+            need(exact(q,'authorityId storeId domain action nonce decision') and exact(q['decision'],'payload signature'))
+            raw=unb64(q['decision']['payload'],16000);sig=unb64(q['decision']['signature'],64)
+            self.key.verify(sig,REG.encode()+b'\0'+raw);r=registration(parse(raw),a,s)
+        elif action=='CURRENT_REGISTRATION': need(exact(q,'authorityId storeId domain action nonce'))
+        else:raise Denied('PROVIDER_ACTION_UNAVAILABLE')
+        def operation(old,custody):
+            if action=='CURRENT_REGISTRATION':
+                if getattr(custody,'selected_entry',None) is not None:
+                    from multi_device import device_entry_record
+                    selected_reg,op,rr=device_entry_record(custody.selected_entry);return None,{'registration':selected_reg,'registrationSha256':rr['registrationSha256'],'operatorDecision':op,'authorityGranted':False}
+                need(old['registration'] is not None);return None,{'registration':old['registration'],'registrationSha256':old['registrationSha256'],'operatorDecision':old['operatorDecision'],'authorityGranted':False}
+            # The external adapter holds the same authority/store as the
+            # witness. Actual peer row is required for rotation on this path.
+            if callable(getattr(custody,'verify_peer',None)):
+                peer=peer_journal(custody,a,s,'witness');validate_witness_state(peer,a,s)
+                need(peer['state'] in ('COMMITTED','UNANCHORED') and peer['active'] is None and not ordinary_pending(peer))
+            prior=old['registration'];need(r['previousRegistrationSha256']==old['registrationSha256'])
+            need(int(r['generation'])==(1 if prior is None else int(prior['generation'])+1))
+            if prior is not None:
+                need(r['directoryId']==prior['directoryId'] and r['deviceId']==prior['deviceId'] and r['installationLineageId']==prior['installationLineageId'] and int(r['ownerEpoch'])>=int(prior['ownerEpoch']))
+                changed=any(r[k]!=prior[k] for k in ('ownerAccountId','installationId','enrollmentId','issuerSpkiSha256','authenticatorSpkiSha256','credentialId','rpId','windowsUserSid','restoreEpoch'))
+                need(r['directoryHead']!=prior['directoryHead'])
+                if changed: need(int(r['ownerEpoch'])>int(prior['ownerEpoch']))
+                if r['ownerEpoch']==prior['ownerEpoch']:need(r['grantGeneration']>=prior['grantGeneration'] and r['revokeEpoch']>=prior['revokeEpoch'])
+            need(ms()<r['expiresMs'])
+            new={**old,'registration':r,'registrationSha256':dh(r),'operatorDecision':q['decision']}
+            return new,{'registrationSha256':new['registrationSha256'],'generation':r['generation'],'authorityGranted':False}
+        return self.j.change(action,q,principal,gate,operation,finalize)
+
+# Same frozen witness journal and existing legacy terminal digest, never a
+# second authority. This storage layer does not verify native proof bundles;
+# the mandatory custody gate must perform the independently authenticated
+# proof and atomic owner-directory checks before either commit.
+LEG_BOUND='authorityId storeId kind rowId originalSha256 jobSha256 originalState previousSequence previousHash'.split()
+LEG_TAIL='outcome evidenceSha256 ownerAccountId ownerEpoch directoryHead frozenWitnessSha256'.split()
+LEG_STATES={'HELPER_LEASE':('ACTIVE','COMMITTED'),'CORE_CLAIM':('RESERVED','COMMITTED'),'TRANSFER_CLAIM':('ACTIVE','UNKNOWN','SETTLED','SEALED')}
+def legacy_transition(t,a,s):
+    need(exact(t,' '.join(LEG_BOUND+['nextHash']+LEG_TAIL)))
+    need(t['authorityId']==a and t['storeId']==s and t['kind'] in LEG_STATES and t['originalState'] in LEG_STATES[t['kind']] and uid(t['rowId']) and uid(t['ownerAccountId']) and seq(t['ownerEpoch'],True) and seq(t['previousSequence']))
+    for k in ('originalSha256','jobSha256','previousHash','nextHash','evidenceSha256','directoryHead','frozenWitnessSha256'):need(digest(t[k]))
+    need(t['outcome'] in ('APPLIED','NO_EFFECT') and not(t['kind']=='TRANSFER_CLAIM' and t['originalState']=='ACTIVE' and t['outcome']=='NO_EFFECT') and (t['kind']=='TRANSFER_CLAIM' or t['jobSha256']=='0'*64))
+    n=str(int(t['previousSequence'])+1);need(seq(n))
+    prev={'sequence':t['previousSequence'],'hash':t['previousHash']};nxt={'sequence':n,'hash':t['nextHash']}
+    need(t['nextHash']==sha('|'.join(['nexowire.lifecycle.legacy-terminal.v1']+[t[k] for k in LEG_BOUND]+[n]+[t[k] for k in LEG_TAIL]).encode('ascii')))
+    return dh(['nexowire.lifecycle.legacy-terminal.pending.v1',t]),prev,nxt
+
+def legacy_run(w,q,principal,gate,finalize=None):
+    a,s=w.j.a,w.j.s;action=q['action'];p=q['payload']
+    need(exact(q,'domain action authorityId storeId nonce payload') and q['domain']==LEG)
+    actions={'READ_FROZEN_TERMINAL_STATE':'','PREPARE_FROZEN_TERMINAL':'transition challenge proofs operatorEvidence','APPEND_FROZEN_TERMINAL':'transition','FREEZE_TERMINAL_UNKNOWN':'transition','READ_FROZEN_TERMINAL_COMMIT':'transition','READ_FROZEN_TERMINAL_HISTORY':'local kind rowId operatorEvidence'}
+    need(action in actions and exact(p,actions[action]))
+    if 'transition' in p: t=p['transition'];d,prev,nxt=legacy_transition(t,a,s)
+    if 'operatorEvidence' in p:need(len(unb64(p['operatorEvidence'],8192))>=32)
+    if action=='PREPARE_FROZEN_TERMINAL': validate_legacy_challenge(p,t,prev)
+    if action=='READ_FROZEN_TERMINAL_HISTORY':head(p['local']);need(p['kind'] in LEG_STATES and uid(p['rowId']))
+    def operation(old,custody):
+        validate_witness_state(old,a,s);need(old['state']=='FROZEN' and old.get('pendingJob') is None);x=dict(old);lp=old.get('legacyPending');lh=old.get('legacyHistory');unknown=old.get('legacyUnknown',False)
+        own=old['owner'] if action=='FREEZE_TERMINAL_UNKNOWN' else identity(custody.owner)
+        def clean():
+            need(lp is None and not unknown and (old['transition'] is None or old['head']==old['transition']['next']))
+        def snap():return {'authorityId':a,'storeId':s,'head':old['head'],'state':'FROZEN',**own,'frozenWitnessSha256':old['transitionSha256'],'expiresMs':ms()+1500}
+        def receipt(z,state,h):return {'state':state,'transitionSha256':z,'head':h}
+        if action=='READ_FROZEN_TERMINAL_STATE':clean();return None,snap()
+        if action=='PREPARE_FROZEN_TERMINAL':
+            clean();need(old['head']==prev and old['transitionSha256']==t['frozenWitnessSha256'] and own=={k:t[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')})
+            expiry=verify_legacy_proofs(p,t,w.legacy_keys,getattr(custody,'directory_registration',None))
+            # Actual gate verifies mutation-only consent and exact permanent
+            # original fences, and must retain proof validity through append.
+            x.update(legacyPending=t,legacyUnknown=False,owner=own,legacyProofSha256=dh(p['proofs']),legacyProofExpiresMs=expiry)
+            if getattr(custody,'selected_entry',None) is not None:x['legacyDeviceBindings']=p['challenge']['devices']
+            return x,receipt(d,'FROZEN_PENDING',prev)
+        if action=='APPEND_FROZEN_TERMINAL':
+            need(lp==t and not unknown and old.get('legacyProofSha256')==t['evidenceSha256'] and integer(old.get('legacyProofExpiresMs')) and ms()<old['legacyProofExpiresMs'] and old['head']==prev and own=={k:t[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')})
+            x.update(legacyPending=None,legacyHistory=t,legacyUnknown=False,head=nxt,transitionSha256=d,transition=None,owner=own)
+            return x,receipt(d,'FROZEN_APPENDED',nxt)
+        if action=='FREEZE_TERMINAL_UNKNOWN':
+            need((lp==t and old['head']==prev) or (lh==t and old['head']==nxt and old['transitionSha256']==d))
+            x.update(legacyUnknown=True);return x,receipt(d,'FROZEN_UNKNOWN',old['head'])
+        if action=='READ_FROZEN_TERMINAL_COMMIT':
+            need(lp is None and lh==t and old['head']==nxt and old['transitionSha256']==d);return None,receipt(d,'FROZEN_APPENDED',nxt)
+        need(lp is None and lh is not None);ld,lprev,lnext=legacy_transition(lh,a,s)
+        need(old['head']==lnext and old['transitionSha256']==ld and p['local'] in (lprev,lnext) and p['kind']==lh['kind'] and p['rowId']==lh['rowId'])
+        return None,{'snapshot':snap(),'transition':lh,'receipt':receipt(ld,'FROZEN_APPENDED',lnext)}
+    return w.j.change(action,q,principal,gate,operation,finalize)
+
+def validate_witness_state(x,a,s):
+    need(isinstance(x,dict) and set(x).issubset({'state','head','transitionSha256','transition','owner','active','legacyPending','legacyHistory','legacyUnknown','legacyProofSha256','legacyProofExpiresMs','ordinaryWriter','ackIssuance','pendingJob','legacyDeviceBindings'}) and {'state','head','transitionSha256','transition','owner','active'}.issubset(x))
+    identity(x['owner']);need(x['state'] in ('UNANCHORED','COMMITTED','PENDING','FROZEN'))
+    if x['state']=='UNANCHORED':need(x['head'] is None and x['transitionSha256'] is None and x['transition'] is None and x['active'] is None)
+    else:head(x['head']);need(digest(x['transitionSha256']))
+    if x['transition'] is not None:
+        t=x['transition'];need(transition(t,a,s)==x['transitionSha256'] and x['head'] in (t['previous'],t['next']))
+        if x['state']=='PENDING':need(x['head']==t['previous'])
+        if x['state']=='COMMITTED':need(x['head']==t['next'])
+    if x['active'] is not None:need(x['active']['kind']=='CONSUME');transition(x['active'],a,s)
+    for key in ('legacyPending','legacyHistory'):
+        if x.get(key) is not None:need(x['state']=='FROZEN');legacy_transition(x[key],a,s)
+    if x.get('legacyDeviceBindings') is not None:
+        devices=x['legacyDeviceBindings'];need(isinstance(devices,list) and 1<=len(devices)<=2 and all(uid(d) for d in devices) and len(set(devices))==len(devices))
+    if x.get('legacyHistory') is not None:
+        d,_,n=legacy_transition(x['legacyHistory'],a,s);need(x['head']==n and x['transitionSha256']==d)
+    if x['state']=='PENDING':need(x['transition'] is not None)
+    if x.get('ordinaryWriter') is not None:
+        v=x['ordinaryWriter'];need(exact(v,'scope reservationSha256 status proofSha256 proofExpiresMs outcome terminalEvidenceSha256') and isinstance(v['scope'],dict) and v['reservationSha256']==dh(v['scope']) and v['status'] in ('PENDING','UNKNOWN','SETTLED') and digest(v['proofSha256']) and integer(v['proofExpiresMs']))
+        if v['status']=='SETTLED':need(v['outcome'] in ('APPLIED','NO_EFFECT') and digest(v['terminalEvidenceSha256']))
+        else:need(v['outcome'] is None and v['terminalEvidenceSha256'] is None and x['state']=='COMMITTED' and x['active'] is None)
+    if x.get('pendingJob') is not None:
+        from pending_job_service import validate_pending_state
+        validate_pending_state(x,a,s)
+    if x.get('ackIssuance') is not None:
+        v=x['ackIssuance'];need(exact(v,'consumeSha256 ackSha256 requestNonce proofSha256 expiresMs') and all(digest(v[k]) for k in ('consumeSha256','ackSha256','requestNonce','proofSha256')) and integer(v['expiresMs']))
+
+# Transport-only nonauthorizing server. All production trust is external;
+# no private signing key material accepted by the service config.
+
+
+def legacy_proof_expiry(proofs):
+    # This is only a structural expiry fence. The external custody gate must
+    # verify all signatures against separately registered participant pins,
+    # exact requests, current directory registration and actual held fences.
+    times=[]
+    for env in [proofs['directory'],*proofs['observations']]:
+        need(exact(env,'payload signature') and len(unb64(env['signature'],64))==64)
+        p=parse(unb64(env['payload']));need(exact(p,'domain action authorityId storeId nonce requestSha256 issuedMs expiresMs result'))
+        need(p['domain']==LEG and digest(p['nonce']) and digest(p['requestSha256']) and integer(p['issuedMs']) and integer(p['expiresMs']) and p['issuedMs']<=ms()<p['expiresMs'] and p['expiresMs']-p['issuedMs']<=5000)
+        times.append(p['expiresMs'])
+    return min(times)
+
+def validate_legacy_challenge(p,t,prev):
+    c=p['challenge'];proofs=p['proofs'];need(exact(c,'domain authorityId storeId kind rowId head originalSha256 jobSha256 devices originalState ownerAccountId ownerEpoch directoryHead frozenWitnessSha256 nonce'))
+    need(c['domain']=='nexowire.lifecycle.legacy-terminal.mutation.v1' and c['head']==prev and digest(c['nonce']))
+    for k in ('authorityId','storeId','kind','rowId','originalSha256','jobSha256','originalState','ownerAccountId','ownerEpoch','directoryHead','frozenWitnessSha256'):need(c[k]==t[k])
+    devices=c['devices'];need(isinstance(devices,list) and len(devices)==(2 if t['kind']=='TRANSFER_CLAIM' else 1) and all(uid(x) for x in devices) and len(set(devices))==len(devices))
+    need(exact(proofs,'directory observations') and isinstance(proofs['observations'],list) and len(proofs['observations'])==(1 if t['kind']=='CORE_CLAIM' else 2) and dh(proofs)==t['evidenceSha256'])
+    legacy_proof_expiry(proofs)
+
+
+TERMINAL_WRITERS={'CORE_CLAIM':['CORE_WRITER'],'HELPER_LEASE':['HELPER_RUNTIME','HELPER_DEPLOYMENT'],'TRANSFER_CLAIM':['TRANSFER_SOURCE','TRANSFER_TARGET']}
+def verify_legacy_proofs(p,t,keys,registration_record):
+    # Existing AI02 signed outer receipt format. Cryptographic verification
+    # does NOT establish physical truth; custody must recheck actual exclusion.
+    need(isinstance(keys,dict) and registration_record is not None)
+    c=p['challenge'];proofs=p['proofs'];a=t['authorityId'];s=t['storeId'];now=ms()
+    def signed_result(env,key,action,payload):
+        raw=unb64(env['payload']);key.verify(unb64(env['signature'],64),raw);r=parse(raw)
+        need(r['domain']==LEG and r['action']==action and r['authorityId']==a and r['storeId']==s)
+        expected={'domain':LEG,'action':action,'authorityId':a,'storeId':s,'nonce':r['nonce'],'payload':payload}
+        need(r['requestSha256']==dh(expected) and r['issuedMs']<=now<r['expiresMs'] and r['expiresMs']-r['issuedMs']<=5000)
+        return r['result'],r['expiresMs']
+    d,de=signed_result(proofs['directory'],keys['directory'],'VERIFY_TERMINAL_MUTATION',{'challenge':c,'operatorEvidence':p['operatorEvidence']})
+    need(exact(d,'decision challengeSha256 directoryId directoryGeneration restoreEpoch registrationSha256 ownerAccountId ownerEpoch directoryHead devices expiresMs') and d['decision']=='TERMINAL_MUTATION_ONLY' and d['challengeSha256']==dh(c) and d['devices']==c['devices'])
+    for k in ('directoryId','directoryGeneration','restoreEpoch','registrationSha256','ownerAccountId','ownerEpoch','directoryHead'):need(d[k]==registration_record[k])
+    need({k:d[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')}=={k:t[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')})
+    need(integer(d['expiresMs']) and now<d['expiresMs']<=de);expiry=d['expiresMs']
+    for i,(writer,env) in enumerate(zip(TERMINAL_WRITERS[t['kind']],proofs['observations'],strict=True)):
+        device=c['devices'][i if t['kind']=='TRANSFER_CLAIM' else 0]
+        v,e=signed_result(env,keys[writer],'READ_ORIGINAL_FENCE',{'challenge':c,'writer':writer,'deviceId':device})
+        need(exact(v,'challengeSha256 writer deviceId permanentlyFenced outcome evidenceSha256 expiresMs') and v['challengeSha256']==dh(c) and v['writer']==writer and v['deviceId']==device and v['permanentlyFenced'] is True and v['outcome']==t['outcome'] and digest(v['evidenceSha256']) and integer(v['expiresMs']) and now<v['expiresMs']<=e)
+        expiry=min(expiry,v['expiresMs'])
+    return expiry
+
+===== FILE test_r5_pending.py | bytes=21961 | SHA256=57a6b8340392a56d5561e11a4fec6b457caed2debf78ca2a5e7028db21cdb310 =====
+"""New AI07 service tests, real mTLS/SQLite/external checkpoint, LAB evidence only."""
+import contextlib,http.client,ssl,threading,unittest,copy,json,time
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from provider import *
+from binding import INSTANCE_FIELDS,BoundGate
+from checkpoint_adapter import CustodyAdapter
+from test_external_checkpoint import Policy
+from test_provider import u,h,keypin,read,leg
+from test_r4_pending import PendingTests
+from pending_job_service import *
+from pending_job_boundary import DOMAIN as LIVE_DOMAIN
+from serve import Application,Server,tls_context
+
+class PendingServiceTests(PendingTests):
+    def setUp(self):
+        super().setUp();self.extra={k:ed25519.Ed25519PrivateKey.generate() for k in ('consentKey','sourceEvidenceKey','targetEvidenceKey','originalNativeKey','originalTransferAuthorityKey')};self.keys={**self.extra,'witnessKey':self.witnesskey,'directoryKey':self.legacykeys['directory'],'sourceKey':self.legacykeys[SIDES[0]],'targetKey':self.legacykeys[SIDES[1]]};self.pcfg={k:keypin(v) for k,v in self.keys.items()};self.c['pendingJob']=self.pcfg;self.c['principals'][0]['actions']+=list(WITNESS_ACTIONS);self.c['principals'][0]['certificateSha256']=self.fp
+        self.c['tls'].update(certificateFile=str(self.p/'server.pem'),keyFile=str(self.p/'server.key'),clientCaFile=str(self.p/'ca.pem'))
+        self.other={'tenantId':self.s['tenantId'],'authorityId':self.j.a,'storeId':self.j.s,'deviceId':self.devices[1],'installationLineageId':u(),'installationId':u(),'enrollmentId':u(),'registrationSha256':h(u())};self.no_pending_attest=False;self.override_fence=None;self.services=[];self.op_evidence=b64(b'LAB operator evidence for exact pending job'*2);self.pending_phase=None
+        self.g=self.durable_gate();oldhold=self.g.upstream.policy.hold;outer=self
+        @contextlib.contextmanager
+        def wrapped(*args):
+            with oldhold(*args) as e:
+                outer.evidence(e,args[5]);yield e
+        self.g.upstream.policy.hold=wrapped
+        # LAB-only live reader: no actual PostgreSQL in this fixture.
+        self.pg_observer=ed25519.Ed25519PrivateKey.generate();self.c['pendingJob']={**self.pcfg,'liveObserverKey':keypin(self.pg_observer)}
+        self.pg_tx={'pid':'123','xid':'456','vxid':'1/2','database':'42','serverStartedUs':'123456789'};self.pg_fail=None;self.pg_overrides={};self.pg_calls=[];self.pg_old=None;self.pg_replay=False;self.pg_delay={};self.pg_revalidation_ms=4000
+        @contextlib.contextmanager
+        def pending_boundary(q,principal):
+            need(principal==outer.fp)
+            class Reader:
+                def observe(self,challenge):
+                    stage=challenge['stage'];outer.pg_calls.append((q['action'],stage));need(stage!=outer.pg_fail);time.sleep(outer.pg_delay.get(stage,0))
+                    if outer.pg_replay and outer.pg_old is not None:return outer.pg_old
+                    t=q['payload']['transition'];td=ptransition(t,outer.j.a,outer.j.s)[0];orig={'head':{'sequence':t['previousSequence'],'hash':t['previousHash']},'jobId':t['jobId'],'requestId':t['requestId'],'jobSha256':t['jobSha256'],'claimSha256':t['claimSha256']};binding=dh([LIVE_DOMAIN,'transaction',outer.s['tenantId'],principal,td,orig,outer.pg_tx]);nxt={'sequence':str(int(t['previousSequence'])+1),'hash':t['nextHash']} if q['action']=='APPEND_FROZEN_PENDING_JOB' else None
+                    v={'domain':LIVE_DOMAIN,'challengeSha256':dh(challenge),'transaction':outer.pg_tx,'committedOriginal':orig,'locks':{'anchor':'EXACT_TRANSACTION','job':'EXACT_TRANSACTION','claim':'EXACT_TRANSACTION','transaction':'EXCLUSIVE_LIVE'},'markerSha256':binding,'stageHead':nxt,'stageReceiptSha256':dh([LIVE_DOMAIN,'stage-result',binding,nxt,t['planSha256']]) if nxt else None,'issuedMs':ms(),'expiresMs':ms()+800};v.update(outer.pg_overrides);env=outer.env(v,outer.pg_observer);outer.pg_old=env;return env
+            yield Reader()
+        self.g.upstream.policy.pending_job_boundary=pending_boundary;self.app0=Application(self.c,self.witnesskey.public_key(),None,self.g)
+    def tearDown(self):
+        for srv,t in getattr(self,'services',[]):srv.shutdown();srv.server_close();t.join(2)
+        super().tearDown()
+    def pending_mapping(self,ch):
+        root={**{k:self.s[k] for k in ('tenantId','authorityId','storeId','deviceId','installationLineageId')},**{k:self.rr[k] for k in ('installationId','enrollmentId','registrationSha256')}};v={'domain':MAPPING,'decision':'EXACT_DEVICE_MAPPING_ONLY','tenantId':self.s['tenantId'],'authorityId':self.j.a,'storeId':self.j.s,'challengeSha256':dh(ch),'registrationSha256':self.rr['registrationSha256'],**self.owner,'devices':[root,self.other],'issuedMs':ms(),'expiresMs':ms()+4500};return self.env(v,self.keys['directoryKey'])
+    def evidence(self,e,q):
+        if q['domain']!=DOMAIN:return
+        act=q['action'];p=q['payload'];old=read(self.j)[2];existing=old.get('pendingJob');ch=p.get('challenge') or (existing['challenge'] if existing else None)
+        if ch:e.pending_job_mapping=self.pending_mapping(ch)
+        if self.no_pending_attest:return
+        if act in DIR_ACTIONS:
+            v={'decision':'PENDING_JOB_MUTATION_ONLY' if act=='VERIFY_PENDING_JOB_MUTATION' else 'PENDING_JOB_RECONSTRUCTION_ONLY','challengeSha256':dh(ch),**{k:self.rr[k] for k in REG_FIELDS},'devices':ch['devices'],'originalNativeSpkiSha256':self.pcfg['originalNativeKey']['spkiSha256'],'originalTransferAuthoritySpkiSha256':self.pcfg['originalTransferAuthorityKey']['spkiSha256'],'expiresMs':ms()+4000};e.pending_job_consent=self.attest(q,v,'consentKey')
+        elif act=='READ_PENDING_JOB_FENCE':
+            w=p['writer'];plan,native,archive,before,after=self.artifacts(ch);full={'plan':plan,'nativeReceipt':native,'archivedCommit':archive};v={'challengeSha256':dh(ch),'writer':w,'deviceId':p['deviceId'],'permanentlyFenced':True,'intentSha256':ch['intentSha256'],**{k:ch['intent'][k] for k in ('offset','length','sha256')},'beforeSha256':before,'afterSha256':after,'noWriteOrPublication':ch['outcome']=='NO_EFFECT',**{k+'Sha256':dh(x) for k,x in full.items()},'evidence':None if w==SIDES[0] else full,'expiresMs':ms()+4000};v.update(self.override_fence or {});e.pending_job_original_artifacts=full;e.pending_job_fence=self.attest(q,v,'sourceEvidenceKey' if w==SIDES[0] else 'targetEvidenceKey')
+        elif act in ('PREPARE_FROZEN_PENDING_JOB','APPEND_FROZEN_PENDING_JOB'):
+            v={'domain':REVALIDATE,'tenantId':self.s['tenantId'],'action':act,'requestSha256':dh(q),'nonce':q['nonce'],'transitionSha256':ptransition(p['transition'],self.j.a,self.j.s)[0],'proofsSha256':dh(p['proofs'] if 'proofs' in p else existing['proofs']),'decision':'PERMANENT_FENCES_AND_CURRENT_CONSENT_REVALIDATED','issuedMs':ms(),'expiresMs':ms()+self.pg_revalidation_ms};e.pending_job_revalidation=self.env(v,self.keys['consentKey'])
+        elif act=='READ_FROZEN_PENDING_JOB_HISTORY':e.pending_job_history_access=self.attest(q,{'decision':'EXACT_HISTORY_STATUS_ONLY','transitionSha256':ptransition(existing['transition'],self.j.a,self.j.s)[0],'local':p['local']},'consentKey')
+    def attest(self,q,v,k):return self.env({'domain':ATTEST,'action':q['action'],'tenantId':self.s['tenantId'],'requestSha256':dh(q),'nonce':q['nonce'],'result':v,'issuedMs':ms(),'expiresMs':ms()+4500},self.keys[k])
+    def artifacts(self,ch):
+        p=ch['intent'];b=ch['binding'];before=h('LAB before');after=before if ch['outcome']=='NO_EFFECT' else h('LAB after');native=None;archive=None
+        plan={'outcome':ch['outcome'],'offset':ch['confirmedOffset'],'stageCreated':ch['stageCreated'],'state':'ACTIVE','finalReceipt':None,'finalCommit':None}
+        if ch['outcome']=='APPLIED':
+            plan.update(offset=p['offset']+p['length'],stageCreated=True)
+            if p['kind']=='publish':
+                r={'jobId':b['id'],'requestId':p['requestId'],'epoch':p['epoch'],'targetDeviceId':b['targetDeviceId'],'targetPath':b['targetPath'],'size':b['size'],'sha256':b['sha256']};r['proof']=b64(self.keys['originalNativeKey'].sign(canonical(['nexowire.native-transfer.final.v1',*[b[k] for k in ('ownerId','projectId','sourceDeviceId','sourcePath','targetDeviceId','targetPath','stagePath','id','size','sha256')],*[r[k] for k in ('jobId','requestId','epoch','targetDeviceId','targetPath','size','sha256')]])))
+                cm={'jobId':b['id'],'requestId':p['requestId'],'epoch':p['epoch'],'sha256':b['sha256'],'commitId':self.commit_id};plan.update(state='COMPLETE',finalReceipt=r,finalCommit=cm)
+                rq={'domain':'nexowire.large-transfer-authority.v1','authorityId':self.j.a,'role':'hub','scope':{k:b[k] for k in ('ownerId','projectId','sourceDeviceId','targetDeviceId')},'action':'recover-commit','nonce':self.archive_nonce,'args':{'binding':b,'intent':p}};raw=canonical(rq).decode();rp={'domain':rq['domain'],'authorityId':self.j.a,'nonce':rq['nonce'],'action':rq['action'],'requestSha256':sha(raw.encode()),'result':{'receipt':r,'commit':cm}};ar=canonical(rp);archive={'request':raw,'response':{'payload':ar.decode(),'proof':b64(self.keys['originalTransferAuthorityKey'].sign(ar))}}
+            native=self.env({'domain':NATIVE,'authorityId':self.j.a,'storeId':self.j.s,'jobId':b['id'],'requestId':p['requestId'],'claimId':ch['claimId'],'epoch':p['epoch'],'leaseHash':ch['claimLeaseHash'],'intentSha256':ch['intentSha256'],'offset':p['offset'],'length':p['length'],'sha256':p['sha256'],'plan':plan,'durableStateSha256':after},self.keys['originalNativeKey'])
+        return plan,native,archive,before,after
+    def prepare_original(self,outcome='NO_EFFECT',kind='write'):
+        self.frozen();old=read(self.j)[2];jobid=u();rid=u();self.commit_id=u();self.archive_nonce=h(u());b={'id':jobid,'ownerId':u(),'projectId':'project1','sourceDeviceId':self.devices[0],'targetDeviceId':self.devices[1],'sourcePath':'C:\\ProgramData\\src.bin','targetPath':'C:\\ProgramData\\target.bin','stagePath':'C:\\ProgramData\\target.bin.nexowire-upload-'+jobid+'.part','size':20,'sha256':h('LAB full file')};p={'kind':kind,'requestId':rid,'epoch':1,'offset':20 if kind=='publish' else 0,'length':0 if kind=='publish' else 20,'sha256':b['sha256'],'dispatched':True};lease=h(u())
+        j={'id':jobid,'authority_id':self.j.a,'owner_id':b['ownerId'],'project_id':b['projectId'],'source_device_id':self.devices[0],'target_device_id':self.devices[1],'target_path_key':b['targetPath'].lower(),'binding':b,'epoch':1,'lease_hash':lease,'confirmed_offset':p['offset'],'stage_created':kind=='publish','pending_id':rid,'state':'ACTIVE','final_receipt':None,'final_commit':None};c={'request_id':rid,'job_id':jobid,'claim_id':u(),'epoch':1,'lease_hash':lease,'intent_hash':h(u()),'intent':p,'state':'UNKNOWN','legacy_terminal':None};jraw=json.dumps(j,ensure_ascii=True,separators=(', ',': '));original=json.dumps(c,ensure_ascii=True,separators=(', ',': '));lt={'authorityId':self.j.a,'storeId':self.j.s,'kind':'TRANSFER_CLAIM','rowId':rid,'originalSha256':sha(original.encode()),'jobSha256':sha(jraw.encode()),'originalState':'UNKNOWN','previousSequence':old['head']['sequence'],'previousHash':old['head']['hash'],'outcome':outcome,'evidenceSha256':h('placeholder'),**self.owner,'frozenWitnessSha256':old['transitionSha256']}
+        ch={**{k:lt[k] for k in ('authorityId','storeId','kind','rowId','originalSha256','jobSha256','originalState','ownerAccountId','ownerEpoch','directoryHead','frozenWitnessSha256')},'domain':'nexowire.lifecycle.legacy-terminal.mutation.v1','head':old['head'],'devices':self.devices,'nonce':h(u())};op=b64(b'LAB previous owner consent'*2)
+        def env(name,action,payload,result):
+            n=h(u());now=ms();q={'domain':LEG,'action':action,'authorityId':self.j.a,'storeId':self.j.s,'nonce':n,'payload':payload};return self.env({'domain':LEG,'action':action,'authorityId':self.j.a,'storeId':self.j.s,'nonce':n,'requestSha256':dh(q),'issuedMs':now,'expiresMs':now+4500,'result':{**result,'expiresMs':now+4000}},self.legacykeys[name])
+        d=env('directory','VERIFY_TERMINAL_MUTATION',{'challenge':ch,'operatorEvidence':op},{'decision':'TERMINAL_MUTATION_ONLY','challengeSha256':dh(ch),'devices':self.devices,**{k:self.rr[k] for k in REG_FIELDS}});obs=[env(name,'READ_ORIGINAL_FENCE',{'challenge':ch,'writer':name,'deviceId':dev},{'challengeSha256':dh(ch),'writer':name,'deviceId':dev,'permanentlyFenced':True,'outcome':outcome,'evidenceSha256':h(name)}) for name,dev in zip(SIDES,self.devices,strict=True)];proofs={'directory':d,'observations':obs};lt['evidenceSha256']=dh(proofs);lt['nextHash']=sha('|'.join(['nexowire.lifecycle.legacy-terminal.v1',*[lt[k] for k in LEG_BOUND],str(int(lt['previousSequence'])+1),*[lt[k] for k in LEG_TAIL]]).encode());legacy_run(self.w,leg(self.j,'PREPARE_FROZEN_TERMINAL',{'transition':lt,'challenge':ch,'proofs':proofs,'operatorEvidence':op}),'lab',self.g);legacy_run(self.w,leg(self.j,'APPEND_FROZEN_TERMINAL',{'transition':lt}),'lab',self.g);c.update(state=outcome,legacy_terminal=lt);craw=json.dumps(c,ensure_ascii=True,separators=(', ',': '));self.assertEqual(original_text(craw,'UNKNOWN'),original)
+        old=read(self.j)[2];ch={'domain':MUTATION,'authorityId':self.j.a,'storeId':self.j.s,'jobId':jobid,'requestId':rid,'jobSha256':sha(jraw.encode()),'claimSha256':sha(craw.encode()),'terminalHead':lt['nextHash'],'terminalSha256':legacy_transition(lt,self.j.a,self.j.s)[0],'head':old['head'],'devices':self.devices,'binding':b,'intent':p,'claimId':c['claim_id'],'claimEpoch':1,'claimLeaseHash':lease,'intentSha256':c['intent_hash'],'jobEpoch':1,'jobLeaseHash':lease,'outcome':outcome,'confirmedOffset':p['offset'],'stageCreated':j['stage_created'],'jobState':'ACTIVE',**self.owner,'frozenWitnessSha256':old['transitionSha256'],'nonce':h(u()),'operatorEvidenceSha256':sha(unb64(self.op_evidence))};return ch,jraw,craw
+    def start(self,mode=None):
+        # Cases.setUp calls start() for the separate external checkpoint process.
+        if mode is None:return super().start()
+        if mode=='witness':app=self.app0;cfg=self.c;k=self.witnesskey
+        else:
+            outer=self;writer=None if mode=='directory' else mode;k=self.keys['directoryKey' if writer is None else 'sourceKey' if writer==SIDES[0] else 'targetKey'];cfg={'role':'directory','authorityId':self.j.a,'storeId':self.j.s,'databasePath':str(self.dj.path),'instanceScope':self.c['instanceScope'],'originalAuthorizationSigner':keypin(self.issuer),'signer':keypin(k),'registrationOperator':keypin(self.operator),'tls':self.c['tls'],'runtime':{'mode':'directory' if writer is None else 'writer','writer':'OWNER_DIRECTORY' if writer is None else writer,'consentKey':keypin(self.consentkey),'nativeEvidenceKey':keypin(self.nativekey),'directoryKey':keypin(self.keys['directoryKey']),'ackIdentity':self.ack},'pendingJob':self.pcfg,'principals':[{'certificateSha256':self.fp,'notBeforeMs':ms()-100,'expiresMs':ms()+30000,'actions':list(DIR_ACTIONS if writer is None else WRITER_ACTIONS)}]}
+            class P(Policy):
+                @contextlib.contextmanager
+                def hold(self,*args):
+                    class E:pass
+                    e=E();e.tenant_id=outer.s['tenantId'];e.owner=outer.owner;e.runtime_registration=outer.rr
+                    with contextlib.closing(outer.j.connect()) as db:n,d,w=outer.j.latest(db);prev=db.execute('SELECT previous FROM journal WHERE seq=?',(n,)).fetchone()[0]
+                    e.witness_journal_row={'sequence':str(n),'previous':prev,'digest':d,'state':w};outer.evidence(e,args[5]);yield e
+                def sign(self,raw):return k.sign(raw)
+            app=Application(cfg,k.public_key(),self.operator.public_key(),BoundGate(CustodyAdapter(self.r,self.s,P(self.s['tenantId'],self.owner)),cfg['instanceScope'],cfg['originalAuthorizationSigner']))
+        srv=Server(('127.0.0.1',0),app,tls_context(cfg));th=threading.Thread(target=srv.serve_forever,daemon=True);th.start();self.services.append((srv,th));return srv.server_port,k
+    def rpc_pending(self,app,act,p,status=200):
+        port,k=app;q={'domain':DOMAIN,'action':act,'authorityId':self.j.a,'storeId':self.j.s,'nonce':h(u()),'payload':p};raw=canonical(q);path='/v1/lifecycle/'+('owner-directory' if act in DIR_ACTIONS else 'writer-evidence' if act in WRITER_ACTIONS else 'transition');ctx=ssl.create_default_context(cafile=str(self.p/'ca.pem'));ctx.minimum_version=ctx.maximum_version=ssl.TLSVersion.TLSv1_3;ctx.load_cert_chain(self.p/'client.pem',self.p/'client.key')
+        with contextlib.closing(http.client.HTTPSConnection('127.0.0.1',port,context=ctx,timeout=3)) as con:con.request('POST',path,body=raw,headers={'Content-Type':'application/json'});res=con.getresponse();data=res.read();self.assertEqual(res.status,status)
+        if status!=200:return None
+        env=parse(data);r=signed(env,k.public_key());self.assertEqual(r['requestSha256'],dh(q));return env,r['result']
+    def bundle(self,ch,j,c):
+        w=self.start('witness');d=self.start('directory');source=self.start(SIDES[0]);target=self.start(SIDES[1]);bundle={};bundle['terminal']=self.rpc_pending(w,'READ_PENDING_TERMINAL_CLAIM',{'challenge':ch})[0];bundle['directory']=self.rpc_pending(d,'VERIFY_PENDING_JOB_MUTATION',{'challenge':ch,'operatorEvidence':self.op_evidence})[0]
+        for side,name,app in zip(SIDES,('source','target'),(source,target),strict=True):bundle[name]=self.rpc_pending(app,'READ_PENDING_JOB_FENCE',{'challenge':ch,'writer':side,'deviceId':ch['devices'][SIDES.index(side)]})[0]
+        plan=self.artifacts(ch)[0];t={k:ch[k] for k in ('authorityId','storeId','jobId','requestId','jobSha256','claimSha256','terminalHead','ownerAccountId','ownerEpoch','directoryHead','frozenWitnessSha256')};t.update(planSha256=dh(plan),previousSequence=ch['head']['sequence'],previousHash=ch['head']['hash'],evidenceSha256=dh(bundle));t['nextHash']=sha('|'.join(['nexowire.lifecycle.transfer-pending-job.v1',*[t[k] for k in FIRST],str(int(t['previousSequence'])+1),*[t[k] for k in LAST]]).encode());return w,d,source,target,{'transition':t,'challenge':ch,'proofs':bundle,'originalJob':j,'originalClaim':c,'operatorEvidence':self.op_evidence}
+    def scenario(self,outcome,kind):
+        ch,j,c=self.prepare_original(outcome,kind);w,d,_,_,p=self.bundle(ch,j,c);t=p['transition'];self.assertEqual(self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p)[1]['state'],'FROZEN_PENDING');self.rpc_pending(w,'READ_FROZEN_PENDING_JOB_STATE',{},503);self.assertEqual(self.rpc_pending(w,'APPEND_FROZEN_PENDING_JOB',{'transition':t})[1]['state'],'FROZEN_APPENDED');new=read(self.j)[2];self.assertEqual(new['state'],'FROZEN');self.assertEqual(new['head']['hash'],t['nextHash']);v=self.rpc_pending(w,'READ_FROZEN_PENDING_JOB_HISTORY',{'jobId':ch['jobId'],'requestId':ch['requestId'],'local':ch['head'],'operatorEvidence':self.op_evidence})[1];self.assertEqual(v['originalClaim'],c);self.assertEqual(v['proofs'],p['proofs']);rc={'domain':RECON,'authorityId':self.j.a,'storeId':self.j.s,'jobId':ch['jobId'],'requestId':ch['requestId'],'local':ch['head'],'transitionSha256':ptransition(t,self.j.a,self.j.s)[0],'devices':ch['devices'],**self.owner,'nonce':h(u())};self.assertEqual(self.rpc_pending(d,'VERIFY_PENDING_JOB_RECONSTRUCTION',{'challenge':rc,'operatorEvidence':self.op_evidence})[1]['decision'],'PENDING_JOB_RECONSTRUCTION_ONLY');self.rpc_pending(w,'APPEND_FROZEN_PENDING_JOB',{'transition':t},503);self.rpc_pending(w,'FREEZE_PENDING_JOB_UNKNOWN',{'transition':t});self.assertEqual(read(self.j)[2]['pendingJob']['status'],'UNKNOWN_APPENDED');self.rpc_pending(w,'READ_FROZEN_PENDING_JOB_STATE',{},503);self.assertEqual(self.rpc_pending(w,'READ_FROZEN_PENDING_JOB_HISTORY',{'jobId':ch['jobId'],'requestId':ch['requestId'],'local':new['head'],'operatorEvidence':self.op_evidence})[1]['transition'],t)
+    def test_r5_pending_no_effect(self):self.scenario('NO_EFFECT','publish')
+    def test_r5_pending_applied_write(self):self.scenario('APPLIED','write')
+    def test_r5_pending_applied_publish(self):self.scenario('APPLIED','publish')
+    def test_r5_pending_tampered_original_and_missing_revalidation(self):
+        ch,j,c=self.prepare_original();w,d,src,tgt,p=self.bundle(ch,j,c);before=read(self.j);self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',{**p,'originalClaim':c.replace('NO_EFFECT','APPLIED')},503);self.assertEqual(read(self.j),before);self.no_pending_attest=True;self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p,503);self.assertEqual(read(self.j),before);self.no_pending_attest=False;self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p);self.no_pending_attest=True;self.rpc_pending(w,'APPEND_FROZEN_PENDING_JOB',{'transition':p['transition']},503);self.assertEqual(read(self.j)[2]['pendingJob']['status'],'PENDING');self.rpc_pending(w,'FREEZE_PENDING_JOB_UNKNOWN',{'transition':p['transition']});self.assertEqual(read(self.j)[2]['pendingJob']['status'],'UNKNOWN_PENDING');self.no_pending_attest=False;self.rpc_pending(w,'APPEND_FROZEN_PENDING_JOB',{'transition':p['transition']},503)
+    def test_r5_pending_wrong_side_consent_and_archive_denied(self):
+        ch,j,c=self.prepare_original('APPLIED','publish');w=self.start('witness');d=self.start('directory');s=self.start(SIDES[0]);t=self.start(SIDES[1]);self.no_pending_attest=True;self.rpc_pending(d,'VERIFY_PENDING_JOB_MUTATION',{'challenge':ch,'operatorEvidence':self.op_evidence},503);self.no_pending_attest=False;self.rpc_pending(s,'READ_PENDING_JOB_FENCE',{'challenge':ch,'writer':SIDES[1],'deviceId':ch['devices'][1]},503);self.override_fence={'archivedCommitSha256':h('false archive')};self.rpc_pending(t,'READ_PENDING_JOB_FENCE',{'challenge':ch,'writer':SIDES[1],'deviceId':ch['devices'][1]},503);self.assertIsNone(read(self.j)[2].get('pendingJob'))
+if __name__=='__main__':
+    r=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(PendingServiceTests(n) for n in dir(PendingServiceTests) if n.startswith('test_r5_')));raise SystemExit(not r.wasSuccessful())
+
+===== FILE test_r6_historical_writer.py | bytes=9309 | SHA256=f9cd246321c8aceac5e8d2c77eb0c9e3b3740d0d2faab2948e2a3fdd9670650b =====
+"""Historical ordinary writer wire, real mTLS and durable checkpoint.
+LAB native/owner receipts only, no physical effect or production approval.
+"""
+import contextlib,http.client,ssl,threading,unittest
+from provider import *
+from test_provider import u,h,read
+from test_r4_durable import DurableTests
+from durable_operations import WRITER
+from historical_writer import STATUS,SETTLE,CONSENT,FENCE,TERMINAL
+from serve import Application,Server,tls_context
+
+class HistoricalTests(DurableTests):
+    def setUp(self):
+        super().setUp();self.history_binding=h(u());self.history_fail=None;self.history_missing=None;self.history_override={};self.archive=None;self.history_checks=[];self.live=False
+        self.c['principals'][0]['certificateSha256']=self.fp;self.c['principals'][0]['actions'] += [STATUS,SETTLE];self.c['tls'].update(certificateFile=str(self.p/'server.pem'),keyFile=str(self.p/'server.key'),clientCaFile=str(self.p/'ca.pem'));outer=self;policy=self.g.upstream.policy;original=policy.hold
+        @contextlib.contextmanager
+        def boundary(q,principal):
+            need(principal==outer.fp and not outer.live);outer.live=True
+            class Guard:
+                binding=outer.history_binding
+                file_identity_sha256=outer.nativefile
+                current_registration_sha256=outer.rr['registrationSha256']
+                def assert_held(self,stage,q):outer.history_checks.append(stage);need(outer.live and stage!=outer.history_fail)
+            try:yield Guard()
+            finally:outer.live=False
+        policy.writer_boundary=boundary;policy.historical_writer_boundary=boundary
+        @contextlib.contextmanager
+        def hold(*args):
+            with original(*args) as e:
+                q=args[5]
+                if q['action']==SETTLE:
+                    p=q['payload'];v=p['scope'];rr=outer.rr;current={**outer.common(v,p['outcome']),'terminalEvidenceSha256':p['terminalEvidenceSha256'],'currentRegistrationSha256':rr['registrationSha256'],'currentRuntimeRegistrationSha256':dh(rr),'currentOwnerAccountId':rr['ownerAccountId'],'currentOwnerEpoch':rr['ownerEpoch'],'currentDirectoryHead':rr['directoryHead'],'nonce':q['nonce'],'requestSha256':dh(q),'liveBinding':outer.history_binding}
+                    cv={'domain':CONSENT,'decision':'HISTORICAL_SETTLEMENT_ONLY',**current,'operatorEvidenceSha256':sha(unb64(p['operatorEvidence'],8192)),'issuedMs':ms(),'expiresMs':ms()+4000};fv={'domain':FENCE,'decision':'ORIGINAL_OPERATION_PERMANENTLY_FENCED',**current,'permanentlyFenced':True,'issuedMs':ms(),'expiresMs':ms()+4000};cv.update(outer.history_override.get('consent',{}));fv.update(outer.history_override.get('fence',{}))
+                    e.historical_writer_terminal=None if outer.history_missing=='terminal' else outer.archive;e.historical_writer_consent=None if outer.history_missing=='consent' else outer.env(cv,outer.operator);e.historical_writer_fence=None if outer.history_missing=='fence' else outer.env(fv,outer.writerkeys[v['writer']])
+                yield e
+        policy.hold=hold;self.app0=Application(self.c,self.witnesskey.public_key(),None,self.g);self.server=Server(('127.0.0.1',0),self.app0,tls_context(self.c));self.th=threading.Thread(target=self.server.serve_forever,daemon=True);self.th.start()
+    def tearDown(self):
+        if getattr(self,'server',None):self.server.shutdown();self.server.server_close();self.th.join(2)
+        super().tearDown()
+    def common(self,v,outcome):return {'tenantId':self.s['tenantId'],'authorityId':self.j.a,'storeId':self.j.s,'scopeSha256':dh(v),'reservationSha256':dh(v),'operationNonce':v['operationNonce'],'intentSha256':v['intentSha256'],'originalBootId':v['bootId'],'fileIdentitySha256':v['fileIdentitySha256'],'outcome':outcome}
+    def rpc_h(self,act,p,status=200):
+        q={'domain':WRITER,'action':act,'authorityId':self.j.a,'storeId':self.j.s,'nonce':h(u()),'payload':p};ctx=ssl.create_default_context(cafile=str(self.p/'ca.pem'));ctx.minimum_version=ctx.maximum_version=ssl.TLSVersion.TLSv1_3;ctx.load_cert_chain(self.p/'client.pem',self.p/'client.key')
+        with contextlib.closing(http.client.HTTPSConnection('127.0.0.1',self.server.server_port,context=ctx,timeout=3)) as con:con.request('POST','/v1/lifecycle/ordinary-writer',body=canonical(q),headers={'Content-Type':'application/json'});r=con.getresponse();raw=r.read();self.assertEqual(r.status,status)
+        if status!=200:return None
+        env=parse(raw);body=unb64(env['payload']);self.witnesskey.public_key().verify(unb64(env['signature']),body);v=parse(body);self.assertEqual(v['requestSha256'],dh(q));return v['result']
+    def prepare_old(self,outcome='NO_EFFECT'):
+        v=self.ws();self.assertEqual(self.rpc_h('RESERVE_ORDINARY_WRITER',{'scope':v})['status'],'PENDING');self.archive=self.env({'domain':TERMINAL,'decision':'ORIGINAL_TERMINAL_EVIDENCE',**self.common(v,outcome),'evidenceSha256':h('LAB original terminal artifact'),'issuedMs':ms()},self.writerkeys[v['writer']]);self.rr={**self.rr,'bootId':u(),'sessionEpoch':u(),'generation':'2'}
+        status={'reservationSha256':dh(v),'operationNonce':v['operationNonce'],'currentRegistrationSha256':self.rr['registrationSha256']};settle={'scope':v,'reservationSha256':dh(v),'outcome':outcome,'terminalEvidenceSha256':dh(self.archive),'currentRegistrationSha256':self.rr['registrationSha256'],'operatorEvidence':b64(b'LAB current independent historical settlement consent')};return v,status,settle
+    def test_historical_reboot_status_and_explicit_settlement(self):
+        v,status,p=self.prepare_old();before=read(self.j);r=self.rpc_h(STATUS,status);self.assertEqual(r['status'],'PENDING');self.assertEqual(r['originalScope'],v);self.assertFalse(r['effectAuthorized']);self.assertEqual(read(self.j),before);self.assertNotEqual(v['bootId'],self.rr['bootId'])
+        self.rpc_h('SETTLE_ORDINARY_WRITER',{k:p[k] for k in ('scope','reservationSha256','outcome','terminalEvidenceSha256')},503);self.assertEqual(read(self.j),before)
+        r=self.rpc_h(SETTLE,p);self.assertEqual(r['status'],'SETTLED');self.assertEqual(r['originalScope'],v);self.assertFalse(r['effectAuthorized']);self.assertEqual(r['terminalEvidenceSha256'],dh(self.archive));self.assertEqual(read(self.j)[2]['ordinaryWriter']['scope'],v);self.assertEqual(self.rpc_h(STATUS,status),r);self.rpc_h(SETTLE,p,503)
+        self.assertTrue(all(s in self.history_checks for s in ('BEFORE_JOURNAL','BEFORE_LOCAL_LOCK','AFTER_ACQUIRE','BEFORE_HISTORICAL_SETTLEMENT','BEFORE_PREPARE','BEFORE_COMMIT','BEFORE_CONFIRM','AFTER_CONFIRM','AFTER_RESPONSE_SIGN','AFTER_RELEASE')))
+        v2=self.ws();self.rpc_h('RESERVE_ORDINARY_WRITER',{'scope':v2});self.assertEqual(self.rpc_h(STATUS,status)['originalScope'],v);self.assertEqual(self.rpc_h(STATUS,status)['status'],'SETTLED');self.rpc_h(SETTLE,p,503)
+    def test_historical_missing_or_wrong_original_evidence(self):
+        v,status,p=self.prepare_old('APPLIED');before=read(self.j)
+        for missing in ('terminal','consent','fence'):
+            self.history_missing=missing;self.rpc_h(SETTLE,p,503);self.assertEqual(read(self.j),before)
+        self.history_missing=None
+        for changed in ({'scope':{**v,'bootId':self.rr['bootId']}},{'scope':{**v,'operationNonce':h('wrong')}},{'scope':{**v,'intentSha256':h('wrong')}},{'scope':{**v,'fileIdentitySha256':h('wrong')}},{'reservationSha256':h('wrong')},{'currentRegistrationSha256':h('wrong')},{'terminalEvidenceSha256':h('wrong')},{'outcome':'NO_EFFECT'}):
+            self.rpc_h(SETTLE,{**p,**changed},503);self.assertEqual(read(self.j),before)
+        for overrides in ({'consent':{'decision':'STATUS_ONLY'}},{'consent':{'expiresMs':ms()-1}},{'fence':{'permanentlyFenced':False}},{'fence':{'originalBootId':self.rr['bootId']}}):
+            self.history_override=overrides;self.rpc_h(SETTLE,p,503);self.assertEqual(read(self.j),before)
+        self.history_override={};self.rpc_h(STATUS,{**status,'operationNonce':h('wrong')},503);self.rpc_h(STATUS,{**status,'currentRegistrationSha256':h('foreign')},503)
+        archive=self.archive;self.archive=self.env({'domain':TERMINAL,'decision':'ORIGINAL_TERMINAL_EVIDENCE',**self.common({**v,'bootId':self.rr['bootId']},'APPLIED'),'evidenceSha256':h('wrong original'),'issuedMs':ms()},self.writerkeys[v['writer']]);self.rpc_h(SETTLE,{**p,'terminalEvidenceSha256':dh(self.archive)},503);self.archive=archive
+        self.assertEqual(self.rpc_h(SETTLE,p)['outcome'],'APPLIED')
+    def test_historical_lost_custody_no_auto_release_or_replay(self):
+        v,status,p=self.prepare_old();before=read(self.j);self.history_fail='BEFORE_PREPARE';self.rpc_h(SETTLE,p,503);self.assertEqual(read(self.j),before)
+        self.history_fail='BEFORE_CONFIRM';self.rpc_h(SETTLE,p,503);self.assertEqual(read(self.j)[2]['ordinaryWriter']['status'],'SETTLED')
+        with self.store.txn() as db:self.assertIsNotNone(db.execute('SELECT token FROM authority').fetchone()[0])
+        self.rpc_h(STATUS,status,503);self.recover();self.history_fail=None;self.assertEqual(self.rpc_h(STATUS,status)['status'],'SETTLED');self.rpc_h(SETTLE,p,503)
+
+if __name__=='__main__':
+    r=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(HistoricalTests(n) for n in dir(HistoricalTests) if n.startswith('test_historical_')));raise SystemExit(not r.wasSuccessful())
+
+===== FILE test_r6_multi_history.py | bytes=4131 | SHA256=86dd8a1c7e9c1096ca0ab3eb8c203915f9703db78d3a7007c3321ce896966abf =====
+"""Historical writer routing through actual two-device lab mTLS registry."""
+import contextlib,unittest
+from provider import *
+from historical_writer import STATUS,SETTLE,CONSENT,FENCE,TERMINAL
+from test_r5_multi_device import MultiTests
+from test_provider import read,h,u
+
+class MultiHistoryTests(MultiTests):
+    def test_historical_multidevice_scope_and_current_registry(self):
+        for p in self.c['principals']:p['actions'] += [STATUS,SETTLE]
+        v=self.writer_scope(self.fp2);r=self.writer_rpc(self.fp2,'RESERVE_ORDINARY_WRITER',{'scope':v});status={'reservationSha256':r['reservationSha256'],'operationNonce':v['operationNonce'],'currentRegistrationSha256':v['registrationSha256']};original=read(self.j)
+        self.assertEqual(self.writer_rpc(self.fp2,STATUS,status)['originalScope'],v);self.writer_rpc(self.fp1,STATUS,{**status,'currentRegistrationSha256':self.routes[self.fp1][0]['registrationSha256']},503);self.assertEqual(read(self.j),original)
+        outer=self;policy=self.wapp.adapter.upstream.policy;oldhold=policy.hold;live_binding=h(u());common={'tenantId':self.s['tenantId'],'authorityId':self.j.a,'storeId':self.j.s,'scopeSha256':dh(v),'reservationSha256':dh(v),'operationNonce':v['operationNonce'],'intentSha256':v['intentSha256'],'originalBootId':v['bootId'],'fileIdentitySha256':v['fileIdentitySha256'],'outcome':'NO_EFFECT'};archive=self.env({'domain':TERMINAL,'decision':'ORIGINAL_TERMINAL_EVIDENCE',**common,'evidenceSha256':h('lab original terminal'),'issuedMs':ms()},self.writerkeys[v['writer']])
+        @contextlib.contextmanager
+        def boundary(q,principal):
+            need(principal in outer.routes)
+            class G:
+                binding=live_binding;file_identity_sha256=outer.routes[principal][4];current_registration_sha256=outer.routes[principal][0]['registrationSha256']
+                def assert_held(self,stage,q):need(principal in outer.routes)
+            yield G()
+        @contextlib.contextmanager
+        def hold(*args):
+            with oldhold(*args) as e:
+                q=args[5]
+                if q['action']==SETTLE:
+                    rr=e.runtime_registration;current={**common,'terminalEvidenceSha256':dh(archive),'currentRegistrationSha256':rr['registrationSha256'],'currentRuntimeRegistrationSha256':dh(rr),'currentOwnerAccountId':rr['ownerAccountId'],'currentOwnerEpoch':rr['ownerEpoch'],'currentDirectoryHead':rr['directoryHead'],'nonce':q['nonce'],'requestSha256':dh(q),'liveBinding':live_binding};e.historical_writer_terminal=archive;e.historical_writer_consent=outer.env({'domain':CONSENT,'decision':'HISTORICAL_SETTLEMENT_ONLY',**current,'operatorEvidenceSha256':sha(unb64(q['payload']['operatorEvidence'])),'issuedMs':ms(),'expiresMs':ms()+4000},outer.operator);e.historical_writer_fence=outer.env({'domain':FENCE,'decision':'ORIGINAL_OPERATION_PERMANENTLY_FENCED',**current,'permanentlyFenced':True,'issuedMs':ms(),'expiresMs':ms()+4000},outer.writerkeys[v['writer']])
+                yield e
+        policy.historical_writer_boundary=boundary;policy.hold=hold
+        p={'scope':v,'reservationSha256':dh(v),'outcome':'NO_EFFECT','terminalEvidenceSha256':dh(archive),'currentRegistrationSha256':v['registrationSha256'],'operatorEvidence':b64(b'LAB separate current operator consent')}
+        self.writer_rpc(self.fp1,SETTLE,{**p,'currentRegistrationSha256':self.routes[self.fp1][0]['registrationSha256']},503);self.assertEqual(read(self.j),original)
+        r=self.writer_rpc(self.fp2,SETTLE,p);self.assertEqual(r['status'],'SETTLED');self.assertEqual(r['originalScope'],v);self.assertFalse(r['effectAuthorized']);self.assertEqual(self.writer_rpc(self.fp2,STATUS,status),r)
+        # Existing global rotation denial is not relaxed. After terminal
+        # settlement only, a signed registry update is again allowed.
+        self.assertEqual(self.register_set(self.make_set(self.entries,'2',dh(self.setrec)))['version'],'2')
+
+if __name__=='__main__':
+    r=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([MultiHistoryTests('test_historical_multidevice_scope_and_current_registry')]));raise SystemExit(not r.wasSuccessful())
+
+===== FILE test_r6_pending_custody.py | bytes=6236 | SHA256=84884f33a670efc314737bd39b250226a25af1b2dc0c336ae3ee16efce0218cd =====
+"""Affected R5 pending mutations and new fail-closed live custody regressions.
+Real journal/checkpoint and TLS; observer is signed LAB data, not PostgreSQL.
+"""
+import unittest
+from provider import *
+from test_provider import read,h,u
+from test_r5_pending import PendingServiceTests
+
+class CustodyTests(PendingServiceTests):
+    def attempt(self):
+        ch,j,c=self.prepare_original();w,d,src,tgt,p=self.bundle(ch,j,c);return w,p
+    def test_r6_missing_observer_and_forged_lock(self):
+        w,p=self.attempt();before=read(self.j);policy=self.g.upstream.policy;guard=policy.pending_job_boundary;del policy.pending_job_boundary
+        self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p,503);self.assertEqual(read(self.j),before);policy.pending_job_boundary=guard
+        self.pg_overrides={'locks':{'anchor':'MARKER_ONLY','job':'EXACT_TRANSACTION','claim':'EXACT_TRANSACTION','transaction':'EXCLUSIVE_LIVE'}};self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p,503);self.assertEqual(read(self.j),before)
+        self.pg_overrides={};self.pg_replay=True;self.pg_old=None;self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p,503);self.assertEqual(read(self.j),before)
+        self.pg_replay=False;self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p);self.assertTrue(digest(read(self.j)[2]['pendingJob']['custodyBinding']))
+    def test_r6_same_transaction_and_exact_stage_marker(self):
+        w,p=self.attempt();t=p['transition'];self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p);before=read(self.j);tx=dict(self.pg_tx);self.pg_tx={**tx,'xid':'789'}
+        self.rpc_pending(w,'APPEND_FROZEN_PENDING_JOB',{'transition':t},503);self.assertEqual(read(self.j),before);self.pg_tx=tx
+        self.pg_overrides={'stageReceiptSha256':h('wrong stage')};self.rpc_pending(w,'APPEND_FROZEN_PENDING_JOB',{'transition':t},503);self.assertEqual(read(self.j),before);self.pg_overrides={}
+        self.rpc_pending(w,'APPEND_FROZEN_PENDING_JOB',{'transition':t});self.assertEqual(read(self.j)[2]['pendingJob']['status'],'APPENDED')
+        stages=[s for a,s in self.pg_calls if a=='APPEND_FROZEN_PENDING_JOB'];self.assertTrue(all(s in stages for s in ('BEFORE_JOURNAL','BEFORE_LOCAL_LOCK','AFTER_ACQUIRE','BEFORE_PREPARE','BEFORE_COMMIT','BEFORE_CONFIRM','AFTER_CONFIRM','AFTER_RESPONSE_SIGN','AFTER_RELEASE')))
+    def test_r6_preprepare_loss_aborts_only_unprepared(self):
+        w,p=self.attempt();before=read(self.j);self.pg_fail='BEFORE_PREPARE';self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p,503);self.assertEqual(read(self.j),before)
+        with self.store.txn() as db:self.assertIsNone(db.execute('SELECT token FROM authority').fetchone()[0])
+        self.pg_fail=None;self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p)
+    def test_r6_after_commit_loss_keeps_exact_pending_and_freeze(self):
+        w,p=self.attempt();t=p['transition'];self.pg_fail='BEFORE_CONFIRM';self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p,503);self.assertEqual(read(self.j)[2]['pendingJob']['status'],'PENDING')
+        with self.store.txn() as db:self.assertIsNotNone(db.execute('SELECT token FROM authority').fetchone()[0])
+        self.recover();self.pg_fail='BEFORE_JOURNAL';self.rpc_pending(w,'APPEND_FROZEN_PENDING_JOB',{'transition':t},503)
+        bad={**t,'jobId':u()};self.rpc_pending(w,'FREEZE_PENDING_JOB_UNKNOWN',{'transition':bad},503);self.assertEqual(read(self.j)[2]['pendingJob']['status'],'PENDING')
+        self.rpc_pending(w,'FREEZE_PENDING_JOB_UNKNOWN',{'transition':t});self.assertEqual(read(self.j)[2]['pendingJob']['status'],'UNKNOWN_PENDING')
+    def test_r6_append_response_loss_exact_unknown(self):
+        w,p=self.attempt();t=p['transition'];self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p);self.pg_fail='AFTER_RESPONSE_SIGN';self.rpc_pending(w,'APPEND_FROZEN_PENDING_JOB',{'transition':t},503);self.assertEqual(read(self.j)[2]['pendingJob']['status'],'APPENDED')
+        self.recover();self.pg_fail='BEFORE_JOURNAL';self.rpc_pending(w,'FREEZE_PENDING_JOB_UNKNOWN',{'transition':t});self.assertEqual(read(self.j)[2]['pendingJob']['status'],'UNKNOWN_APPENDED');self.rpc_pending(w,'APPEND_FROZEN_PENDING_JOB',{'transition':t},503)
+
+    def test_r6_after_release_discards_reply(self):
+        w,p=self.attempt();t=p['transition'];self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p);self.pg_fail='AFTER_RELEASE';self.rpc_pending(w,'APPEND_FROZEN_PENDING_JOB',{'transition':t},503);self.assertEqual(read(self.j)[2]['pendingJob']['status'],'APPENDED')
+        with self.store.txn() as db:self.assertIsNone(db.execute('SELECT token FROM authority').fetchone()[0])
+        self.rpc_pending(w,'FREEZE_PENDING_JOB_UNKNOWN',{'transition':t});self.assertEqual(read(self.j)[2]['pendingJob']['status'],'UNKNOWN_APPENDED')
+    def test_r6_prepared_old_state_remains_held(self):
+        w,p=self.attempt();before=read(self.j);self.pg_fail='BEFORE_COMMIT';self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p,503);self.assertEqual(read(self.j),before)
+        with self.store.txn() as db:self.assertIsNotNone(db.execute('SELECT token FROM authority').fetchone()[0]);self.assertIsNotNone(db.execute("SELECT pending_seq FROM checkpoint WHERE role='witness'").fetchone()[0])
+        self.pg_fail=None;self.rpc_pending(w,'FREEZE_PENDING_JOB_UNKNOWN',{'transition':p['transition']},503);self.assertEqual(read(self.j),before)
+        with self.assertRaises(Denied):self.recover()
+
+    def test_r6_live_observation_cannot_extend_consent(self):
+        w,p=self.attempt();before=read(self.j);self.pg_revalidation_ms=100;self.pg_delay={'BEFORE_PREPARE':.25}
+        self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p,503);self.assertEqual(read(self.j),before)
+        with self.store.txn() as db:self.assertIsNone(db.execute('SELECT token FROM authority').fetchone()[0])
+        self.pg_delay={};self.pg_revalidation_ms=4000;self.rpc_pending(w,'PREPARE_FROZEN_PENDING_JOB',p)
+
+if __name__=='__main__':
+    names=[n for n in dir(CustodyTests) if n.startswith('test_r6_')]+['test_r5_pending_no_effect','test_r5_pending_applied_write','test_r5_pending_applied_publish','test_r5_pending_tampered_original_and_missing_revalidation']
+    r=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(CustodyTests(n) for n in names));raise SystemExit(not r.wasSuccessful())
+

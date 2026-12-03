@@ -211,9 +211,10 @@ async function reconcilePendingJob(pool,c,jid,rid,evidence,signal){
   const bundle={terminal:terminal.envelope,directory:d.envelope,source:observations[0].envelope,target:observations[1].envelope};
   const {plan,expires}=await proofsChecked(bundle,s,ch,o,false),after=await frozen(s,r,signal);
   if(!same(identity(f),identity(after))||!fresh(expires)||!fresh(f.expiresMs)||!same(r,await read(db,s,jid,rid)))deny('PENDING_JOB_PREPARE_DIVERGED');
-  cancelled(signal);const t=transition(r,o,ch,plan,bundle);attempted=t;
+  cancelled(signal);const t=transition(r,o,ch,plan,bundle);
+  const live=c.pendingJobLiveCustody===undefined?null:await require('./pending-job-r6-custody-review.cjs').attach(db,t,c,signal);attempted=t;
   receipt((await s.witness('PREPARE_FROZEN_PENDING_JOB',{transition:t,challenge:ch,proofs:bundle,originalJob:r.job,originalClaim:r.claim,operatorEvidence:s.evidence},signal)).value,t,'FROZEN_PENDING');
-  await stage(db,r,t,plan);cancelled(signal);if(!fresh(expires))deny('PENDING_JOB_PROOF_EXPIRED');
+  await stage(db,r,t,plan);if(live){verifyAfter(await read(db,s,jid,rid),r,t,plan);await live.staged();}cancelled(signal);if(!fresh(expires))deny('PENDING_JOB_PROOF_EXPIRED');
   receipt((await s.witness('APPEND_FROZEN_PENDING_JOB',{transition:t},signal)).value,t,'FROZEN_APPENDED');
   const staged=await read(db,s,jid,rid);verifyAfter(staged,r,t,plan);
   const h=await historical(s,staged,jid,rid,signal);

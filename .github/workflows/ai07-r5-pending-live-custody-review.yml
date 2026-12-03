@@ -1,4 +1,4 @@
-name: AI-07 R5 Pending Live Custody Lab
+name: AI-07 R6 Pending Live Custody Lab
 on:
   push:
     branches:
@@ -21,12 +21,12 @@ jobs:
         with:
           python-version: '3.13'
       - run: npm ci --ignore-scripts
-      - name: Verify exact R5 and existing client dependencies
+      - name: Verify exact R6 overlay and preserved CAS
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git hash-object test/ai07/transfer-pending-job-provider-review.cjs)" = 7876249525944e3b46cc25d48695fc99674f2a54
+          test "$(git hash-object test/ai07/transfer-pending-job-provider-review.cjs)" = 2fa0d3d7a1da87a5b8ffef089f4c985772862fb2
           test "$(git hash-object test/ai02/legacy-terminal-provider-review.cjs)" = 73ca57c1062d0cf49fad235dd9c8884a38763524
           test "$(git hash-object sql/transfer-pending-job-reconciliation-review.sql)" = 1918c2d98f5b55d00140451fd946ae281580ed42
           work="$RUNNER_TEMP/nx07-r5-exact"
@@ -48,18 +48,33 @@ jobs:
           PY
           cp test/ai07/fixtures/ai03-r5-extra/test_r4_pending.py "$work/"
           cp test/ai07/fixtures/ai03-r5-extra/test_r5_pending.py "$work/"
+          overlay=test/ai07/fixtures/ai03-r6-exact-overlay.txt
+          echo "b7d6b671f2136b2bca59f9f7b7083dacb9a56207b3568ed08ed5b795eac1285e  $overlay" | sha256sum -c -
+          python - "$overlay" "$work" <<'PY'
+          import sys,re,hashlib
+          from pathlib import Path
+          raw=Path(sys.argv[1]).read_bytes();out=Path(sys.argv[2]);pos=0;names=set()
+          while pos<len(raw):
+              m=re.match(rb'===== FILE ([a-z0-9_]+[.]py) \\| bytes=(\\d+) \\| SHA256=([0-9a-f]{64}) =====\\n',raw[pos:])
+              assert m
+              n=m[1].decode();start=pos+m.end();end=start+int(m[2]);b=raw[start:end]
+              assert n not in names and len(b)==int(m[2]) and hashlib.sha256(b).hexdigest()==m[3].decode() and raw[end:end+1]==b'\\n'
+              (out/n).write_bytes(b);names.add(n);pos=end+1
+          assert len(names)==12
+          print('R6 overlay 12/12 PASS')
+          PY
           cd "$work"
           echo "be5c78f47f66cf1e0fabf8e7a4f62512d364c5b3cc2629fc143849762f4a4399  test_r4_pending.py" | sha256sum -c -
-          echo "e7261246711c858dc83b5ccc5dfa3e6b490f3c02b979b674c0da422b493b8950  test_r5_pending.py" | sha256sum -c -
-          python -m pip install -r requirements.txt
+          echo "57a6b8340392a56d5561e11a4fec6b457caed2debf78ca2a5e7028db21cdb310  test_r5_pending.py" | sha256sum -c -
+          python -m pip install -r requirements.txt 'psycopg[binary]==3.2.10'
           echo "PYTHONPATH=$work" >> "$GITHUB_ENV"
-      - name: Actual PG16 plus exact R5 persisted multi-device provider LAB
+      - name: Actual PG16 plus exact R6 persisted multi-device provider LAB
         shell: bash
         run: |
           set -euo pipefail
           test "$(id -u)" != 0
           export PATH="/usr/lib/postgresql/16/bin:$PATH"
           initdb --version
-          node --import tsx test/ai07/r5-pending-runtime-integration.cjs | tee "$RUNNER_TEMP/r5-pending-lab.log"
-          grep -Fx 'R5_PENDING_LAB 7/7 PASS; provider live_guard absent; mutation security acceptance HOLD' "$RUNNER_TEMP/r5-pending-lab.log"
-          grep -Fx 'R5_PENDING_OBSERVER_ACL PASS' "$RUNNER_TEMP/r5-pending-lab.log"
+          node --import tsx test/ai07/r6-pending-runtime-integration.cjs | tee "$RUNNER_TEMP/r5-pending-lab.log"
+          grep -Fx 'R6_PENDING_LAB 7/7 PASS; actual R6 live custody; LAB ONLY' "$RUNNER_TEMP/r5-pending-lab.log"
+          grep -Fx 'R6_PENDING_OBSERVER_ACL PASS' "$RUNNER_TEMP/r5-pending-lab.log"
