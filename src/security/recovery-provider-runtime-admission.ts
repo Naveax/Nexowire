@@ -140,6 +140,7 @@ export class ProtectedSupervisorStatusPipe{
     if(!(input instanceof Readable)||!(output instanceof Writable)||input.destroyed||output.destroyed)return deny('SUPERVISOR_PIPE_REQUIRED');
     this.#input=input;this.#output=output;input.pause();
   }
+  invalidate(){this.#failed=true;this.#input.destroy();this.#output.destroy();}
   async exchange(raw:Buffer,timeout:number,signal?:AbortSignal):Promise<Buffer>{
     if(this.#used||this.#failed||this.#input.destroyed||this.#output.destroyed||raw.length<1||raw.length>32768||
       raw.includes(10)||!Number.isSafeInteger(timeout)||timeout<100||timeout>2500)return deny('SUPERVISOR_PIPE_DENIED');
@@ -206,12 +207,14 @@ function channel(config:RecoveryProviderEndpoint,path:string,domain:string,r:Pic
       }catch{finish('UNKNOWN');}
     });
     const late=()=>signal?.aborted||process.hrtime.bigint()-started>=BigInt(timeout)*1000000n;
+    try{
     if(late())deny('LATE');const {value:p,envelope:receipt}=verifiedEnvelope(parse(body.toString('utf8')),key);
     fields(p,['domain','action','authorityId','storeId','nonce','requestSha256','issuedMs','expiresMs','result']);
     if(p.domain!==domain||p.action!==action||p.authorityId!==r.authorityId||p.storeId!==r.storeId||p.nonce!==req.nonce||p.requestSha256!==sha(raw)||late())deny('BINDING_DENIED');
     const time=clock.checked(clockStart);const expiresMs=validateRecoveryRuntimeFreshness(p,time.now,undefined,time.expiryNow);
-    const assertFresh=()=>{signal?.throwIfAborted();if(late())deny('LATE');const current=clock.checked(clockStart);validateRecoveryRuntimeFreshness(p,current.now,undefined,current.expiryNow);};
+    const assertFresh=()=>{try{signal?.throwIfAborted();if(late())deny('LATE');const current=clock.checked(clockStart);validateRecoveryRuntimeFreshness(p,current.now,undefined,current.expiryNow);}catch(e){supervisor?.invalidate();throw e;}};
     return {value:object(p.result),expiresMs,receipt,assertFresh};
+    }catch(e){supervisor?.invalidate();throw e;}
   };
 }
 const admissionDomain='nexowire.lifecycle.runtime-admission.v1';
@@ -554,7 +557,7 @@ export class ProtectedRecoveryRebootAdmin{
    * The provider still checks current boot, original archive, current consent,
    * permanent old-operation fence and live custody on each invocation. */
   async historicalClient(c:RecoveryRuntimeProviderConfig,decision:RecoveryRebootDecision,original:RecoveryRebootOriginal,signal?:AbortSignal){
-    if(!c.durableOperations||c.durableOperations.tenantId!==this.#tenant||
+    if(!c.durableOperations||c.durableOperations.supervisorStatusPipe!==undefined||c.durableOperations.tenantId!==this.#tenant||
       sha(new X509Certificate(c.durableOperations.writer.clientCertificatePem).raw)===this.#adminPrincipal)return deny('REBOOT_DEVICE_CREDENTIAL_REQUIRED');
     const expected=Object.freeze({...original});
     const live=await this.readRebootRecovery(decision,expected,signal);

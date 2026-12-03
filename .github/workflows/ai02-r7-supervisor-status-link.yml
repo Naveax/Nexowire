@@ -1,0 +1,89 @@
+name: AI-02 TypeScript Existing Supervisor Status Link
+on:
+  push:
+    branches: ['agent/nx-02-r7-supervisor-link-20261203']
+    paths:
+      - 'src/security/recovery-provider-runtime-admission.ts'
+      - 'src/security/protected-supervisor-transport.py'
+      - 'test/ai02/r7-supervisor-status-client.*'
+      - '.github/workflows/ai02-r7-supervisor-status-link.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-supervisor-status-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 477134c25aaef6ff0614fcf1904f77f56092266f
+          persist-credentials: false
+          path: ai01
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: ai02
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+        working-directory: ai02
+      - run: npm run typecheck
+        working-directory: ai02
+      - name: Build exact precise UTC module (unsigned LAB only)
+        shell: powershell
+        working-directory: ai02
+        run: |
+          npm exec --yes --package=node-gyp@11.5.0 -- node-gyp rebuild --directory native/recovery-precise-clock
+          if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
+          $p=(Resolve-Path 'native/recovery-precise-clock/build/Release/nx_recovery_clock.node').Path
+          "NX_TEST_PRECISE_CLOCK_PATH=$p" >> $env:GITHUB_ENV
+      - run: python -m pip install --disable-pip-version-check cryptography==46.0.4
+      - name: Actual native worker and two-hop provider transport
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $repo=(Resolve-Path ai01).Path
+          $ai02=(Resolve-Path ai02).Path
+          if((git -C $repo rev-parse HEAD).Trim() -cne '477134c25aaef6ff0614fcf1904f77f56092266f'){throw 'AI01_HEAD_MISMATCH'}
+          if((git -C $ai02 rev-parse HEAD).Trim() -cne '${{ github.sha }}'){throw 'AI02_HEAD_MISMATCH'}
+          $work=Join-Path $env:RUNNER_TEMP ('nx-supervisor-tls-'+[guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $work | Out-Null
+          try{
+            $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+            $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+            $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+            $worker=Join-Path $work 'worker.exe'
+            $inspect=Join-Path $work 'inspect.exe'
+            $batch=Join-Path $work 'build.cmd'
+            $commands=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
+              ('cl.exe /nologo /W4 /WX /wd4505 /O2 /utf-8 /Fo:"'+(Join-Path $work 'worker.obj')+'" /Fe:"'+$worker+'" "'+(Join-Path $repo 'native/windows-protected-supervisor-worker.c')+'" bcrypt.lib advapi32.lib'),
+              'if errorlevel 1 exit /b 1',
+              ('cl.exe /nologo /W4 /WX /O2 /utf-8 /Fo:"'+(Join-Path $work 'inspect.obj')+'" /Fe:"'+$inspect+'" "'+(Join-Path $repo 'test/fixtures/windows-ordinary-writer-r5-boundary-native.c')+'" bcrypt.lib'),
+              'exit /b %errorlevel%')
+            [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
+            & cmd.exe /d /c $batch
+            if($LASTEXITCODE -ne 0){throw 'BUILD_FAILED'}
+            Write-Host "NX_WORKER_SHA256 $((Get-FileHash $worker -Algorithm SHA256).Hash)"
+            & python (Join-Path $repo 'test/ai01/r6-exact-provider.py') $ai02 $work
+            if($LASTEXITCODE -ne 0){throw 'EXACT_PROVIDER_FAILED'}
+            $env:NX_REPO=$repo
+            $env:NX_WORKER=$worker
+            $env:NX_INSPECT=$inspect
+            $env:PYTHONPATH=$work
+            $env:TEMP=$work
+            $env:TMP=$work
+            $env:TMPDIR=$work
+            $env:PATH='C:\Program Files\Git\usr\bin;'+$env:PATH
+            & python -u (Join-Path $ai02 'test/ai02/r7-supervisor-status-client.py')
+            if($LASTEXITCODE -ne 0){throw 'SUPERVISOR_TRANSPORT_FAILED'}
+          }finally{
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+          }
