@@ -60,7 +60,8 @@ static BOOL nx_supervisor_protected_file_acl(HANDLE h){
     if(head->AceSize<sizeof(ACCESS_ALLOWED_ACE))goto done;
     ACCESS_ALLOWED_ACE *ace=(ACCESS_ALLOWED_ACE*)raw;
     PSID sid=(PSID)&ace->SidStart;
-    if(!IsValidSid(sid)||GetLengthSid(sid)>head->AceSize-FIELD_OFFSET(ACCESS_ALLOWED_ACE,SidStart))goto done;
+    const DWORD sidBytes=(DWORD)head->AceSize-(DWORD)FIELD_OFFSET(ACCESS_ALLOWED_ACE,SidStart);
+    if(!IsValidSid(sid)||GetLengthSid(sid)>sidBytes)goto done;
     if(head->AceType==ACCESS_ALLOWED_ACE_TYPE&&(ace->Mask&writes)&&!nx_supervisor_trusted_sid(sid))goto done;
   }
   ok=TRUE;
