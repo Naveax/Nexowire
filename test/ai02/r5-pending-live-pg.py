@@ -150,7 +150,7 @@ def main():
     db.execute('ROLLBACK');denied(guard.assert_held);unchanged(x)
    ok('R5_PENDING_MVCC_ORIGINAL_VS_STAGED_AND_ROLLBACK')
    x=seed(outcome='NO_EFFECT');tr=trans(x);t=tr[0]
-   with connect(recon) as db:
+   with contextlib.closing(connect(recon)) as db:
     db.execute('BEGIN');read_db(db,x);attach(db,t);g=PendingJobLiveObservation(reader,t);stage_db(db,tr);g.assert_held()
     pid=db.execute('SELECT pg_backend_pid()').fetchone()[0]
     with connect(admin) as a:assert a.execute('SELECT pg_terminate_backend(%s,1000)',(pid,)).fetchone()[0] is True

@@ -2,7 +2,7 @@
 No provider source edit, no runtime factory, no extra anchor lock.
 The observer sees committed original tuples, not staged uncommitted rows.
 """
-import contextlib
+import contextlib,copy
 from psycopg.types.json import Jsonb
 def observe_pending_job(db,t):
     if not db.autocommit:raise ValueError('PENDING_LIVE_READER_AUTOCOMMIT_REQUIRED')
@@ -13,8 +13,11 @@ def observe_pending_job(db,t):
 
 class PendingJobLiveObservation:
     def __init__(self,connect,t):
-        self.t=t;self.connect=connect
-        with contextlib.closing(connect()) as db:self.original=observe_pending_job(db,t)
+        self.t=copy.deepcopy(t);self.connect=connect
+        with contextlib.closing(connect()) as db:
+            db.execute("SET statement_timeout='500ms'")
+            db.execute("SET lock_timeout='300ms'")
+            self.original=observe_pending_job(db,self.t)
     def assert_held(self):
         # No cached permit. Every check opens a bounded independent read-only
         # observation, never a competing FOR UPDATE; equality binds identity.

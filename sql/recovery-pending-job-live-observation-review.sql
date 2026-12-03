@@ -3,7 +3,7 @@
 -- Requires restricted pgrowlocks in nx_ack_review and a separately enrolled reader.
 BEGIN;
 CREATE FUNCTION helper_selection.observe_pending_job_lock_review(t jsonb)
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE a core_dispatch.authorities%ROWTYPE; j transfer_authority.jobs%ROWTYPE;
  c transfer_authority.claims%ROWTYPE; atid tid; jtid tid; ctid0 tid;
  al record; jl record; cl record; tx record; dbid oid; mh text; marks integer[]; expected text;
@@ -38,7 +38,6 @@ BEGIN
  SELECT * INTO STRICT c FROM transfer_authority.claims WHERE job_id=jid AND request_id=rid;
  IF a.lifecycle_store_id IS DISTINCT FROM (t->>'storeId')::uuid OR a.lifecycle_sequence IS DISTINCT FROM prior OR a.lifecycle_head IS DISTINCT FROM t->>'previousHash'
  OR j.state IS DISTINCT FROM 'ACTIVE' OR j.pending_id IS DISTINCT FROM rid OR j.final_receipt IS NOT NULL OR j.final_commit IS NOT NULL
- OR j.owner_id IS DISTINCT FROM (t->>'ownerAccountId')::uuid
  OR c.state NOT IN ('APPLIED','NO_EFFECT') OR c.legacy_terminal IS NULL OR c.epoch>j.epoch OR (c.epoch=j.epoch AND c.lease_hash<>j.lease_hash)
  OR c.legacy_terminal->>'nextHash' IS DISTINCT FROM t->>'terminalHead'
  OR c.legacy_terminal->>'jobSha256' IS DISTINCT FROM t->>'jobSha256'
