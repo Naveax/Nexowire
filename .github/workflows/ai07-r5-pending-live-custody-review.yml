@@ -1,0 +1,65 @@
+name: AI-07 R5 Pending Live Custody Lab
+on:
+  push:
+    branches:
+      - agent/nx-07-r5-pending-live-custody-review-20261203
+permissions:
+  contents: read
+jobs:
+  pending-live-custody:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: npm ci --ignore-scripts
+      - name: Verify exact R5 and existing client dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git hash-object test/ai07/transfer-pending-job-provider-review.cjs)" = 7876249525944e3b46cc25d48695fc99674f2a54
+          test "$(git hash-object test/ai02/legacy-terminal-provider-review.cjs)" = 73ca57c1062d0cf49fad235dd9c8884a38763524
+          test "$(git hash-object sql/transfer-pending-job-reconciliation-review.sql)" = 1918c2d98f5b55d00140451fd946ae281580ed42
+          work="$RUNNER_TEMP/nx07-r5-exact"
+          mkdir "$work"
+          fixture=test/ai07/fixtures/ai03-r5-signer-exact.txt
+          echo "24102d407e48162fda0931dae9be1ffc058f08d8c248be9b111760cc45a9c3cf  $fixture" | sha256sum -c -
+          python - "$fixture" "$work" <<'PY'
+          import sys,re,hashlib
+          from pathlib import Path
+          raw=Path(sys.argv[1]).read_bytes();out=Path(sys.argv[2]);pos=0;names=set()
+          while pos<len(raw):
+              m=re.match(rb'===== FILE ([a-z0-9_]+[.](?:py|txt)) \| bytes=(\d+) \| SHA256=([0-9a-f]{64}) =====\n',raw[pos:])
+              assert m
+              n=m[1].decode();start=pos+m.end();end=start+int(m[2]);b=raw[start:end]
+              assert n not in names and len(b)==int(m[2]) and hashlib.sha256(b).hexdigest()==m[3].decode() and raw[end:end+1]==b'\n'
+              (out/n).write_bytes(b);names.add(n);pos=end+1
+          assert len(names)==18
+          print('R5 exact fixture 18/18 PASS')
+          PY
+          cp test/ai07/fixtures/ai03-r5-extra/test_r4_pending.py "$work/"
+          cp test/ai07/fixtures/ai03-r5-extra/test_r5_pending.py "$work/"
+          cd "$work"
+          echo "be5c78f47f66cf1e0fabf8e7a4f62512d364c5b3cc2629fc143849762f4a4399  test_r4_pending.py" | sha256sum -c -
+          echo "e7261246711c858dc83b5ccc5dfa3e6b490f3c02b979b674c0da422b493b8950  test_r5_pending.py" | sha256sum -c -
+          python -m pip install -r requirements.txt
+          echo "PYTHONPATH=$work" >> "$GITHUB_ENV"
+      - name: Actual PG16 plus exact R5 persisted multi-device provider LAB
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          node --import tsx test/ai07/r5-pending-runtime-integration.cjs | tee "$RUNNER_TEMP/r5-pending-lab.log"
+          grep -Fx 'R5_PENDING_LAB 7/7 PASS; provider live_guard absent; mutation security acceptance HOLD' "$RUNNER_TEMP/r5-pending-lab.log"
+          grep -Fx 'R5_PENDING_OBSERVER_ACL PASS' "$RUNNER_TEMP/r5-pending-lab.log"
