@@ -1,3 +1,4 @@
+import {requireWindowsProtectedWriterAdmission,windowsProtectedWriterAdmissionPowerShell} from '../security/windows-protected-writer-admission.js';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
@@ -342,6 +343,7 @@ export function buildHubBootLauncher(input: {
     "$env:PATH='C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\WindowsPowerShell\\v1.0'",
     "$env:PSModulePath='C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules'",
     MACHINE_STARTUP_ADMISSION_PS,
+    windowsProtectedWriterAdmissionPowerShell('SYSTEM_HUB'),
   ];
   // The AtStartup task inherits MACHINE environment, not the elevated
   // install shell's isolated environment. Remove all ambient Nexowire
@@ -1232,7 +1234,7 @@ export async function uninstallHubBootLifecycle(
   userHubRestored: boolean;
 }> {
   assertCanonicalHubBootTaskNames(options);
-  throw new Error('HUB_BOOT_UNINSTALL_COORDINATED_RECOVERY_REQUIRED');
+  return requireWindowsProtectedWriterAdmission('SYSTEM_HUB',new Error('HUB_BOOT_UNINSTALL_COORDINATED_RECOVERY_REQUIRED'));
 }
 
 export interface WindowsRebootAgentTaskEvidence {

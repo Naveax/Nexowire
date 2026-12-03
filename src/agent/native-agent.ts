@@ -1,3 +1,4 @@
+import {requireWindowsProtectedWriterAdmission} from '../security/windows-protected-writer-admission.js';
 import { randomUUID } from 'node:crypto';
 import { executeTrustedNativeMutation, type TrustedNativeMutationProvider } from './native-atomic-effect-admission.js';
 import { NATIVE_TRANSFER_CAPABILITIES, isNativeTransferCapability, executeNativeTransferWire } from './native-transfer-wire.js';
@@ -475,6 +476,9 @@ export async function runNativeAgent(
   if(trustedTransferLifetime?.aborted)throw Error('TRANSFER_HELPER_RUNTIME_LEASE_RELEASED');
   if(trustedTransferShutdown?.aborted)throw Error('PROTECTED_RUNTIME_STOPPED');
   const preloginBootstrap=getWindowsPreloginAgentMode(env);
+  // Both Windows Agent entrypoints initialize mutable identity/journal state.
+  // No protected supervisor transport is installed: deny before those writes.
+  if(process.platform==='win32')requireWindowsProtectedWriterAdmission(preloginBootstrap?'PRELOGIN_AGENT':'NATIVE_AGENT');
   if(preloginBootstrap){
     // No user-writable code, owner DPAPI, identity creation, or journal I/O
     // may precede the privileged bootstrap's independent trust verification.
@@ -780,6 +784,7 @@ export async function runNativeAgent(
                 // reconnect/restart cannot silently repeat a shell or write.
                 const mutation = !isReadOnlyCapability(request.data.capability);
                 if (mutation) {
+                  if(process.platform==='win32')requireWindowsProtectedWriterAdmission(preloginBootstrap?'PRELOGIN_AGENT':'NATIVE_AGENT');
                   if(!remoteCas){
                     throw new MutationCasError('CAS_CONFIGURATION_REQUIRED',
                       'Remote mutation reservation unavailable; read-only access remains enabled.');
@@ -862,7 +867,7 @@ export async function runNativeAgent(
                   // Opt-in mode refuses effects when the independently trusted
                   // authority is unavailable; do not infer a grant from the wire.
                   const data = mutation &&
-                    (nativeTransferRequest||env.NEXOWIRE_AGENT_REQUIRE_ATOMIC_EFFECT_ADMISSION === '1')
+                    (process.platform==='win32'||nativeTransferRequest||env.NEXOWIRE_AGENT_REQUIRE_ATOMIC_EFFECT_ADMISSION === '1')
                     ? await executeTrustedNativeMutation({
                         provider: trustedNativeMutationProvider,
                         deviceId: identity.id,

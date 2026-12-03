@@ -1,3 +1,4 @@
+import {requireWindowsProtectedWriterAdmission} from './security/windows-protected-writer-admission.js';
 import path from 'node:path';
 import type { NexowireConfig } from './config.js';
 import { AuditLog } from './audit/log.js';
@@ -26,6 +27,10 @@ export function requireBoundRemoteMutationAuthorization(
 }
 
 export async function createRuntime(config: NexowireConfig, protectedAtomic?: {requireAtomicMutationAuthority:true}) {
+  // Windows Hub initializes mutable stores before listening. Direct CLI and
+  // alternate launcher paths must not bypass the scheduled writer boundary.
+  if(process.platform==='win32')requireWindowsProtectedWriterAdmission(
+    path.win32.resolve(config.stateDir).toLowerCase()==='c:\\programdata\\nexowire\\hub-state'?'SYSTEM_HUB':'MANUAL');
   if(protectedAtomic && (protectedAtomic.requireAtomicMutationAuthority!==true || config.remoteAgentAuthOnly!==true))
     throw Error('PROTECTED_HUB_ATOMIC_REMOTE_ONLY_REQUIRED');
   const devices = new DeviceDirectory(config.stateDir);

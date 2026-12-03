@@ -1,3 +1,4 @@
+import {requireWindowsProtectedWriterAdmission,type WindowsProtectedWriterRole} from '../security/windows-protected-writer-admission.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { verifyWindowsKernelJob } from './windows-job-kernel-attestation.js';
@@ -329,7 +330,7 @@ export async function requestWindowsJobStop(launch: WindowsJobLaunch): Promise<'
  * registration or explicit activation is denied until the existing task
  * launcher is independently migrated and accepted. A legacy receipt is
  * historical ownership information, not a v6 activation grant. */
-export function assertScheduledAgentJobMigrationAdmission():void {
-  throw new WindowsJobOwnerError('NATIVE_AGENT_TASK_JOB_PROTOCOL_MIGRATION_REQUIRED',
-    'NATIVE_AGENT_TASK_JOB_PROTOCOL_MIGRATION_REQUIRED: NWJOB3 scheduled admission is not v6.');
+export function assertScheduledAgentJobMigrationAdmission(role:Extract<WindowsProtectedWriterRole,'PRELOGIN_AGENT'|'NATIVE_AGENT'|'SCHEDULER_FORWARD'>='SCHEDULER_FORWARD'):void {
+  requireWindowsProtectedWriterAdmission(role,new WindowsJobOwnerError('NATIVE_AGENT_TASK_JOB_PROTOCOL_MIGRATION_REQUIRED',
+    'NATIVE_AGENT_TASK_JOB_PROTOCOL_MIGRATION_REQUIRED: NWJOB3 scheduled admission is not v6.'));
 }

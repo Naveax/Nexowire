@@ -1,3 +1,4 @@
+import {requireWindowsProtectedWriterAdmission} from './windows-protected-writer-admission.js';
 /**
  * The existing SYSTEM Hub and Highest Broker launchers share this admission
  * boundary. It does not launch a process, repair ACLs, delete a fence, or
@@ -110,7 +111,7 @@ export function assertMachineStartupStateReadOnly():void{
  * before staging, ACL changes or detached script creation. Not a rollback
  * verifier; no environment, caller flag or fixture key can bypass it. */
 export function assertOnlineMachineCutoverAdmission():void{
-  throw Error('MACHINE_UPDATE_CANONICAL_STARTUP_AUTHORITY_REQUIRED');
+  requireWindowsProtectedWriterAdmission('MANUAL',Error('MACHINE_UPDATE_CANONICAL_STARTUP_AUTHORITY_REQUIRED'));
 }
 
 /** Direct boot-install is a legacy-to-SYSTEM cutover, not a normal boot.
@@ -118,5 +119,5 @@ export function assertOnlineMachineCutoverAdmission():void{
  * Keep the existing lifecycle implementation for a future independently
  * authorized admission, with no positive fallback or caller override. */
 export function assertNewSystemHubCutoverAdmission():void{
-  throw Error('AI04_SIGNED_SQLITE_RECOVERY_AUTHORITY_REQUIRED');
+  requireWindowsProtectedWriterAdmission('SYSTEM_HUB',Error('AI04_SIGNED_SQLITE_RECOVERY_AUTHORITY_REQUIRED'));
 }

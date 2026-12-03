@@ -1,3 +1,4 @@
+import {requireWindowsProtectedWriterAdmission} from '../security/windows-protected-writer-admission.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
@@ -890,6 +891,7 @@ async function applyLatestLiveUpdateUnlocked(
 export async function applyLatestLiveUpdate(
   options: LiveUpdateOptions = {},
 ): ReturnType<typeof applyLatestLiveUpdateUnlocked> {
+  if(process.platform==='win32')requireWindowsProtectedWriterAdmission('MANUAL');
   try {
     // Reuse the proven atomic directory/owner lock with dead-PID recovery.
     // The update-specific root isolates it from desktop lifecycle operations.
@@ -943,6 +945,10 @@ export async function executeLiveUpdateCapability(
           // A read-only status query cannot replace a concurrent Windows
           // cutover with its earlier snapshot. Cache the exact verified
           // success identity separately, then reread the current state.
+          // Reconciliation changes persistent state; status-only readback is
+          // not an admission capability. Preserve the original state when no
+          // Windows supervisor authority is installed.
+          if(process.platform==='win32')return {data:state};
           await writeMachineReconciliation(options, state);
           state = await readLiveUpdateState(options);
         }

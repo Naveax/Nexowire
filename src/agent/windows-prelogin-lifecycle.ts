@@ -1,3 +1,4 @@
+import {requireWindowsProtectedWriterAdmission} from '../security/windows-protected-writer-admission.js';
 import {randomUUID,createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {promises as fs} from 'node:fs';
@@ -365,6 +366,7 @@ async function assertOwnedStage(plan:SystemAgentPreloginPlan):Promise<StagedMani
 }
 
 export async function stageSystemAgentPrelogin():Promise<SystemAgentPreloginStatus>{
+  if(process.platform==='win32')requireWindowsProtectedWriterAdmission('PRELOGIN_AGENT');
   const plan=planSystemAgentPrelogin(process.execPath,process.argv[1]??'');
   ensureRuntime(plan);
   await verifyHelper(plan);
@@ -469,7 +471,7 @@ export function reviewPreloginInstallRollbackReadback(
 
 /** No real independent terminal/native fence provider exists yet. */
 export function assertPreloginIndependentRecoveryProvider():never{
-  throw Error('PRELOGIN_AGENT_INDEPENDENT_RECOVERY_PROVIDER_REQUIRED');
+  return requireWindowsProtectedWriterAdmission('PRELOGIN_AGENT',Error('PRELOGIN_AGENT_INDEPENDENT_RECOVERY_PROVIDER_REQUIRED'));
 }
 
 async function assertInertInstallStage(plan:SystemAgentPreloginPlan,original:StagedManifest):Promise<void>{
@@ -558,7 +560,7 @@ async function rollbackOwnDisabledRegistration(
  * reboot occurs here. A verified SYSTEM Hub boot task is a prerequisite. */
 export async function installStagedSystemAgentPrelogin():Promise<SystemAgentPreloginStatus>{
   // Do not register a SYSTEM task whose existing launcher lacks the v6 gate.
-  assertScheduledAgentJobMigrationAdmission();
+  assertScheduledAgentJobMigrationAdmission('PRELOGIN_AGENT');
   const plan=planSystemAgentPrelogin(process.execPath,process.argv[1]??'');
   ensureRuntime(plan);
   await verifyHelper(plan);

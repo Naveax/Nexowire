@@ -1,3 +1,4 @@
+import {requireWindowsProtectedWriterAdmission} from '../security/windows-protected-writer-admission.js';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -560,7 +561,7 @@ export { assertNoResidualWindowsTaskOwnerArtifacts };
 async function installWindows(
   options: NativeAgentLifecycleOptions,
 ): Promise<NativeAgentLifecycleStatus> {
-  assertScheduledAgentJobMigrationAdmission();
+  assertScheduledAgentJobMigrationAdmission('NATIVE_AGENT');
   const root = lifecycleRoot(options);
   const launcher = launcherPath(options, 'win32');
   const helper = bundledNativeAgentJobHelper(options);
@@ -960,7 +961,7 @@ async function controlWindows(
   action: 'start' | 'stop' | 'restart',
   options: NativeAgentLifecycleOptions,
 ): Promise<NativeAgentLifecycleStatus> {
-  if(action!=='stop')assertScheduledAgentJobMigrationAdmission();
+  if(action!=='stop')assertScheduledAgentJobMigrationAdmission('NATIVE_AGENT');
   const before = await windowsAgentTaskOwnerReadback(options);
   if (!before.installed || !before.guarded) {
     throw new Error('NATIVE_AGENT_TASK_JOB_GUARD_REQUIRED');
@@ -1032,6 +1033,7 @@ async function controlWindows(
 async function uninstallWindows(
   options: NativeAgentLifecycleOptions,
 ): Promise<{ removed: boolean; name: string }> {
+  requireWindowsProtectedWriterAdmission('NATIVE_AGENT');
   const current = await windowsAgentTaskOwnerReadback(options);
   if (current.installed) {
     // Never unregister or delete the launcher while its Job descendants are unproven.
@@ -1459,7 +1461,7 @@ export async function installNativeAgentLifecycle(
   persistedNativeAgentEnvironment(options.env ?? process.env);
   const platform = platformOf(options);
   if (platform === 'win32') {
-    assertScheduledAgentJobMigrationAdmission();
+    assertScheduledAgentJobMigrationAdmission('NATIVE_AGENT');
     const prepared=await prepareWindowsCoreAgentInstallEnvironment(options.env ?? process.env);
     return await installWindows({...options,env:prepared});
   }

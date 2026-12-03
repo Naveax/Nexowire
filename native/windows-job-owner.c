@@ -393,6 +393,14 @@ int main(void){
     managed=TRUE;
     commandIndex=12;
   }else if(wcscmp(argv[9],L"--"))return 64;
+  // Scheduled NWJOB5/legacy release-marker mode has no protected durable
+  // writer reservation or independent effect authorization. Do not create a
+  // suspended root or honor a pre-existing release marker. Managed NWJOB6
+  // Job lifecycle/STOP is a distinct existing primitive, not this scheduler.
+  if(!managed){
+    fwprintf(stderr,L"NEXOWIRE_WINJOB_ERROR WINDOWS_PROTECTED_WRITER_AUTHORITY_REQUIRED: SCHEDULER_FORWARD/SCHEDULER_RELEASE\n");
+    return 64;
+  }
   const wchar_t *statusPath=argv[2];
   const wchar_t *cwd=wcscmp(argv[4],L"-")==0?NULL:argv[4];
   const wchar_t *releasePath=argv[8];
