@@ -1,0 +1,100 @@
+name: AI-01 isolated R6 held terminal archive
+on:
+  push:
+    branches: ['agent/nx-01-r6-native-historical-20261203']
+    paths:
+      - 'native/windows-ordinary-writer-r6-archive.h'
+      - 'test/fixtures/windows-ordinary-writer-r6-archive-native.c'
+      - 'test/ai01/r6-native-archive.py'
+      - '.github/workflows/ai01-isolated-r6-native-archive.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai01-r6-archive-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  native-r6:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: ai01
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 8cc9da85bcc824389566dc49ddf9de5612605010
+          path: ai02
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact AI02 dependencies
+        working-directory: ai02
+        run: npm ci --ignore-scripts
+      - name: R6 held original terminal envelope with exact provider and client
+        shell: powershell
+        env:
+          EXPECTED_HEAD: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $repo1=(Resolve-Path ai01).Path
+          $repo2=(Resolve-Path ai02).Path
+          if((git -C $repo1 rev-parse HEAD).Trim() -cne $env:EXPECTED_HEAD){throw 'HEAD_MISMATCH'}
+          if((git -C $repo2 rev-parse HEAD).Trim() -cne '8cc9da85bcc824389566dc49ddf9de5612605010'){throw 'AI02_HEAD_MISMATCH'}
+          $pins=@{
+            'native/windows-scheduled-v6-custody.c'='a4941f6b4b0c9dfdb331230a6c8b03c2323e00a9'
+            'native/windows-scheduled-v6-writer-fence.h'='fdd21c1e40fd646be38f0a82b928291701e9d883'
+            'native/windows-ordinary-writer-fence-session.h'='61da28f12166ca0cd5f8244717f9ec1648036d35'
+            'native/windows-ordinary-writer-r5-boundary.h'='c53528a0b65b867c0ac0a2c46131a9197286042e'
+            'native/windows-ordinary-writer-r6-history.h'='d32e0a4ccfef2523b7d18373ca0432bba89a500b'
+            'test/fixtures/windows-ordinary-writer-r6-history-native.c'='8d2493578e6b4cae7e8917268ae18fb00e4d0d73'
+            'test/ai01/r6-native-history.py'='bb32a9d5fa656956c01292967c75e9f8eb25df37'
+            'test/ai01/r6-exact-provider.py'='b8d7b924c0522e71b209c2094c199175539a45f4'
+          }
+          foreach($p in $pins.Keys){if((git -C $repo1 rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "NATIVE_PIN_MISMATCH $p"}}
+          $pins2=@{
+            'src/security/recovery-provider-runtime-admission.ts'='108334cda04ae01c42ccecdbb93ca2b963e5eecf'
+            'test/ai02/r6-historical-client.py'='dd26ddab68dc4ecc2b3a131cbc67eb73692ce7e6'
+            'test/ai02/r6-historical-client.cjs'='9fe48104047e0ec50c74a17b7c6f64b85fa1080a'
+          }
+          foreach($p in $pins2.Keys){if((git -C $repo2 rev-parse "HEAD:$p").Trim() -cne $pins2[$p]){throw "AI02_PIN_MISMATCH $p"}}
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(-not $vs){throw 'MSVC_NOT_FOUND'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $work=Join-Path $env:RUNNER_TEMP ('nx-r6-native-'+[guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $work | Out-Null
+          try{
+            $source=Join-Path $repo1 'test/fixtures/windows-ordinary-writer-r6-archive-native.c'
+            $exe=Join-Path $work 'fixture.exe'
+            $obj=Join-Path $work 'fixture.obj'
+            $batch=Join-Path $work 'build.cmd'
+            $commands=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
+              ('cl.exe /nologo /W4 /WX /wd4505 /O2 /utf-8 /Fo:"'+$obj+'" /Fe:"'+$exe+'" "'+$source+'" bcrypt.lib'),
+              'exit /b %errorlevel%')
+            [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
+            & cmd.exe /d /c $batch
+            if($LASTEXITCODE -ne 0){throw 'NATIVE_BUILD_FAILED'}
+            Write-Host "NX_R6_ARCHIVE_BUILD_PASS $((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash)"
+            & python (Join-Path $repo1 'test/ai01/r6-exact-provider.py') $repo2 $work
+            if($LASTEXITCODE -ne 0){throw 'R6_EXTRACT_FAILED'}
+            & python -m pip install --disable-pip-version-check -r (Join-Path $work 'requirements.txt')
+            if($LASTEXITCODE -ne 0){throw 'DEPENDENCY_FAILED'}
+            $env:NX_R6_NATIVE_EXE=$exe
+            $env:NX_R6_AI02_CLIENT=Join-Path $repo2 'test/ai02/r6-historical-client.py'
+            $env:PYTHONPATH=$work
+            $env:TEMP=$work
+            $env:TMP=$work
+            $env:TMPDIR=$work
+            $env:PATH='C:\Program Files\Git\usr\bin;'+$env:PATH
+            & python -u (Join-Path $repo1 'test/ai01/r6-native-archive.py')
+            if($LASTEXITCODE -ne 0){throw 'R6_NATIVE_TEST_FAILED'}
+          }finally{
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+            Write-Host 'NX_R6_ARCHIVE_CLEANUP_PASS'
+          }
