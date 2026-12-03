@@ -231,6 +231,64 @@ export class ProtectedRecoveryRuntimeAdmission {
     signal?.throwIfAborted();
     return Object.freeze({status:'SETTLED' as const,reservationSha256:digest(scope),effectAuthorized:false as const});
   }
+
+  /** R6 historical readback validates the immutable original scope against
+   * current independently enrolled stable identity. Never rebind old boot,
+   * generation, owner epoch or original registration to the current values. */
+  #historicalScope(input:unknown){
+    if(!this.#durable)return deny('DURABLE_PROVIDER_REQUIRED');
+    const v=object(parse(json(input))),r=this.#r;
+    fields(v,[...registeredScopeFields,'directoryId','directoryGeneration','restoreEpoch','registrationSha256',
+      'tenantId','fileIdentitySha256','writer','operationId','operationNonce','intentSha256','head']);
+    const head=object(v.head);fields(head,['sequence','hash']);
+    if(!['authorityId','storeId','deviceId','installationLineageId','resourceId','ownerAccountId'].every(k=>v[k]===r[k as keyof RecoveryRuntimeRegistration])||
+      v.tenantId!==this.#durable.tenantId||v.fileIdentitySha256!==this.#durable.fileIdentitySha256||
+      !['bootId','sessionEpoch','directoryId','restoreEpoch','operationId'].every(k=>uuid(v[k]))||
+      !['ownerEpoch','generation','directoryGeneration'].every(k=>positive(v[k]))||
+      !['directoryHead','registrationSha256','operationNonce','intentSha256'].every(k=>hex(v[k]))||
+      v.operationNonce==='0'.repeat(64)||v.intentSha256==='0'.repeat(64)||!writers.includes(v.writer as Writer)||
+      !sequence(head.sequence)||!hex(head.hash))return deny('HISTORICAL_SCOPE_DENIED');
+    return Object.freeze({...v,head:Object.freeze({...head})});
+  }
+  #historicalResult(v:Record<string,unknown>,reservation:string,nonce:string,expiresMs:number,signal?:AbortSignal){
+    fields(v,['originalScope','status','reservationSha256','outcome','terminalEvidenceSha256','currentRegistrationSha256','checkpoint','effectAuthorized']);
+    const scope=this.#historicalScope(v.originalScope),checkpoint=object(v.checkpoint);fields(checkpoint,['sequence','hash']);
+    if(v.reservationSha256!==reservation||digest(scope)!==reservation||scope.operationNonce!==nonce||
+      v.currentRegistrationSha256!==this.#r.registrationSha256||v.effectAuthorized!==false||!sequence(checkpoint.sequence)||!hex(checkpoint.hash)||
+      (v.status==='SETTLED'?(!['APPLIED','NO_EFFECT'].includes(String(v.outcome))||!hex(v.terminalEvidenceSha256)||v.terminalEvidenceSha256==='0'.repeat(64)):
+        (!['PENDING','UNKNOWN'].includes(String(v.status))||v.outcome!==null||v.terminalEvidenceSha256!==null)))
+      return deny('HISTORICAL_RECEIPT_DENIED');
+    signal?.throwIfAborted();if(expiresMs<=Date.now())return deny('HISTORICAL_RECEIPT_EXPIRED');
+    return Object.freeze({originalScope:scope,status:v.status,reservationSha256:reservation,outcome:v.outcome,
+      terminalEvidenceSha256:v.terminalEvidenceSha256,currentRegistrationSha256:this.#r.registrationSha256,
+      checkpoint:Object.freeze({...checkpoint}),effectAuthorized:false as const});
+  }
+  /** Explicit status-only lookup; not a release, retry or admission permit. */
+  async readOrdinaryWriterStatus(reservationSha256:string,operationNonce:string,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();if(!this.#durable)return deny('DURABLE_PROVIDER_REQUIRED');
+    if(!hex(reservationSha256)||!hex(operationNonce)||operationNonce==='0'.repeat(64))return deny('HISTORICAL_SCOPE_DENIED');
+    const {value,expiresMs}=await this.#durable.writer('READ_ORDINARY_WRITER_STATUS',
+      {reservationSha256,operationNonce,currentRegistrationSha256:this.#r.registrationSha256},signal);
+    return this.#historicalResult(value,reservationSha256,operationNonce,expiresMs,signal);
+  }
+  /** Explicit R6 settlement only. The independent provider must verify live
+   * current custody, archived original terminal evidence and permanent old-op
+   * fence. A prior status or digest is NEVER a permit. No implicit retry. */
+  async settleHistoricalOrdinaryWriter(originalScope:unknown,input:OrdinaryWriterSettlement,operatorEvidence:Uint8Array,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();if(!this.#durable)return deny('DURABLE_PROVIDER_REQUIRED');
+    const scope=this.#historicalScope(originalScope),v=object(parse(json(input)));
+    fields(v,['reservationSha256','outcome','terminalEvidenceSha256']);
+    if(v.reservationSha256!==digest(scope)||!['APPLIED','NO_EFFECT'].includes(String(v.outcome))||
+      !hex(v.terminalEvidenceSha256)||v.terminalEvidenceSha256==='0'.repeat(64)||
+      !(operatorEvidence instanceof Uint8Array)||operatorEvidence.byteLength<32||operatorEvidence.byteLength>8192)
+      return deny('HISTORICAL_SETTLEMENT_DENIED');
+    const {value,expiresMs}=await this.#durable.writer('SETTLE_HISTORICAL_ORDINARY_WRITER',
+      {scope,...v,currentRegistrationSha256:this.#r.registrationSha256,operatorEvidence:Buffer.from(operatorEvidence).toString('base64url')},signal);
+    const result=this.#historicalResult(value,String(v.reservationSha256),String(scope.operationNonce),expiresMs,signal);
+    if(result.status!=='SETTLED'||!same(result.originalScope,scope)||result.outcome!==v.outcome||result.terminalEvidenceSha256!==v.terminalEvidenceSha256)
+      return deny('HISTORICAL_SETTLEMENT_DENIED');
+    return result;
+  }
   /** Explicit issuance attempt for isolated acceptance/audit only. This is a
    * mutation, not readback: the server owns independent PG lock and durable
    * one-use reservation. No cached inspectCommittedConsume result accepted.

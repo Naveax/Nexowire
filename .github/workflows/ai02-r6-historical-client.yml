@@ -1,0 +1,51 @@
+name: AI-02 R6 Historical Client
+on:
+  push:
+    branches:
+      - agent/nx-02-r5-final-authority-20261203
+    paths:
+      - 'src/security/recovery-provider-runtime-admission.ts'
+      - 'test/ai02/r6-historical-*'
+      - 'test/ai02/fixtures/ai03-r6-historical-overlay.txt'
+      - '.github/workflows/ai02-r6-historical-client.yml'
+permissions:
+  contents: read
+jobs:
+  historical:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Exact R6 provider overlay, real client historical tests only
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          python - "$work" <<'PY'
+          import sys,re,hashlib
+          from pathlib import Path
+          out=Path(sys.argv[1])
+          for name,count in [('ai03-r5-signer-exact.txt',18),('ai03-r6-historical-overlay.txt',9)]:
+              raw=(Path('test/ai02/fixtures')/name).read_bytes();pos=0;names=set()
+              while pos<len(raw):
+                  m=re.match(rb'===== FILE ([a-z0-9_]+[.](?:py|txt)) \| bytes=(\d+) \| SHA256=([0-9a-f]{64}) =====\n',raw[pos:])
+                  assert m
+                  n=m[1].decode();start=pos+m.end();end=start+int(m[2]);b=raw[start:end]
+                  assert n not in names and len(b)==int(m[2]) and hashlib.sha256(b).hexdigest()==m[3].decode() and raw[end:end+1]==b'\n'
+                  (out/n).write_bytes(b);names.add(n);pos=end+1
+              assert len(names)==count
+          PY
+          cp test/ai02/fixtures/ai03-r5-multi-exact.py "$work/test_r5_multi_device.py"
+          python -m pip install -r "$work/requirements.txt"
+          PYTHONPATH="$work" python -u test/ai02/r6-historical-client.py
