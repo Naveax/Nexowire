@@ -137,7 +137,7 @@ export class ProtectedSupervisorStatusPipe{
   #used=false;#failed=false;
   readonly #input:Readable;readonly #output:Writable;
   constructor(input:Readable,output:Writable){
-    if(!(input instanceof Readable)||!(output instanceof Writable)||input.destroyed||output.destroyed)return deny('SUPERVISOR_PIPE_REQUIRED');
+    if(!(input instanceof Readable)||!(output instanceof Writable)||input.destroyed||output.destroyed)throw Error('RECOVERY_RUNTIME_SUPERVISOR_PIPE_REQUIRED');
     this.#input=input;this.#output=output;input.pause();
   }
   invalidate(){this.#failed=true;this.#input.destroy();this.#output.destroy();}
