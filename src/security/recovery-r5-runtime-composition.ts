@@ -48,6 +48,6 @@ export async function prepareR5ThreeListenerComposition(c:ProtectedTransferServi
 export function bindR6ThreeListenerRuntimeConfiguration(c:ProtectedTransferServicesStartup,provider:ProtectedRecoveryRuntimeAdmission){
   if(!(provider instanceof ProtectedRecoveryRuntimeAdmission)||
      (c.r6RuntimeAdmission!==undefined&&c.r6RuntimeAdmission!==provider))throw Error('R6_COMPOSITION_PROVIDER_MISMATCH');
-  inspect(c);provider.assertComposition(c);
-  return Object.freeze({...c,r6RuntimeAdmission:provider});
+  inspect(c);const bound=provider.bindCompositionClock(c);
+  return Object.freeze({...bound,r6RuntimeAdmission:provider});
 }
