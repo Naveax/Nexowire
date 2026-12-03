@@ -4,6 +4,9 @@ import {createHash,createPublicKey,verify} from 'node:crypto';
 import {constants} from 'node:fs';
 import {lstat,open,realpath} from 'node:fs/promises';
 import path from 'node:path';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {fileURLToPath} from 'node:url';
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const hex64=/^[a-f0-9]{64}$/, hex40=/^[a-f0-9]{40}$/;
 const version=/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
@@ -92,4 +95,87 @@ export async function prepareNativeInstallerReview({policyPath,policySha256,bund
   return Object.freeze({status:'signed_manifest_pair_reviewed',nativeArguments:Object.freeze(['--review',p.installer.artifactSha256,p.installer.signer.certificateSha256,p.installer.signer.thumbprint,p.installer.signer.subject,...files[0],...files[1],...extras]),
     executionSafe:false,productionApproved:false,rollbackAuthorized:false,activationAuthorized:false,releaseAnchorAdvanced:false,
     nativeSignatureVerified:false,archiveCompletenessVerified:false});
+}
+
+/** Signed complete inventory extension. Original #551 manifest and its
+ * canonical bytes remain unchanged. Release owner must independently approve
+ * each full inventory, not just a candidate-generated list of ZIP entries. */
+const inventoryDomain=Buffer.from('nexowire.installer.archive.inventory.v1\0');
+const requiredRuntimeFiles=[
+  'Nexowire/BUILD.txt','Nexowire/Nexowire.vbs','Nexowire/runtime/node.exe',
+  'Nexowire/runtime/NODE-LICENSE.txt','Nexowire/app/package.json',
+  'Nexowire/app/package-lock.json','Nexowire/app/README.md',
+  'Nexowire/app/dist/src/cli.js','Nexowire/app/dist/native/windows-job-owner.exe',
+  'Nexowire/app/dist/native/windows-job-owner.sha256',
+];
+function inventoryPath(p){
+  return typeof p==='string'&&p.length<=1024&&p.startsWith('Nexowire/')&&
+    /^[\x20-\x7e]+$/.test(p)&&!/[\\:*?"<>|]/.test(p)&&
+    p.split('/').every(x=>x&&x!=='.'&&x!=='..'&&!/[. ]$/.test(x)&&!/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(x));
+}
+export function canonicalArchiveInventory(value){
+  if(!exact(value,['schemaVersion','kind','sourceSha','version','artifactSha256','archiveSha256','manifestSha256','files'])||
+    value.schemaVersion!==1||value.kind!=='nexowire_windows_archive_inventory_v1'||typeof value.sourceSha!=='string'||!hex40.test(value.sourceSha)||
+    ![value.artifactSha256,value.archiveSha256,value.manifestSha256].every(hashPin)||!Array.isArray(value.files)||value.files.length<1||value.files.length>25000)deny('INVENTORY_INVALID');
+  ver(value.version);
+  const aliases=new Set();let previous='',total=0;
+  const files=value.files.map(f=>{
+    if(!exact(f,['path','bytes','sha256'])||!inventoryPath(f.path)||!Number.isSafeInteger(f.bytes)||f.bytes<0||f.bytes>128*1024*1024||
+      !hashPin(f.sha256)||f.path<=previous||aliases.has(f.path.toLowerCase()))deny('INVENTORY_ENTRY_INVALID');
+    previous=f.path;aliases.add(f.path.toLowerCase());total+=f.bytes;if(total>1024*1024*1024)deny('INVENTORY_SIZE_LIMIT');
+    return {path:f.path,bytes:f.bytes,sha256:f.sha256};
+  });
+  const names=new Set(files.map(f=>f.path));
+  if(!requiredRuntimeFiles.every(x=>names.has(x))||!files.some(f=>f.path.startsWith('Nexowire/app/node_modules/'))||!files.some(f=>f.path.startsWith('Nexowire/app/skills/')))deny('INVENTORY_REQUIRED_RUNTIME_MISSING');
+  for(const f of files){let p=f.path;while(p.includes('/')){p=p.slice(0,p.lastIndexOf('/'));if(aliases.has(p.toLowerCase()))deny('INVENTORY_FILE_DIRECTORY_ALIAS');}}
+  const bytes=Buffer.from(JSON.stringify({schemaVersion:1,kind:value.kind,sourceSha:value.sourceSha,version:value.version,artifactSha256:value.artifactSha256,archiveSha256:value.archiveSha256,manifestSha256:value.manifestSha256,files}));
+  if(bytes.length>8*1024*1024)deny('INVENTORY_SIZE_LIMIT');
+  return bytes;
+}
+export function archiveInventorySigningBytes(value){return Buffer.concat([inventoryDomain,canonicalArchiveInventory(value)]);}
+const run=promisify(execFile);
+/** Full offline content review, not a mutation grant. Both independent
+ * inventory hashes are supplied out of band, not from the archive itself.
+ * The original policy pin independently binds all release/archive bytes. */
+export async function prepareNativeInstallerLifecycleReview(input){
+  if(process.platform!=='win32')deny('WINDOWS_CONTENT_REVIEW_REQUIRED');
+  if(!exact(input.inventoryPins,['target','rollback'])||!Object.values(input.inventoryPins).every(hashPin))deny('INVENTORY_PIN_REQUIRED');
+  const legacy=await prepareNativeInstallerReview(input);
+  const raw=(await stableRead(input.policyPath,16384,true)).bytes;
+  const {policy:p,key}=verifyReleasePolicy(raw,input.policySha256);
+  const args=legacy.nativeArguments;
+  if(args[1]!==p.installer.artifactSha256||args[6]!==p.target.artifactSha256||args[11]!==p.rollback.artifactSha256||
+    args[20]!==p.target.archiveSha256||args[26]!==p.rollback.archiveSha256)deny('POLICY_CHANGED');
+  if(input.signal?.aborted)deny('REVIEW_CANCELLED');
+  const archiveReviews=[],heldExtras=[];
+  for(const slot of ['target','rollback']){
+    if(input.signal?.aborted)deny('REVIEW_CANCELLED');
+    const base=path.join(input.bundleRoot,slot),file=path.join(base,'archive-inventory.json'),signature=path.join(base,'archive-inventory.sig');
+    const inv=await stableRead(file,8*1024*1024,true),sig=await stableRead(signature,1024,true);
+    const value=parseJson(inv.bytes),pin=p[slot],bytes=canonicalArchiveInventory(value);
+    if(inv.sha256!==input.inventoryPins[slot]||!bytes.equals(inv.bytes)||
+      value.sourceSha!==pin.sourceSha||value.version!==pin.version||value.artifactSha256!==pin.artifactSha256||
+      value.archiveSha256!==pin.archiveSha256||value.manifestSha256!==pin.manifestSha256||
+      !verify(null,archiveInventorySigningBytes(value),key,sigBytes(sig.bytes.toString('utf8').trim())))deny('INVENTORY_BINDING_DENIED');
+    const zip=path.join(base,'Nexowire-Windows-x64.zip');
+    const system='C:\\Windows\\System32';
+    const script=fileURLToPath(new URL('./native-installer-archive-review.ps1',import.meta.url));
+    let result;try{result=await run(system+'\\WindowsPowerShell\\v1.0\\powershell.exe',
+      ['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script,'-Archive',zip,'-ArchiveSha256',pin.archiveSha256,'-Inventory',file,'-InventorySha256',inv.sha256],
+      {cwd:system,env:{SystemRoot:'C:\\Windows',windir:'C:\\Windows',PATH:system+';C:\\Windows',PSModulePath:system+'\\WindowsPowerShell\\v1.0\\Modules'},timeout:120000,maxBuffer:65536,windowsHide:true,shell:false,signal:input.signal});}
+    catch{deny('ARCHIVE_CONTENT_DENIED');}
+    if(result.stdout.trim()!=='NATIVE_INSTALLER_ARCHIVE_CONTENT_MATCHED '+value.files.length||result.stderr.trim())deny('ARCHIVE_CONTENT_DENIED');
+    if((await stableRead(file,8*1024*1024,false)).sha256!==inv.sha256||(await stableRead(signature,1024,false)).sha256!==sig.sha256)deny('INVENTORY_CHANGED');
+    heldExtras.push(file,inv.sha256,signature,sig.sha256);
+    archiveReviews.push(Object.freeze({slot,archiveSha256:pin.archiveSha256,inventorySha256:inv.sha256,inventorySignatureSha256:sig.sha256,files:value.files.length}));
+  }
+  if(input.signal?.aborted)deny('REVIEW_CANCELLED');
+  // Recheck original pair after the blocking content observation. Still no
+  // held native loader, independent supervisor or mutation capability.
+  const final=await prepareNativeInstallerReview(input);
+  if(JSON.stringify(final.nativeArguments)!==JSON.stringify(args)||input.signal?.aborted)deny('REVIEW_CHANGED');
+  for(let i=0;i<heldExtras.length;i+=2)if((await stableRead(heldExtras[i],i%4===0?8*1024*1024:1024,false)).sha256!==heldExtras[i+1])deny('INVENTORY_CHANGED');
+  if(input.signal?.aborted)deny('REVIEW_CANCELLED');
+  return Object.freeze({...final,nativeArguments:Object.freeze(['--review-lifecycle',...final.nativeArguments.slice(1),...heldExtras]),archiveCompletenessVerified:true,archiveReviews:Object.freeze(archiveReviews),
+    mutationAuthorityAvailable:false,executionSafe:false,productionApproved:false});
 }

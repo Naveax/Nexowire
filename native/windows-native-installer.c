@@ -17,6 +17,16 @@
 #pragma comment(lib,"wintrust.lib")
 #pragma comment(lib,"crypt32.lib")
 #pragma comment(lib,"bcrypt.lib")
+#pragma warning(push)
+#pragma warning(disable:4505) /* private supervisor entrypoints not exposed by CLI */
+#include "windows-scheduled-v6-custody.c"
+#include "windows-scheduled-v6-writer-fence.h"
+#include "windows-ordinary-writer-fence-session.h"
+#include "windows-ordinary-writer-r5-boundary.h"
+#include "windows-ordinary-writer-r6-history.h"
+#include "windows-ordinary-writer-r6-archive.h"
+#include "windows-installer-lifecycle-custody.h"
+#pragma warning(pop)
 #define LIMIT (256LL*1024*1024)
 #define PATH_CAP 4096
 typedef struct { HANDLE file; BY_HANDLE_FILE_INFORMATION id; const wchar_t *path; ULONGLONG max_bytes; } held_file;
@@ -191,8 +201,9 @@ static int deny(const char *code,int status){fputs(code,stderr);fputc('\n',stder
  * bridge; these native checks do not confer an operating permission.
  */
 int wmain(int argc,wchar_t **argv){
-    held_file f[9];publisher_pin pins[3];wchar_t self[PATH_CAP];const wchar_t *paths[9],*digests[9];int i,rc=2;DWORD n;
-    const ULONGLONG limits[9]={LIMIT,LIMIT,LIMIT,32768,1024,1073741824,32768,1024,1073741824};
+    held_file f[13];publisher_pin pins[3];wchar_t self[PATH_CAP];const wchar_t *paths[13],*digests[13];int i,rc=2,count=9;DWORD n;
+    NX_HELD_FILE retained[13]={0};NX_HELD_FILE *refs[13]={0};NX_INSTALLER_RELEASE_CUSTODY custody={0};
+    const ULONGLONG limits[13]={LIMIT,LIMIT,LIMIT,32768,1024,1073741824,32768,1024,1073741824,8388608,1024,8388608,1024};
     /* No mutation operation has a positive provider in frozen canonical.
      * Never silently substitute Setup.cmd, MSI, PowerShell or an old runtime. */
     if(argc==2){
@@ -203,11 +214,12 @@ int wmain(int argc,wchar_t **argv){
         if(wcscmp(argv[1],L"--uninstall")==0)
             return deny("NATIVE_INSTALLER_COORDINATED_UNINSTALL_REQUIRED",22);
     }
-    if(argc!=28||wcscmp(argv[1],L"--review")!=0)return deny("NATIVE_INSTALLER_INPUT_INVALID",2);
+    if(argc==36&&wcscmp(argv[1],L"--review-lifecycle")==0)count=13;
+    else if(argc!=28||wcscmp(argv[1],L"--review")!=0)return deny("NATIVE_INSTALLER_INPUT_INVALID",2);
     deadline=GetTickCount64()+60000;
     if(!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)||!SetConsoleCtrlHandler(on_ctrl,TRUE))
         return deny("NATIVE_INSTALLER_PLATFORM_UNVERIFIED",2);
-    for(i=0;i<9;i++)f[i].file=INVALID_HANDLE_VALUE;
+    for(i=0;i<13;i++)f[i].file=INVALID_HANDLE_VALUE;
     n=GetModuleFileNameW(NULL,self,PATH_CAP);
     if(!n||n>=PATH_CAP)return deny("NATIVE_INSTALLER_IMAGE_UNVERIFIED",2);
     paths[0]=self;paths[1]=argv[6];paths[2]=argv[11];
@@ -215,25 +227,49 @@ int wmain(int argc,wchar_t **argv){
     pins[1]=(publisher_pin){argv[7],argv[8],argv[9],argv[10]};
     pins[2]=(publisher_pin){argv[12],argv[13],argv[14],argv[15]};
     for(i=0;i<3;i++){if(!valid_pin(pins[i]))return deny("NATIVE_INSTALLER_POLICY_INVALID",2);digests[i]=pins[i].sha;}
-    for(i=3;i<9;i++){paths[i]=argv[16+(i-3)*2];digests[i]=argv[17+(i-3)*2];if(!hex_pin(digests[i],64))return deny("NATIVE_INSTALLER_POLICY_INVALID",2);}
+    for(i=3;i<count;i++){paths[i]=argv[16+(i-3)*2];digests[i]=argv[17+(i-3)*2];if(!hex_pin(digests[i],64))return deny("NATIVE_INSTALLER_POLICY_INVALID",2);}
     if(wcscmp(pins[1].sha,pins[2].sha)==0)return deny("NATIVE_INSTALLER_ROLLBACK_IDENTICAL",2);
     /* Open both complete EXE artifacts before signature inspection; retain
      * read handles, deny write/delete sharing, and hash again at readback. */
-    for(i=0;i<9;i++)if(!open_held(&f[i],paths[i],limits[i])||!hash_matches(&f[i],digests[i])){
+    for(i=0;i<count;i++){
+        if(count==13){
+            BYTE digest[32];size_t j;
+            for(j=0;j<32;j++){
+                wchar_t a=digests[i][2*j],b=digests[i][2*j+1];
+                digest[j]=(BYTE)(((a<=L'9'?a-L'0':a-L'a'+10)<<4)|(b<=L'9'?b-L'0':b-L'a'+10));
+            }
+            if(!active()||!nx_v6_hold_file(paths[i],digest,&retained[i])){
+                rc=deny("NATIVE_INSTALLER_ARTIFACT_UNVERIFIED",3);goto done;
+            }
+            refs[i]=&retained[i];
+            f[i].file=retained[i].file;f[i].path=paths[i];f[i].max_bytes=limits[i];
+            if(!GetFileInformationByHandle(f[i].file,&f[i].id)||!hash_matches(&f[i],digests[i])){
+                rc=deny("NATIVE_INSTALLER_ARTIFACT_UNVERIFIED",3);goto done;
+            }
+        }else if(!open_held(&f[i],paths[i],limits[i])||!hash_matches(&f[i],digests[i])){
+            rc=deny("NATIVE_INSTALLER_ARTIFACT_UNVERIFIED",3);goto done;
+        }
+    }
+    if(count==13&&!nx_installer_release_attach(&custody,refs)){
         rc=deny("NATIVE_INSTALLER_ARTIFACT_UNVERIFIED",3);goto done;
     }
     if(same_id(&f[1].id,&f[2].id)){rc=deny("NATIVE_INSTALLER_ROLLBACK_IDENTICAL",2);goto done;}
     for(i=0;i<3;i++)if(!trusted_signature(&f[i],pins[i])){
         rc=deny("NATIVE_INSTALLER_SIGNATURE_OR_TIMESTAMP_DENIED",4);goto done;
     }
-    for(i=0;i<9;i++)if(!hash_matches(&f[i],digests[i])){
+    for(i=0;i<count;i++)if(!hash_matches(&f[i],digests[i])){
         rc=deny("NATIVE_INSTALLER_ARTIFACT_UNVERIFIED",3);goto done;
     }
     if(!active()){rc=deny("NATIVE_INSTALLER_REVIEW_CANCELLED",5);goto done;}
+    if(count==13&&!nx_installer_release_live(&custody,!active())){rc=deny("NATIVE_INSTALLER_ARTIFACT_UNVERIFIED",3);goto done;}
     /* A successful inspection is still explicitly NOT an install receipt. */
-    puts("{\"status\":\"native_artifacts_reviewed\",\"executionSafe\":false,\"productionApproved\":false,\"rollbackAuthorized\":false,\"activationAuthorized\":false,\"releaseAnchorAdvanced\":false}");
+    if(count==13)puts("{\"status\":\"native_lifecycle_artifacts_reviewed\",\"inventoryBytesHeld\":true,\"executionSafe\":false,\"productionApproved\":false,\"rollbackAuthorized\":false,\"activationAuthorized\":false,\"releaseAnchorAdvanced\":false}");
+    else puts("{\"status\":\"native_artifacts_reviewed\",\"executionSafe\":false,\"productionApproved\":false,\"rollbackAuthorized\":false,\"activationAuthorized\":false,\"releaseAnchorAdvanced\":false}");
     rc=0;
 done:
-    for(i=0;i<9;i++)if(f[i].file!=INVALID_HANDLE_VALUE)CloseHandle(f[i].file);
+    for(i=0;i<count;i++){
+        if(count==13)nx_v6_close_file(&retained[i]);
+        else if(f[i].file!=INVALID_HANDLE_VALUE)CloseHandle(f[i].file);
+    }
     return rc;
 }

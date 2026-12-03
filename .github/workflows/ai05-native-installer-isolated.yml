@@ -1,14 +1,17 @@
-name: AI-05 Native Installer Isolated Build
+name: AI-05 Native Installer Lifecycle Integration
 on:
   push:
     branches: ['agent/nx-05-native-installer-20261202']
 permissions:
   contents: read
+concurrency:
+  group: ai05-installer-lifecycle-${{ github.sha }}
+  cancel-in-progress: false
 jobs:
-  native:
+  native-lifecycle:
     if: github.repository == 'Naveax/Nexowire' && github.ref == 'refs/heads/agent/nx-05-native-installer-20261202'
     runs-on: windows-2022
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,19 +20,47 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Exact source native build and disposable fixture
+      - name: Exact new lifecycle build and fixture
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'EXACT_HEAD_MISMATCH' }
-          $exe=Join-Path $env:RUNNER_TEMP 'Nexowire-Native-Installer.exe'
-          $cancel=Join-Path $env:RUNNER_TEMP 'Nexowire-Native-Installer-Cancel-Fixture.exe'
-          & ./scripts/build-windows-native-installer.ps1 -OutputPath $exe -FixtureOutputPath $cancel
-          $sha=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          $markers=@(& $cancel $exe $sha)
-          if ($LASTEXITCODE -ne 0 -or $markers.Count -ne 4 -or @($markers | Where-Object {$_ -notmatch '^PASS native_'}).Count -ne 0) { throw 'NATIVE_CANCEL_FIXTURE_FAILED' }
-          $markers
-          $env:NX_AI05_NATIVE_INSTALLER_FIXTURE_EXE=$exe
-          & ./test/fixtures/windows-native-installer-review.ps1 -Installer $exe
-          node --test test/ai05/native-installer-release-review.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'EXACT_HEAD_MISMATCH'}
+          $pins=@{
+            'native/windows-scheduled-v6-custody.c'='a4941f6b4b0c9dfdb331230a6c8b03c2323e00a9'
+            'native/windows-scheduled-v6-writer-fence.h'='fdd21c1e40fd646be38f0a82b928291701e9d883'
+            'native/windows-ordinary-writer-fence-session.h'='61da28f12166ca0cd5f8244717f9ec1648036d35'
+            'native/windows-ordinary-writer-r5-boundary.h'='c53528a0b65b867c0ac0a2c46131a9197286042e'
+            'native/windows-ordinary-writer-r6-history.h'='d32e0a4ccfef2523b7d18373ca0432bba89a500b'
+            'native/windows-ordinary-writer-r6-archive.h'='1a26f382ad10bfa53ec82bd9a6770049d2a6fccc'
+          }
+          foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "AI01_PIN_MISMATCH $p"}}
+          $work=Join-Path $env:RUNNER_TEMP ('nx-installer-lifecycle-'+[guid]::NewGuid().ToString('N'))
+          [void][IO.Directory]::CreateDirectory($work)
+          try{
+            $exe=Join-Path $work 'Nexowire-Native-Installer.exe'
+            & ./scripts/build-windows-native-installer.ps1 -OutputPath $exe
+            $fixture=Join-Path $work 'custody.exe'
+            $vswhere=Join-Path (Get-Item 'Env:ProgramFiles(x86)').Value 'Microsoft Visual Studio\Installer\vswhere.exe'
+            $vs=@(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+            if($vs.Count -ne 1){throw 'MSVC_REQUIRED'}
+            $vc=Join-Path $vs[0] 'VC\Auxiliary\Build\vcvars64.bat'
+            $source=(Resolve-Path 'test/fixtures/windows-installer-lifecycle-custody-native.c').Path
+            $obj=Join-Path $work 'custody.obj'
+            $batch=Join-Path $work 'build.cmd'
+            [IO.File]::WriteAllLines($batch,@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
+              ('cl.exe /nologo /std:c11 /O2 /MT /W4 /WX /wd4505 /utf-8 /Fo:"'+$obj+'" /Fe:"'+$fixture+'" "'+$source+'" bcrypt.lib'),'exit /b %errorlevel%'),[Text.Encoding]::ASCII)
+            & cmd.exe /d /c $batch
+            if($LASTEXITCODE -ne 0){throw 'CUSTODY_BUILD_FAILED'}
+            $bytes=[Text.Encoding]::ASCII.GetBytes('disposable exact native custody bytes')
+            $descriptor=Join-Path $work 'descriptor'
+            [IO.File]::WriteAllBytes($descriptor,$bytes)
+            [IO.File]::WriteAllBytes((Join-Path $work 'terminal'),$bytes)
+            for($i=0;$i -lt 13;$i++){[IO.File]::WriteAllBytes((Join-Path $work "file-$i"),$bytes)}
+            $sha=(Get-FileHash -LiteralPath $descriptor -Algorithm SHA256).Hash.ToLowerInvariant()
+            $markers=@(& $fixture $work $sha)
+            if($LASTEXITCODE -ne 0 -or $markers.Count -ne 5 -or @($markers|Where-Object{$_ -notmatch '^PASS installer_'}).Count -ne 0){throw 'CUSTODY_FIXTURE_FAILED'}
+            $markers
+            $env:NX_INSTALLER_LIFECYCLE_EXE=$exe
+            node --test test/ai05/native-installer-lifecycle-review.test.mjs
+            if($LASTEXITCODE -ne 0){throw 'LIFECYCLE_REVIEW_FIXTURE_FAILED'}
+          }finally{Remove-Item -LiteralPath $work -Recurse -Force}
