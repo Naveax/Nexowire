@@ -1,0 +1,22 @@
+name: AI02 R7 installer intent equality
+on:
+  push:
+    branches: [agent/nx-02-r7-supervisor-link-20261203]
+    paths:
+      - src/security/installer-ordinary-intent.ts
+      - test/ai02/installer-ordinary-intent.test.ts
+      - .github/workflows/ai02-r7-installer-intent.yml
+permissions:
+  contents: read
+jobs:
+  intent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: node --import tsx --test test/ai02/installer-ordinary-intent.test.ts
