@@ -48,8 +48,7 @@ jobs:
           python - "$RUNNER_TEMP/r5-live-pg.txt" <<'PY'
           import re,sys
           from pathlib import Path
-          markers=re.findall(r'\b(R5_PG_[A-Z_]+) PASS
-,Path(sys.argv[1]).read_text(),re.M)
+          markers=re.findall(r'\b(R5_PG_[A-Z_]+) PASS$',Path(sys.argv[1]).read_text(),re.M)
           expected={
               'R5_PG_READER_ACL_DISJOINT','R5_PG_ACTUAL_SIGNER_ONCE_AND_RELEASE',
               'R5_PG_MISSING_COMMITTED_CONSUME_DENIED','R5_PG_UNCOMMITTED_CONSUME_DENIED',
