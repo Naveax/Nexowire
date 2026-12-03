@@ -129,12 +129,19 @@ function verifiedEnvelope(raw:unknown,key:KeyObject){
 }
 // A remote signer is a pinned transport, never a locally supplied signing
 // callback. This transport accepts only bounded request-bound signed replies.
-function channel(config:RecoveryProviderEndpoint,path:string,domain:string,r:RecoveryRuntimeRegistration,clock:RuntimeClock){
+function channel(config:RecoveryProviderEndpoint,path:string,domain:string,r:Pick<RecoveryRuntimeRegistration,'authorityId'|'storeId'>,clock:RuntimeClock,wire:'payload'|'reboot-admin'='payload'){
   const c=Object.freeze({...config}),key=publicKey(c),url=new URL(c.endpoint),timeout=c.timeoutMs??2200;
   if(url.protocol!=='https:'||url.username||url.password||url.search||url.hash||url.pathname!==path||!hex(c.serverSpkiSha256)||c.serverSpkiSha256===c.spkiSha256||!Number.isSafeInteger(timeout)||timeout<100||timeout>2500||!c.caPem?.includes('BEGIN CERTIFICATE')||!c.clientCertificatePem?.includes('BEGIN CERTIFICATE')||!c.clientKeyPem?.includes('PRIVATE KEY-----'))deny('ENDPOINT_DENIED');
   return async(action:string,payload:unknown,signal?:AbortSignal)=>{
     signal?.throwIfAborted();
-    const req={domain,action,authorityId:r.authorityId,storeId:r.storeId,nonce:randomBytes(32).toString('hex'),payload};
+    const base={domain,action,authorityId:r.authorityId,storeId:r.storeId,nonce:randomBytes(32).toString('hex')};
+    const req=wire==='payload'?{...base,payload}:(()=>{
+      const p=object(payload);
+      if(path!=='/v1/directory/devices'||domain!=='nexowire.owner-directory.device-set.v1')return deny('REBOOT_ADMIN_ROUTE_DENIED');
+      if(action==='REGISTER_REBOOT_RECOVERY'){fields(p,['decision']);return {...base,decision:p.decision};}
+      if(action==='READ_REBOOT_RECOVERY'){fields(p,['deviceId','reservationSha256']);return {...base,deviceId:p.deviceId,reservationSha256:p.reservationSha256};}
+      return deny('REBOOT_ADMIN_ACTION_DENIED');
+    })();
     const raw=Buffer.from(json(req));if(raw.length>32768)deny('SIZE_DENIED');const clockStart=clock.sample(),started=process.hrtime.bigint();
     const body=await new Promise<Buffer>((resolve,reject)=>{
       let http:ReturnType<typeof request>|undefined,timer:ReturnType<typeof setTimeout>|undefined,done=false;
@@ -408,6 +415,114 @@ export class ProtectedRecoveryRuntimeAdmission {
     if(c.core.authorityId!==r.authorityId||c.transfer.authority.authorityId!==r.authorityId||c.transfer.server.authorityId!==r.authorityId||s.authorityId!==r.authorityId||s.deviceId!==r.deviceId||s.ownerId!==r.grantOwnerId||s.deviceEpoch!==r.deviceEpoch||s.sessionEpoch!==r.sessionEpoch||String(s.ownerEpoch)!==r.ownerEpoch||String(s.generation)!==r.generation||c.startupScope.ownerId!==r.grantOwnerId||c.startupScope.targetDeviceId!==r.deviceId||c.transfer.authority.recoveryWitness!==this.#w||c.selection.authority.legacyWitness!==this.#w||c.core.recoveryWitness!==this.#w)deny('COMPOSITION_SCOPE_DENIED');
   }
 }
+
+const rebootDomain='nexowire.owner-directory.reboot-recovery.v1';
+const rebootAdminDomain='nexowire.owner-directory.device-set.v1';
+const rebootFields=['domain','tenantId','authorityId','storeId','deviceSetSha256','baseRuntimeRegistrationSha256','previousRecoverySha256','reservationSha256','operationNonce','originalScopeSha256','runtimeRegistration','issuedMs','expiresMs'];
+const registrationFields=[...registeredScopeFields,...registrationIds,'directoryGeneration','registrationSha256'];
+const rebootChanges=['bootId','sessionEpoch','deviceEpoch','generation','registrationSha256'];
+export interface RecoveryRebootAdminConfig{
+  /** Separately provisioned admin certificate and pinned directory signer. */
+  endpoint:RecoveryProviderEndpoint;
+  registryOperator:PublicSigner;
+  baseRegistration:RecoveryRuntimeRegistration;
+  tenantId:string;
+  deviceSetSha256:string;
+  preciseClock?:RecoveryPreciseClockConfig;
+}
+export type RecoveryRebootDecision=Readonly<{payload:string;signature:string}>;
+export type RecoveryRebootOriginal=Readonly<{reservationSha256:string;operationNonce:string;originalScopeSha256:string}>;
+/** R7 admin-only exact existing registry channel. No issuer or normal rotation.
+ * A successful registration/read has no settlement or effect authorization. */
+export class ProtectedRecoveryRebootAdmin{
+  readonly #base:RecoveryRuntimeRegistration;
+  readonly #tenant:string;
+  readonly #set:string;
+  readonly #operator:KeyObject;
+  readonly #clock:RuntimeClock;
+  readonly #rpc:ReturnType<typeof channel>;
+  readonly #adminPrincipal:string;
+  constructor(c:RecoveryRebootAdminConfig){
+    const b=object(parse(json(c.baseRegistration)));fields(b,registrationFields);
+    if(![...registrationIds,'authorityId','storeId','ownerAccountId','deviceId','installationLineageId','resourceId','bootId','sessionEpoch'].every(k=>uuid(b[k]))||
+      !['ownerEpoch','generation','directoryGeneration'].every(k=>positive(b[k]))||
+      !hex(b.directoryHead)||!hex(b.registrationSha256)||!uuid(c.tenantId)||!hex(c.deviceSetSha256)||
+      new Set([c.endpoint.spkiSha256,c.endpoint.serverSpkiSha256,c.registryOperator.spkiSha256]).size!==3)deny('REBOOT_ADMIN_CONFIG_DENIED');
+    this.#base=Object.freeze({...b}) as RecoveryRuntimeRegistration;this.#tenant=c.tenantId;this.#set=c.deviceSetSha256;
+    this.#operator=publicKey(c.registryOperator);this.#clock=createRecoveryRuntimeClock(c.preciseClock);
+    this.#adminPrincipal=sha(new X509Certificate(c.endpoint.clientCertificatePem).raw);
+    this.#rpc=channel(c.endpoint,'/v1/directory/devices',rebootAdminDomain,this.#base,this.#clock,'reboot-admin');
+  }
+  #record(input:RecoveryRebootDecision,original:RecoveryRebootOriginal,previous:RecoveryRebootDecision|undefined,register:boolean){
+    const env=object(parse(json(input)));fields(env,['payload','signature']);
+    if(typeof env.payload!=='string'||env.payload.length>24000||!/^[A-Za-z0-9_-]+$/.test(env.payload)||
+      typeof env.signature!=='string'||!/^[A-Za-z0-9_-]{86}$/.test(env.signature))return deny('REBOOT_DECISION_DENIED');
+    const raw=Buffer.from(env.payload,'base64url'),sig=Buffer.from(env.signature,'base64url');
+    if(raw.toString('base64url')!==env.payload||sig.length!==64||sig.toString('base64url')!==env.signature||
+      !verify(null,Buffer.concat([Buffer.concat([Buffer.from(rebootDomain),Buffer.from([0])]),raw]),this.#operator,sig))return deny('REBOOT_DECISION_DENIED');
+    const v=object(parse(raw.toString('utf8')));fields(v,rebootFields);
+    const rr=object(v.runtimeRegistration);fields(rr,registrationFields.filter(k=>k!=='registrationSha256'));
+    const o=object(parse(json(original)));fields(o,['reservationSha256','operationNonce','originalScopeSha256']);
+    const now=this.#clock.now(),i=v.issuedMs,e=v.expiresMs,b=this.#base;
+    if(!raw.equals(Buffer.from(json(v)))||v.domain!==rebootDomain||v.tenantId!==this.#tenant||v.authorityId!==b.authorityId||v.storeId!==b.storeId||
+      v.deviceSetSha256!==this.#set||v.baseRuntimeRegistrationSha256!==digest(b)||!hex(v.previousRecoverySha256)||
+      !Object.keys(o).every(k=>hex(o[k])&&o[k]!=='0'.repeat(64)&&o[k]===v[k])||o.reservationSha256!==o.originalScopeSha256||
+      !registrationFields.filter(k=>!rebootChanges.includes(k)).every(k=>rr[k]===b[k as keyof RecoveryRuntimeRegistration])||
+      !['bootId','sessionEpoch','deviceEpoch'].every(k=>uuid(rr[k])&&rr[k]!==b[k as keyof RecoveryRuntimeRegistration])||
+      !positive(rr.generation)||BigInt(rr.generation as string)<=BigInt(b.generation)||
+      typeof i!=='number'||typeof e!=='number'||!Number.isSafeInteger(i)||!Number.isSafeInteger(e)||i>now||e<=i||e-i>30000||
+      (register&&e<=now))return deny('REBOOT_DECISION_DENIED');
+    if(register){
+      const p=previous?this.#record(previous,original,undefined,false).current:b;
+      if(v.previousRecoverySha256!==(previous?p.registrationSha256:'0'.repeat(64))||
+        BigInt(rr.generation as string)!==BigInt(p.generation)+1n||
+        !['bootId','sessionEpoch','deviceEpoch'].every(k=>rr[k]!==p[k as keyof RecoveryRuntimeRegistration]))return deny('REBOOT_CHAIN_DENIED');
+    }
+    const current=Object.freeze({...rr,registrationSha256:digest(v)}) as RecoveryRuntimeRegistration;
+    return {env:Object.freeze({payload:env.payload,signature:env.signature}),current,expiresMs:e,reservationSha256:String(o.reservationSha256)};
+  }
+  #result(reply:Awaited<ReturnType<ReturnType<typeof channel>>>,record:{current:RecoveryRuntimeRegistration;expiresMs:number;reservationSha256:string},register:boolean){
+    const v=reply.value;fields(v,['currentRegistration','registrationSha256','reservationSha256','authorityGranted','effectAuthorized','settlementAuthorized']);
+    if(!same(v.currentRegistration,record.current)||v.registrationSha256!==record.current.registrationSha256||
+      v.reservationSha256!==record.reservationSha256||v.authorityGranted!==false||v.effectAuthorized!==false||v.settlementAuthorized!==false||
+      (register&&record.expiresMs<=this.#clock.now()))return deny('REBOOT_RECEIPT_DENIED');
+    reply.assertFresh();
+    return Object.freeze({status:'REBOOT_RECOVERY_REGISTERED_STATUS_ONLY' as const,currentRegistration:record.current,
+      reservationSha256:record.reservationSha256,registrationSha256:record.current.registrationSha256,
+      authorityGranted:false as const,effectAuthorized:false as const,settlementAuthorized:false as const});
+  }
+  async registerRebootRecovery(decision:RecoveryRebootDecision,original:RecoveryRebootOriginal,previous?:RecoveryRebootDecision,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();const r=this.#record(decision,original,previous,true);
+    const reply=await this.#rpc('REGISTER_REBOOT_RECOVERY',{decision:r.env},signal);return this.#result(reply,r,true);
+  }
+  /** Explicit lookup after lost reply. Requires the original signed record;
+   * no automatic retry, re-registration or expiry-based settlement. */
+  async readRebootRecovery(decision:RecoveryRebootDecision,original:RecoveryRebootOriginal,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();const r=this.#record(decision,original,undefined,false);
+    const reply=await this.#rpc('READ_REBOOT_RECOVERY',{deviceId:r.current.deviceId,reservationSha256:r.reservationSha256},signal);
+    return this.#result(reply,r,false);
+  }
+  /** Separate device credentials. Only two historical methods are exposed.
+   * The provider still checks current boot, original archive, current consent,
+   * permanent old-operation fence and live custody on each invocation. */
+  async historicalClient(c:RecoveryRuntimeProviderConfig,decision:RecoveryRebootDecision,original:RecoveryRebootOriginal,signal?:AbortSignal){
+    if(!c.durableOperations||c.durableOperations.tenantId!==this.#tenant||
+      sha(new X509Certificate(c.durableOperations.writer.clientCertificatePem).raw)===this.#adminPrincipal)return deny('REBOOT_DEVICE_CREDENTIAL_REQUIRED');
+    const live=await this.readRebootRecovery(decision,original,signal);
+    if(!same(c.registration,live.currentRegistration))return deny('REBOOT_CURRENT_REGISTRATION_DENIED');
+    const p=new ProtectedRecoveryRuntimeAdmission(c);
+    const reservation=original.reservationSha256,nonce=original.operationNonce;
+    return Object.freeze({
+      readStatus:(active?:AbortSignal)=>p.readOrdinaryWriterStatus(reservation,nonce,active),
+      settle:(scope:unknown,v:OrdinaryWriterSettlement,evidence:Uint8Array,active?:AbortSignal)=>{
+        if(v.reservationSha256!==reservation||digest(scope)!==reservation||object(scope).operationNonce!==nonce)return deny('REBOOT_ORIGINAL_SCOPE_DENIED');
+        return p.settleHistoricalOrdinaryWriter(scope,v,evidence,active);
+      },
+      effectAuthorized:false as const
+    });
+  }
+}
+
 /** Preparation only. Actual startup factory and all old checks remain intact.
  * The provider persistence and native supervision gates are still external. */
 export async function prepareProtectedRecoveryRuntimeComposition(c:ProtectedTransferServicesStartup,provider:ProtectedRecoveryRuntimeAdmission,raw:Uint8Array,signal?:AbortSignal){
