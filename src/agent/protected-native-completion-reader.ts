@@ -1,3 +1,4 @@
+import {evidenceClock,type RuntimeClock} from '../security/recovery-runtime-clock.js';
 import {createHash,createPublicKey,randomBytes,verify,type KeyObject} from 'node:crypto';
 import * as z from 'zod';
 import type {BrokerDispatchRequest,DispatchRevokeRequest} from './broker-external-dispatch-fence.js';
@@ -15,6 +16,7 @@ const proof=z.strictObject({version:z.literal(1),kind:z.literal('core_native_eff
 export type NativeEffectCompletionProof=z.infer<typeof proof>;
 export interface ProtectedNativeCompletionConfig{
   readonly observerPublicKeyPem:string;
+  readonly clock?:RuntimeClock;
   /** A separately reviewed capability-specific OS observer policy. No
    * default mapping from approval helper drain or generic JS completion. */
   readonly evidenceByCapability:Readonly<Record<string,NativeEffectCompletionProof['evidenceKind']>>;
@@ -34,9 +36,10 @@ function same(a:BrokerDispatchRequest,b:BrokerDispatchRequest){
     (Object.keys(a.scope) as Array<keyof typeof a.scope>).every(k=>a.scope[k]===b.scope[k]);
 }
 export class ProtectedNativeCompletionReader{
-  private readonly key:KeyObject;private readonly pin:string;
+  private readonly key:KeyObject;private readonly pin:string;private readonly clock?:RuntimeClock;
   private readonly kinds:Readonly<Record<string,NativeEffectCompletionProof['evidenceKind']>>;
   constructor(config:ProtectedNativeCompletionConfig){
+    if(config.clock!==undefined){evidenceClock(config.clock);this.clock=config.clock;}
     this.key=createPublicKey(config.observerPublicKeyPem);
     if(this.key.asymmetricKeyType!=='ed25519')throw Error('DISPATCH_NATIVE_COMPLETION_SIGNER_INVALID');
     this.pin=createHash('sha256').update(this.key.export({type:'spki',format:'der'})).digest('hex');
@@ -66,7 +69,7 @@ export class ProtectedNativeCompletionReader{
       return p.authorityId===claim.authorityId&&p.dispatchId===claim.dispatchId&&
         p.brokerId===claim.brokerId&&p.commitNonce===claim.commitNonce&&same(p.request,claim.request)&&
         Object.hasOwn(this.kinds,p.request.capability)&&p.evidenceKind===this.kinds[p.request.capability]&&
-        p.completedAtMs>=claim.reservedAtMs&&p.completedAtMs<=now;
+        p.completedAtMs>=claim.reservedAtMs&&p.completedAtMs<=Math.min(now,this.clock?.now()??now);
     }catch{return false;}
   }
   async hasCompletion(db:DispatchStoreConnection,claim:NativeCompletionClaim,now:number):Promise<boolean>{
@@ -97,16 +100,16 @@ export type ProtectedNativeDrainReadback=(request:Readonly<DispatchRevokeRequest
  * nonce, exact revoked scope and authorization generation. No default
  * observer, local signer or transport fallback is installed here. */
 export function createProtectedNativeDrainVerifier(config:{
-  authorityId:string;observerPublicKeyPem:string;readback:ProtectedNativeDrainReadback
+  authorityId:string;observerPublicKeyPem:string;readback:ProtectedNativeDrainReadback;clock?:RuntimeClock
 }){
   const authorityId=uuid.parse(config.authorityId),key=createPublicKey(config.observerPublicKeyPem);
   if(key.asymmetricKeyType!=='ed25519'||typeof config.readback!=='function')
     throw Error('DISPATCH_NATIVE_DRAIN_OBSERVER_REQUIRED');
-  const read=config.readback;
+  const read=config.readback,clock=evidenceClock(config.clock);
   return async(request:DispatchRevokeRequest,signal?:AbortSignal):Promise<boolean>=>{
     const active=signal??new AbortController().signal;
     const wanted=Object.freeze({...request});
-    const nonce=randomBytes(32).toString('hex'),started=Date.now(),startMono=process.hrtime.bigint();
+    const nonce=randomBytes(32).toString('hex'),start=clock.sample(),started=start.wallMs,startMono=process.hrtime.bigint();
     try{
       active.throwIfAborted();
       if(!Number.isSafeInteger(wanted.expectedGeneration)||wanted.expectedGeneration<1||
@@ -115,9 +118,9 @@ export function createProtectedNativeDrainVerifier(config:{
       active.throwIfAborted();
       const bytes=b64(raw.payload,1,12288),sig=b64(raw.signature,64,64);
       if(!bytes||!sig||!verify(null,bytes,key,sig))return false;
-      const proof=drainProof.parse(JSON.parse(bytes.toString('utf8'))),now=Date.now();
+      const proof=drainProof.parse(JSON.parse(bytes.toString('utf8'))),{now,expiryNow}=clock.checked(start);
       return !active.aborted&&process.hrtime.bigint()-startMono<5000000000n&&
-        now>=started&&now-started<5000&&proof.observedAtMs>=started&&proof.observedAtMs<=now&&
+        now>=started&&expiryNow-started<5000&&proof.observedAtMs>=started&&proof.observedAtMs<=now&&
         proof.authorityId===authorityId&&proof.nonce===nonce&&
         proof.ownerId===wanted.ownerId&&proof.deviceId===wanted.deviceId&&
         proof.deviceEpoch===wanted.deviceEpoch&&proof.sessionEpoch===wanted.sessionEpoch&&

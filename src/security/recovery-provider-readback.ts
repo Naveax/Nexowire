@@ -1,3 +1,4 @@
+import {assertRecoveryRuntimeClock,evidenceClock,type RuntimeClock} from './recovery-runtime-clock.js';
 // Protected-service readback adapter for the existing V3 authority. No grant
 // issuer, signing key, migration, listener, or effect entrypoint is exported.
 import {createHash,createPublicKey,randomBytes,verify,X509Certificate} from 'node:crypto';
@@ -31,6 +32,7 @@ export interface RecoveryWitnessReadbackConfig {
   // Independently provisioned, NOT supplied by the caller of readback().
   recoveryAckSpkiSha256:string;
   timeoutMs?:number;
+  clock?:RuntimeClock;
 }
 interface SnapshotRequest {authorityId:string;storeId:string;action:'READBACK';nonce:string;domain:typeof DOMAIN;}
 interface Snapshot {authorityId:string;storeId:string;head:Head|null;state:'UNANCHORED'|'PENDING'|'FROZEN'|'COMMITTED';transitionSha256:string|null;ownerAccountId:string|null;ownerEpoch:string|null;directoryHead:string;issuedMs:number;expiresMs:number;}
@@ -43,6 +45,10 @@ export class ProtectedRecoveryWitnessReadback {
   private readonly config:Readonly<RecoveryWitnessReadbackConfig>;
   private readonly url:URL;private readonly key:ReturnType<typeof createPublicKey>;
   private readonly timeout:number;
+  #clock?:RuntimeClock;
+  bindRuntimeClock(clock:RuntimeClock){const c=assertRecoveryRuntimeClock(clock);if(this.#clock&&this.#clock!==c)deny('WITNESS_READBACK_CLOCK_DIVERGED');this.#clock=c;}
+  runtimeClock(){return evidenceClock(this.#clock);}
+  matchesRuntimeClock(clock:RuntimeClock){return this.#clock===clock;}
   constructor(config:RecoveryWitnessReadbackConfig){
     const c=Object.freeze({...config});
     if(!uuid.test(c.authorityId)||!uuid.test(c.storeId)||!hex.test(c.serverSpkiSha256)||!hex.test(c.witnessSpkiSha256)||
@@ -52,7 +58,7 @@ export class ProtectedRecoveryWitnessReadback {
     this.key=createPublicKey(c.witnessPublicKeyPem);
     if(this.key.asymmetricKeyType!=='ed25519'||sha(this.key.export({format:'der',type:'spki'}))!==c.witnessSpkiSha256)deny('WITNESS_READBACK_SIGNER_INVALID');
     this.timeout=c.timeoutMs??2500;if(!Number.isSafeInteger(this.timeout)||this.timeout<100||this.timeout>3000)deny('WITNESS_READBACK_TIMEOUT_INVALID');
-    this.authorityId=c.authorityId;this.storeId=c.storeId;this.config=c;
+    this.authorityId=c.authorityId;this.storeId=c.storeId;this.config=c;if(c.clock!==undefined)this.bindRuntimeClock(c.clock);
   }
   /** Non-authorizing equality check against the actual protected transport
    * configuration. Consumers must not infer signing-domain separation from
@@ -68,7 +74,7 @@ export class ProtectedRecoveryWitnessReadback {
   // No retries, redirects, default endpoint or local grant generation.
   private async exchange(req:{authorityId:string;storeId:string;action:string;nonce:string;domain:string},url:URL,history=false):Promise<Readonly<Snapshot & {historicalTransition?:Transition}>>{
     const raw=Buffer.from(json(req));if(raw.length>32768)deny('WITNESS_REQUEST_SIZE_DENIED');
-    const started=process.hrtime.bigint();const c=this.config;
+    const clock=this.runtimeClock(),clockStart=clock.sample(),started=process.hrtime.bigint();const c=this.config;
     const envelope=await new Promise<Buffer>((resolve,reject)=>{
       let settled=false;let timer:ReturnType<typeof setTimeout>|undefined;
       const finish=(error:Error|undefined,value?:Buffer)=>{if(settled)return;settled=true;if(timer)clearTimeout(timer);if(error)reject(error);else resolve(value!);};
@@ -94,10 +100,10 @@ export class ProtectedRecoveryWitnessReadback {
     const p=record(JSON.parse(bytes.toString('utf8')));keys(p,history?['domain','nonce','requestSha256','snapshot','transition']:['domain','nonce','requestSha256','snapshot']);
     if(!bytes.equals(Buffer.from(json(p)))||p.domain!==req.domain||p.nonce!==req.nonce||p.requestSha256!==sha(raw))return deny('WITNESS_READBACK_BINDING_DENIED');
     const s=record(p.snapshot);keys(s,['authorityId','storeId','head','state','transitionSha256','ownerAccountId','ownerEpoch','directoryHead','issuedMs','expiresMs']);
-    const now=Date.now();
+    const {now,expiryNow}=clock.checked(clockStart);
     if(s.authorityId!==this.authorityId||s.storeId!==this.storeId||!['UNANCHORED','PENDING','FROZEN','COMMITTED'].includes(String(s.state))||
       typeof s.directoryHead!=='string'||!hex.test(s.directoryHead)||typeof s.issuedMs!=='number'||typeof s.expiresMs!=='number'||
-      !Number.isSafeInteger(s.issuedMs)||!Number.isSafeInteger(s.expiresMs)||s.issuedMs>now||s.expiresMs<=now||s.expiresMs-s.issuedMs>5000||
+      !Number.isSafeInteger(s.issuedMs)||!Number.isSafeInteger(s.expiresMs)||s.issuedMs>now||s.expiresMs<=expiryNow||s.expiresMs-s.issuedMs>5000||
       process.hrtime.bigint()-started>=BigInt(this.timeout)*1000000n)return deny('WITNESS_READBACK_SCOPE_OR_FRESHNESS_DENIED');
     if(s.state==='UNANCHORED'){
       if(s.head!==null||s.transitionSha256!==null||s.ownerAccountId!==null||s.ownerEpoch!==null)return deny('WITNESS_READBACK_FORMAT');
@@ -118,7 +124,7 @@ export class ProtectedRecoveryWitnessReadback {
    * establish that guarantee from TLS or signatures alone. */
   private async transition(action:'PREPARE_PENDING'|'COMPARE_APPEND'|'FREEZE_UNKNOWN',input:Transition,reason?:string){
     const t=checkedTransition(input,this);
-    if(action!=='FREEZE_UNKNOWN'&&t.kind==='CONSUME'&&Date.now()>=t.scope.deadlineMs)
+    if(action!=='FREEZE_UNKNOWN'&&t.kind==='CONSUME'&&this.runtimeClock().now()>=t.scope.deadlineMs)
       return deny('WITNESS_TRANSITION_EXPIRED');
     const transitionSha256=sha(json(['nexowire.lifecycle.pending.v1',t]));
     const req={authorityId:this.authorityId,storeId:this.storeId,action,nonce:randomBytes(32).toString('hex'),domain:MUTATION_DOMAIN,
@@ -168,12 +174,16 @@ export class ProtectedRecoveryWitnessReadback {
     return Object.freeze({state:'FROZEN' as const,head:s.head,transition:t});
   }
   /** Verify only. No access to private ACK key and no effect invocation. */
-  verifyAckSignature(bytes:Uint8Array,signature:Uint8Array,publicKeyPem:string,expected:EffectAck,now=Date.now()):void{
+  verifyAckSignature(bytes:Uint8Array,signature:Uint8Array,publicKeyPem:string,expected:EffectAck,now?:number):void{
+    const clock=this.runtimeClock(),start=clock.sample();
+    // Bound runtime never accepts caller supplied future time. Legacy audit
+    // keeps its explicit test/reference time semantics.
+    now=this.#clock?Math.min(now??start.wallMs,start.wallMs):(now??start.wallMs);
     const key=createPublicKey(publicKeyPem);
     if(key.type!=='public'||key.asymmetricKeyType!=='ed25519'||sha(key.export({format:'der',type:'spki'}))!==this.config.recoveryAckSpkiSha256||
       expected.domain!=='nexowire.recovery.consume-ack.v1'||expected.state!=='CONSUMED'||!uuid.test(expected.leaseId)||
       !Number.isSafeInteger(now)||!Number.isSafeInteger(expected.issuedMs)||!Number.isSafeInteger(expected.expiresMs)||
-      !Number.isSafeInteger(expected.scope.deadlineMs)||expected.issuedMs>now||expected.expiresMs<=now||
+      !Number.isSafeInteger(expected.scope.deadlineMs)||expected.issuedMs>now||expected.expiresMs<=Math.max(now,this.#clock?clock.checked(start).expiryNow:now)||
       expected.expiresMs>expected.scope.deadlineMs||expected.expiresMs-expected.issuedMs>30000||
       signature.byteLength!==64||!Buffer.from(bytes).equals(Buffer.from(json(expected)))||!verify(null,bytes,key,signature))
       deny('RECOVERY_ACK_DENIED');
@@ -246,7 +256,7 @@ async function readbackExact(pool:DispatchStorePool,w:ProtectedRecoveryWitnessRe
         (t.kind==='CONSUME'?stored.state!=='ACTIVE':stored.state!=='RELEASED'||String(stored.terminal_sequence)!==t.next.sequence||stored.terminal_head!==t.next.hash||stored.terminal_outcome!==t.terminal?.outcome||stored.terminal_evidence_sha256!==t.terminal?.evidenceSha256))deny('RECOVERY_READBACK_ROW_DIVERGED');
       const external=await w.current();const operator=t.kind==='CONSUME'?t.scope:t.operator;
       if(external.state!==state||!exact(external.head,t.next)||external.transitionSha256!==sha(json(['nexowire.lifecycle.pending.v1',t]))||!operator||(state==='COMMITTED'&&(external.ownerAccountId!==operator.ownerAccountId||external.ownerEpoch!==operator.ownerEpoch||external.directoryHead!==operator.directoryHead)))deny('RECOVERY_READBACK_WITNESS_DIVERGED');
-      if(state==='COMMITTED'&&t.kind==='CONSUME'&&(!Number.isSafeInteger(t.scope.deadlineMs)||Date.now()>=t.scope.deadlineMs))deny('RECOVERY_READBACK_EXPIRED');
+      if(state==='COMMITTED'&&t.kind==='CONSUME'&&(!Number.isSafeInteger(t.scope.deadlineMs)||w.runtimeClock().now()>=t.scope.deadlineMs))deny('RECOVERY_READBACK_EXPIRED');
       committing=true;await db.query('COMMIT');active=false;committing=false;
       // A commit acknowledgement is status, never an effect authorization.
     }catch(error){if(committing)destroy=true;else if(active)try{await db.query('ROLLBACK');}catch{destroy=true;}throw error;}

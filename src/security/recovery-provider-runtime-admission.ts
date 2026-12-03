@@ -4,9 +4,7 @@
 import {createHash,createPublicKey,randomBytes,verify,X509Certificate,type KeyObject} from 'node:crypto';
 import {request} from 'node:https';
 import {checkServerIdentity} from 'node:tls';
-import {readFileSync,realpathSync} from 'node:fs';
-import {isAbsolute,normalize} from 'node:path';
-import {createRequire} from 'node:module';
+import {validateRecoveryRuntimeFreshness,resolveRecoveryRuntimeClock,type RuntimeClock,type RecoveryPreciseClockConfig} from './recovery-runtime-clock.js';
 import {Readable,Writable} from 'node:stream';
 import type {Head,Scope,EffectAck,Transition,IndependentRecoveryBoundary} from './recovery-authority-contract.js';
 import type {DispatchStoreConnection,DispatchStorePool} from '../agent/postgres-broker-dispatch-authority.js';
@@ -28,69 +26,8 @@ function sorted(v:unknown):unknown{return Array.isArray(v)?v.map(sorted):v!==nul
 const json=(v:unknown)=>JSON.stringify(sorted(v));
 const same=(a:unknown,b:unknown)=>json(a)===json(b);
 const digest=(v:unknown)=>sha(json(v));
-/** Absolute UTC bounds remain unchanged. Distinct diagnostic reasons never
- * authorize a retry or expose evidence, key material or signed payloads. */
-export function validateRecoveryRuntimeFreshness(v:Record<string,unknown>,now:number,max=now+5000,expiryNow=now):number{
-  const i=v.issuedMs,e=v.expiresMs;
-  if(typeof i!=='number'||typeof e!=='number'||!Number.isSafeInteger(i)||!Number.isSafeInteger(e)||
-    !Number.isSafeInteger(now)||!Number.isSafeInteger(max)||!Number.isSafeInteger(expiryNow)||expiryNow<now)
-    return deny('FRESHNESS_DENIED:INVALID_TIMESTAMP');
-  if(i>now)return deny('FRESHNESS_DENIED:FUTURE_ISSUED');
-  if(e<=expiryNow)return deny('FRESHNESS_DENIED:EXPIRED');
-  if(e>max)return deny('FRESHNESS_DENIED:OVER_BOUND');
-  if(e-i>5000)return deny('FRESHNESS_DENIED:OVER_DURATION');
-  return e;
-}
-export type RecoveryClockSample=Readonly<{wallMs:number;beforeNs:bigint;afterNs:bigint}>;
-/** Sampling uncertainty and bounded clock slew are only for detecting
- * discontinuities, never a tolerance for accepting a future-issued response.
- * Expiration uses the larger of live wall time and the minimum monotonic
- * elapsed projection. A detected discontinuity denies the operation. */
-export function checkRecoveryClockContinuity(start:RecoveryClockSample,end:RecoveryClockSample){
-  if(!Number.isSafeInteger(start.wallMs)||!Number.isSafeInteger(end.wallMs)||
-    start.beforeNs>start.afterNs||end.beforeNs>end.afterNs||end.beforeNs<start.afterNs)
-    return deny('FRESHNESS_DENIED:CLOCK_STEP');
-  const low=Number((end.beforeNs-start.afterNs)/1000000n);
-  const high=Number((end.afterNs-start.beforeNs+999999n)/1000000n);
-  const delta=end.wallMs-start.wallMs;
-  // 2 ms sampling/truncation + at most 1 ms/s rate difference, not a
-  // freshness window extension. No synchronization from remote timestamps.
-  const uncertainty=2+Math.ceil(high/1000);
-  if(!Number.isSafeInteger(high)||delta<0||delta<low-uncertainty||delta>high+uncertainty)
-    return deny('FRESHNESS_DENIED:CLOCK_STEP');
-  return Object.freeze({now:end.wallMs,expiryNow:Math.max(end.wallMs,start.wallMs+low)});
-}
-export type RecoveryPreciseClockConfig=Readonly<{modulePath:string;moduleSha256:string}>;
-/** Trusted composition root must provision an independently verified signed
- * native module in a non-user-writable install root. A configured digest
- * alone does not establish OS custody. No request or environment path. */
-export function createRecoveryRuntimeClock(config?:RecoveryPreciseClockConfig){
-  let wall=Date.now;
-  if(process.platform==='win32'){
-    if(!config||!isAbsolute(config.modulePath)||!config.modulePath.toLowerCase().endsWith('.node')||
-      !hex(config.moduleSha256))return deny('PRECISE_CLOCK_REQUIRED');
-    const p=realpathSync.native(config.modulePath);
-    if(normalize(p).toLowerCase()!==normalize(config.modulePath).toLowerCase()||
-      sha(readFileSync(p))!==config.moduleSha256)return deny('PRECISE_CLOCK_PIN_DENIED');
-    const binding:unknown=createRequire(p)(p);
-    if(!binding||typeof binding!=='object'||typeof (binding as {nowMs?:unknown}).nowMs!=='function'||
-      sha(readFileSync(p))!==config.moduleSha256)return deny('PRECISE_CLOCK_PIN_DENIED');
-    wall=(binding as {nowMs:()=>number}).nowMs;
-  }else if(config!==undefined)return deny('PRECISE_CLOCK_PLATFORM_DENIED');
-  let failed=false;
-  const sample=():RecoveryClockSample=>{
-    if(failed)return deny('FRESHNESS_DENIED:CLOCK_STEP');
-    const beforeNs=process.hrtime.bigint(),wallMs=wall(),afterNs=process.hrtime.bigint();
-    if(!Number.isSafeInteger(wallMs)||wallMs<0||afterNs<beforeNs)return deny('FRESHNESS_DENIED:INVALID_TIMESTAMP');
-    return Object.freeze({wallMs,beforeNs,afterNs});
-  };
-  const checked=(start:RecoveryClockSample)=>{
-    try{return checkRecoveryClockContinuity(start,sample());}
-    catch(e){failed=true;throw e;}
-  };
-  return Object.freeze({sample,checked,now:()=>sample().wallMs});
-}
-type RuntimeClock=ReturnType<typeof createRecoveryRuntimeClock>;
+export {validateRecoveryRuntimeFreshness,checkRecoveryClockContinuity,createRecoveryRuntimeClock} from './recovery-runtime-clock.js';
+export type {RecoveryClockSample,RecoveryPreciseClockConfig} from './recovery-runtime-clock.js';
 const writers=['PRELOGIN_AGENT','NATIVE_AGENT','SYSTEM_HUB','BROKER','HELPER_RUNTIME','HELPER_DEPLOYMENT','MANUAL','SCHEDULER_FORWARD','SCHEDULER_RELEASE','TRANSFER_SOURCE','TRANSFER_TARGET','CORE_WRITER','OWNER_DIRECTORY'] as const;
 type Writer=typeof writers[number];
 const scopeIds=['authorityId','storeId','ownerAccountId','deviceId','installationLineageId','resourceId','bootId','sessionEpoch','authorizationId','attemptId','requestId'] as const;
@@ -107,6 +44,7 @@ export interface RecoveryRuntimeProviderConfig {
   registration:RecoveryRuntimeRegistration;
   /** Protected, pinned native UTC source required on Windows. */
   preciseClock?:RecoveryPreciseClockConfig;
+  sharedClock?:RuntimeClock;
   evidence:RecoveryBoundaryEvidenceConfig;
   originalSigner:PublicSigner;
   directory:RecoveryProviderEndpoint;
@@ -243,7 +181,7 @@ export class ProtectedRecoveryRuntimeAdmission {
   readonly #ackPublic:PublicSigner;
   readonly #durable?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:ReturnType<typeof channel>;issuance:ReturnType<typeof channel>}>;
   constructor(c:RecoveryRuntimeProviderConfig){
-    this.#clock=createRecoveryRuntimeClock(c.preciseClock);
+    this.#clock=resolveRecoveryRuntimeClock(c.preciseClock,c.sharedClock);
     const r=Object.freeze({...c.registration}),e=c.evidence,ack=Object.freeze({...c.ackRegistration});
     for(const k of [...registrationIds,'authorityId','storeId','ownerAccountId','deviceId','installationLineageId','resourceId','bootId','sessionEpoch'] as const)if(!uuid(r[k]))deny('REGISTRATION_DENIED');
     if(!positive(r.ownerEpoch)||!positive(r.generation)||!positive(r.directoryGeneration)||!hex(r.registrationSha256)||!hex(r.directoryHead)||!r||typeof ack.serviceIdentity!=='string'||!/^[A-Za-z0-9_.:@/-]{1,128}$/.test(ack.serviceIdentity)||!hex(ack.registrationReceiptSha256)||!hex(ack.custodyReceiptSha256))deny('REGISTRATION_DENIED');
@@ -254,7 +192,7 @@ export class ProtectedRecoveryRuntimeAdmission {
     fields(object(c.participants),writers);const clients={} as Record<Writer,ReturnType<typeof channel>>,keys={} as Record<Writer,KeyObject>;
     const pins=[...reserved];for(const w of writers){const x=c.participants[w];if(x.spkiSha256!==e.participants[w]?.spkiSha256||(w==='OWNER_DIRECTORY'?x.spkiSha256!==reserved[0]:reserved.includes(x.spkiSha256)))deny('WRITER_PIN_DENIED');if(w!=='OWNER_DIRECTORY')pins.push(x.spkiSha256);keys[w]=publicKey(x);clients[w]=channel(x,'/v1/lifecycle/writer-evidence',proofDomain,r,this.#clock);}
     if([c.directory,c.ack,...writers.map(w=>c.participants[w])].some(x=>pins.includes(x.serverSpkiSha256)))deny('TLS_SIGNER_SEPARATION_DENIED');
-    this.#r=r;this.#w=e.witness;this.#verifier=new ProtectedRecoveryBoundaryEvidence(e);this.#ackRegistration=ack;this.#writers=Object.freeze(clients);this.#writerKeys=Object.freeze(keys);this.#directoryKey=publicKey(c.directory);
+    this.#r=r;this.#w=e.witness;this.#w.bindRuntimeClock(this.#clock);this.#verifier=new ProtectedRecoveryBoundaryEvidence({...e,clock:this.#clock});this.#ackRegistration=ack;this.#writers=Object.freeze(clients);this.#writerKeys=Object.freeze(keys);this.#directoryKey=publicKey(c.directory);
     this.#ackPublic=Object.freeze({publicKeyPem:c.ack.publicKeyPem,spkiSha256:c.ack.spkiSha256});
     if(c.durableOperations!==undefined){
       const d=c.durableOperations;
@@ -461,6 +399,8 @@ export class ProtectedRecoveryRuntimeAdmission {
   verifyAckForAudit(bytes:Uint8Array,signature:Uint8Array,publicKeyPem:string,expected:EffectAck){
     if(!registeredScopeFields.every(k=>expected.scope[k]===this.#r[k])||expected.scope.signerSpkiSha256!==this.#issuerPin||!hex(expected.scope.envelopeSha256))deny('ACK_SCOPE_DENIED');this.#w.verifyAckSignature(bytes,signature,publicKeyPem,expected);return Object.freeze({status:'ACK_SIGNATURE_MATCHED_NOT_EFFECT_AUTHORIZATION' as const,effectAuthorized:false as const});
   }
+  /** Share the exact configured clock, not a caller timestamp or new loader. */
+  runtimeClock():RuntimeClock{return this.#clock;}
   /** Validate existing three-listener configuration without opening pools or
    * listeners. Do not replace existing provenance or transfer callbacks. */
   assertComposition(c:ProtectedTransferServicesStartup){const r=this.#r,s=c.selection.authority.scope;
@@ -484,6 +424,7 @@ export interface RecoveryRebootAdminConfig{
   tenantId:string;
   deviceSetSha256:string;
   preciseClock?:RecoveryPreciseClockConfig;
+  sharedClock?:RuntimeClock;
 }
 export type RecoveryRebootDecision=Readonly<{payload:string;signature:string}>;
 export type RecoveryRebootOriginal=Readonly<{reservationSha256:string;operationNonce:string;originalScopeSha256:string}>;
@@ -505,7 +446,7 @@ export class ProtectedRecoveryRebootAdmin{
       !hex(b.directoryHead)||!hex(b.registrationSha256)||!uuid(c.tenantId)||!hex(c.deviceSetSha256)||
       new Set([c.endpoint.spkiSha256,c.endpoint.serverSpkiSha256,c.registryOperator.spkiSha256]).size!==3)deny('REBOOT_ADMIN_CONFIG_DENIED');
     this.#base=Object.freeze({...b}) as RecoveryRuntimeRegistration;this.#tenant=c.tenantId;this.#set=c.deviceSetSha256;
-    this.#operator=publicKey(c.registryOperator);this.#clock=createRecoveryRuntimeClock(c.preciseClock);
+    this.#operator=publicKey(c.registryOperator);this.#clock=resolveRecoveryRuntimeClock(c.preciseClock,c.sharedClock);
     this.#adminPrincipal=sha(new X509Certificate(c.endpoint.clientCertificatePem).raw);
     if(c.recoveryEnrollment!==undefined){
       const e=c.recoveryEnrollment,principals=Array.from(e.basePrincipals);

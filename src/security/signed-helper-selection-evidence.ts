@@ -1,3 +1,4 @@
+import {evidenceClock,type RuntimeClock} from './recovery-runtime-clock.js';
 import {createHash,createPublicKey,randomBytes,verify} from 'node:crypto';
 import {runCancellableReadOnlyObservation} from './recovery-legacy-admission.js';
 import type {HelperAuthorityEvidenceRequest} from './postgres-helper-selection-authority.js';
@@ -20,6 +21,7 @@ export interface SignedHelperEvidenceConfig {
    * fact; a caller-supplied JSON assertion is not a proof. */
   requestProof:(challenge:HelperEvidenceChallenge,request:HelperAuthorityEvidenceRequest,signal?:AbortSignal)=>Promise<unknown>;
   timeoutMs?:number;
+  clock?:RuntimeClock;
 }
 export function helperEvidenceRequiredFacts(phase:Phase):readonly string[]{
   return Object.freeze([...REQUIRED[phase]]);
@@ -43,10 +45,10 @@ export function createSignedHelperSelectionEvidenceVerifier(c:SignedHelperEviden
   const key=createPublicKey(c.observerPublicKeyPem),timeout=c.timeoutMs??3000;
   if(key.asymmetricKeyType!=='ed25519'||typeof c.requestProof!=='function'||!Number.isSafeInteger(timeout)||timeout<250||timeout>3500)
     throw Error('HELPER_NATIVE_EVIDENCE_CONFIG_INVALID');
-  const requestProof=c.requestProof;
+  const requestProof=c.requestProof,clock=evidenceClock(c.clock);
   return async(request:HelperAuthorityEvidenceRequest,signal?:AbortSignal):Promise<boolean>=>{
     try{
-      const started=Date.now(),monotonic=process.hrtime.bigint();
+      const start=clock.sample(),started=start.wallMs,monotonic=process.hrtime.bigint();
       const challenge:HelperEvidenceChallenge=Object.freeze({domain:DOMAIN,nonce:randomBytes(32).toString('hex'),requestSha256:requestHash(request),phase:request.phase});
       const reply=await runCancellableReadOnlyObservation(active=>requestProof(challenge,request,active),timeout,signal);
       if(signal?.aborted||process.hrtime.bigint()-monotonic>=BigInt(timeout)*1000000n||
@@ -54,11 +56,11 @@ export function createSignedHelperSelectionEvidenceVerifier(c:SignedHelperEviden
          typeof reply.proof!=='string'||! /^[A-Za-z0-9_-]{86}$/.test(reply.proof))return false;
       const proof=Buffer.from(reply.proof,'base64url');
       if(proof.length!==64||proof.toString('base64url')!==reply.proof||!verify(null,Buffer.from(reply.payload,'utf8'),key,proof))return false;
-      const p:unknown=JSON.parse(reply.payload),now=Date.now();
+      const p:unknown=JSON.parse(reply.payload),{now,expiryNow}=clock.checked(start);
       if(!own(p,['domain','nonce','requestSha256','phase','accepted','facts','observedAt','expiresAt'])||
          p.domain!==DOMAIN||p.nonce!==challenge.nonce||p.requestSha256!==challenge.requestSha256||p.phase!==request.phase||p.accepted!==true||
          typeof p.observedAt!=='number'||typeof p.expiresAt!=='number'||!Number.isSafeInteger(p.observedAt)||!Number.isSafeInteger(p.expiresAt)||
-         now<started||p.observedAt<started||p.observedAt>now||p.expiresAt<=now||p.expiresAt-p.observedAt>5000||
+         now<started||p.observedAt<started||p.observedAt>now||p.expiresAt<=expiryNow||p.expiresAt-p.observedAt>5000||
          !Array.isArray(p.facts))return false;
       const expected=REQUIRED[request.phase];
       return p.facts.length===expected.length&&expected.every((fact,i)=>(p.facts as unknown[])[i]===fact);
