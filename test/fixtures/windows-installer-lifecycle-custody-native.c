@@ -72,6 +72,22 @@ int wmain(int argc,wchar_t **argv){
   SecureZeroMemory(&c,sizeof(c));SecureZeroMemory(&s,sizeof(s));SecureZeroMemory(&g,sizeof(g));
   if(!nx_installer_release_attach(&c,refs)||!nx_ordinary_begin(&s,descriptor,digest,&did,&op)||
      !nx_ordinary_sent(&s,&op,NULL)||!nx_r5_begin(&g,&s,request,principal))goto done;
+  if(!nx_installer_ordinary_stage(&c,&g,&s,0,request,principal,FALSE))goto done;
+  NX_ORDINARY_SESSION alias_s=s;NX_R5_WRITER_BOUNDARY alias_g=g;alias_g.session=&alias_s;
+  if(nx_installer_ordinary_stage(&c,&alias_g,&alias_s,1,request,principal,FALSE)||s.phase!=NX_ORDINARY_UNKNOWN||
+     alias_s.phase!=NX_ORDINARY_UNKNOWN||nx_installer_ordinary_stage(&c,&g,&s,1,request,principal,FALSE))goto done;
+  puts("PASS installer_r5_context_substitution_sticky_unknown");nx_ordinary_close(&s);
+  /* Alias copies borrow handles; only original owning context closes them. */
+  SecureZeroMemory(&c,sizeof(c));SecureZeroMemory(&a,sizeof(a));
+  if(!nx_installer_release_attach(&c,refs)||!nx_r6_archive_begin(&a,descriptor,digest,&did,archive,&aid,&hist)||
+     !nx_installer_history_stage(&c,&a,0,&hist,FALSE))goto done;
+  NX_R6_HISTORY_ARCHIVE alias_a=a;
+  if(nx_installer_history_stage(&c,&alias_a,1,&hist,FALSE)||a.history.phase!=NX_R6_HISTORY_UNKNOWN||
+     alias_a.history.phase!=NX_R6_HISTORY_UNKNOWN||nx_installer_history_stage(&c,&a,1,&hist,FALSE))goto done;
+  puts("PASS installer_r6_context_substitution_sticky_unknown");nx_r6_archive_close(&a);
+  SecureZeroMemory(&c,sizeof(c));SecureZeroMemory(&s,sizeof(s));SecureZeroMemory(&g,sizeof(g));
+  if(!nx_installer_release_attach(&c,refs)||!nx_ordinary_begin(&s,descriptor,digest,&did,&op)||
+     !nx_ordinary_sent(&s,&op,NULL)||!nx_r5_begin(&g,&s,request,principal))goto done;
   nx_v6_close_file(&files[12]); /* fixture-only loss of signed inventory */
   if(nx_installer_ordinary_stage(&c,&g,&s,0,request,principal,FALSE)||s.phase!=NX_ORDINARY_UNKNOWN||
      nx_installer_ordinary_stage(&c,&g,&s,0,request,principal,FALSE))goto done;

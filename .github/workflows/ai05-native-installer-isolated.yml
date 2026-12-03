@@ -58,8 +58,9 @@ jobs:
             for($i=0;$i -lt 13;$i++){[IO.File]::WriteAllBytes((Join-Path $work "file-$i"),$bytes)}
             $sha=(Get-FileHash -LiteralPath $descriptor -Algorithm SHA256).Hash.ToLowerInvariant()
             $markers=@(& $fixture $work $sha)
-            if($LASTEXITCODE -ne 0 -or $markers.Count -ne 5 -or @($markers|Where-Object{$_ -notmatch '^PASS installer_'}).Count -ne 0){throw 'CUSTODY_FIXTURE_FAILED'}
+            if($LASTEXITCODE -ne 0 -or $markers.Count -ne 7 -or @($markers|Where-Object{$_ -notmatch '^PASS installer_'}).Count -ne 0){throw 'CUSTODY_FIXTURE_FAILED'}
             $markers
+            Write-Output 'NEW_ARCHIVE_FIXTURES_BEGIN'
             $env:NX_INSTALLER_LIFECYCLE_EXE=$exe
             node --test test/ai05/native-installer-lifecycle-review.test.mjs
             if($LASTEXITCODE -ne 0){throw 'LIFECYCLE_REVIEW_FIXTURE_FAILED'}

@@ -70,7 +70,7 @@ test('full signed inventory pair checks actual ZIP contents and reaches unsigned
  for(const [op,code] of [['--install',20],['--update',20],['--rollback',21],['--resume',21],['--uninstall',22]])await assert.rejects(run(f.input.installerPath,[op],{cwd:f.root,windowsHide:true,timeout:10000}),e=>e.code===code&&e.stdout.trim()==='');
  assert.deepEqual(await Promise.all(files.map(async x=>sha(await readFile(x)))),before);
 });
-for(const mode of ['missing','extra','changed','alias','symlink','wrong-source','wrong-signer'])test('independently pinned '+mode+' rollback ZIP denied',async t=>{
- const f=await fixture(t,mode);await assert.rejects(prepareNativeInstallerLifecycleReview(f.input),/NATIVE_INSTALLER_(ARCHIVE_CONTENT_DENIED|INVENTORY_BINDING_DENIED)/);
+for(const [mode,reason] of [['missing','ARCHIVE_CONTENT_MISSING'],['extra','ARCHIVE_CONTENT_EXTRA'],['changed','ARCHIVE_CONTENT_DIGEST'],['alias','ARCHIVE_CONTENT_ALIAS'],['symlink','ARCHIVE_CONTENT_TYPE'],['wrong-source','INVENTORY_BINDING_DENIED'],['wrong-signer','INVENTORY_BINDING_DENIED']])test('independently pinned '+mode+' rollback ZIP denied',async t=>{
+ const f=await fixture(t,mode);await assert.rejects(prepareNativeInstallerLifecycleReview(f.input),e=>e.message==='NATIVE_INSTALLER_'+reason&&e.cause===undefined);
 });
 test('pre-cancelled lifecycle review never authorizes',async t=>{const f=await fixture(t);const c=new AbortController();c.abort();await assert.rejects(prepareNativeInstallerLifecycleReview({...f.input,signal:c.signal}),/REVIEW_CANCELLED/);});

@@ -7,6 +7,7 @@ import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
+import os from 'node:os';
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const hex64=/^[a-f0-9]{64}$/, hex40=/^[a-f0-9]{40}$/;
 const version=/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
@@ -162,8 +163,14 @@ export async function prepareNativeInstallerLifecycleReview(input){
     const script=fileURLToPath(new URL('./native-installer-archive-review.ps1',import.meta.url));
     let result;try{result=await run(system+'\\WindowsPowerShell\\v1.0\\powershell.exe',
       ['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script,'-Archive',zip,'-ArchiveSha256',pin.archiveSha256,'-Inventory',file,'-InventorySha256',inv.sha256],
-      {cwd:system,env:{SystemRoot:'C:\\Windows',windir:'C:\\Windows',PATH:system+';C:\\Windows',PSModulePath:system+'\\WindowsPowerShell\\v1.0\\Modules'},timeout:120000,maxBuffer:65536,windowsHide:true,shell:false,signal:input.signal});}
-    catch{deny('ARCHIVE_CONTENT_DENIED');}
+      {cwd:system,env:{SystemRoot:'C:\\Windows',windir:'C:\\Windows',SystemDrive:'C:',PATH:system+';C:\\Windows',PSModulePath:system+'\\WindowsPowerShell\\v1.0\\Modules',USERPROFILE:os.homedir(),TEMP:os.tmpdir(),TMP:os.tmpdir()},timeout:120000,maxBuffer:65536,windowsHide:true,shell:false,signal:input.signal});}
+    catch(error){
+      // Only fixed non-sensitive structural classes, never child stderr,
+      // paths, archive contents, error stack, signer details or cause.
+      const reason=typeof error?.code==='number'&&!error.killed&&!error.signal&&typeof error.stderr==='string'?
+        /(?:^|[^A-Z_])NATIVE_INSTALLER_ARCHIVE_CONTENT_(MISSING|EXTRA|DIGEST|ALIAS|TYPE)(?![A-Z_])/.exec(error.stderr)?.[1]:undefined;
+      deny(reason?'ARCHIVE_CONTENT_'+reason:'ARCHIVE_CONTENT_DENIED');
+    }
     if(result.stdout.trim()!=='NATIVE_INSTALLER_ARCHIVE_CONTENT_MATCHED '+value.files.length||result.stderr.trim())deny('ARCHIVE_CONTENT_DENIED');
     if((await stableRead(file,8*1024*1024,false)).sha256!==inv.sha256||(await stableRead(signature,1024,false)).sha256!==sig.sha256)deny('INVENTORY_CHANGED');
     heldExtras.push(file,inv.sha256,signature,sig.sha256);
