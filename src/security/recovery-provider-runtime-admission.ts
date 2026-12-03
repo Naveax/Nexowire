@@ -516,7 +516,7 @@ export class ProtectedRecoveryRebootAdmin{
     }
     this.#rpc=channel(c.endpoint,'/v1/directory/devices',rebootAdminDomain,this.#base,this.#clock,'reboot-admin');
   }
-  #record(input:RecoveryRebootDecision,original:RecoveryRebootOriginal,previous:RecoveryRebootDecision|undefined,register:boolean,certificateChange=false){
+  #record(input:RecoveryRebootDecision,original:RecoveryRebootOriginal,previous:RecoveryRebootDecision|undefined,register:boolean,certificateChange=false):{env:RecoveryRebootDecision;current:RecoveryRuntimeRegistration;expiresMs:number;reservationSha256:string;recoveryPrincipalSha256?:string;promotionRootSha256?:string}{
     const env=object(parse(json(input)));fields(env,['payload','signature']);
     if(typeof env.payload!=='string'||env.payload.length>24000||!/^[A-Za-z0-9_-]+$/.test(env.payload)||
       typeof env.signature!=='string'||!/^[A-Za-z0-9_-]{86}$/.test(env.signature))return deny('REBOOT_DECISION_DENIED');
@@ -545,7 +545,7 @@ export class ProtectedRecoveryRebootAdmin{
         !(['bootId','sessionEpoch','deviceEpoch'].every(k=>rr[k]!==p[k as keyof RecoveryRuntimeRegistration])||(certificateChange&&prior&&['bootId','sessionEpoch','deviceEpoch'].every(k=>rr[k]===p[k as keyof RecoveryRuntimeRegistration]))))return deny('REBOOT_CHAIN_DENIED');
     }
     const current=Object.freeze({...rr,registrationSha256:digest(v)}) as RecoveryRuntimeRegistration;
-    return {env:Object.freeze({payload:env.payload,signature:env.signature}),current,expiresMs:e,reservationSha256:String(o.reservationSha256),recoveryPrincipalSha256:v.recoveryPrincipalSha256,promotionRootSha256:v.promotionRootSha256};
+    return {env:Object.freeze({payload:env.payload,signature:env.signature}),current,expiresMs:e,reservationSha256:String(o.reservationSha256),recoveryPrincipalSha256:typeof v.recoveryPrincipalSha256==='string'?v.recoveryPrincipalSha256:undefined,promotionRootSha256:typeof v.promotionRootSha256==='string'?v.promotionRootSha256:undefined};
   }
   #result(reply:Awaited<ReturnType<ReturnType<typeof channel>>>,record:{current:RecoveryRuntimeRegistration;expiresMs:number;reservationSha256:string},register:boolean){
     const v=reply.value;fields(v,['currentRegistration','registrationSha256','reservationSha256','authorityGranted','effectAuthorized','settlementAuthorized']);
