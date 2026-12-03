@@ -119,6 +119,45 @@ class PgCases(SignerTests):
         self.assertEqual((self.calls,self.burn_count()),(0,0))
         self.assertIsNone(read(self.j)[2].get('ackIssuance'))
         print('R5_PG_MISSING_COMMITTED_CONSUME_DENIED PASS',flush=True)
+    def test_pg_uncommitted(self):
+        t=super().consume()
+        with self.conn('nx_fixture_consume') as db:
+            db.execute('BEGIN');db.execute("SET LOCAL synchronous_commit='on'")
+            v=db.execute('SELECT helper_selection.stage_recovery_consume(%s::jsonb,%s::uuid,%s::bigint,%s::text,%s::text)',(Jsonb(t['scope']),t['leaseId'],t['previous']['sequence'],t['previous']['hash'],t['next']['hash'])).fetchone()[0]
+            need(str(v)==t['leaseId'])
+            try:
+                with self.assertRaises(Denied):self.issue(t)
+                self.assertEqual((self.calls,self.burn_count()),(0,0))
+                self.assertIsNone(read(self.j)[2].get('ackIssuance'))
+            finally:db.execute('ROLLBACK')
+        print('R5_PG_UNCOMMITTED_CONSUME_DENIED PASS',flush=True)
+    def test_pg_concurrent(self):
+        t=self.consume();barrier=threading.Barrier(2);results=[];errors=[]
+        def attempt():
+            try:
+                barrier.wait(timeout=2);results.append(self.issue(t)['status'])
+            except Denied:results.append('DENIED')
+            except BaseException as e:errors.append(repr(e))
+        workers=[threading.Thread(target=attempt) for _ in range(2)]
+        for w in workers:w.start()
+        for w in workers:w.join(5)
+        self.assertFalse(any(w.is_alive() for w in workers))
+        self.assertEqual(errors,[])
+        self.assertCountEqual(results,['ACK_ISSUED_ONCE','DENIED'])
+        self.assertEqual((self.calls,self.burn_count()),(1,1))
+        print('R5_PG_CONCURRENT_ISSUANCE_ONE_USE PASS',flush=True)
+    def test_pg_markers_without_row_lock(self):
+        from issuer_pg_r5_boundary import keys
+        t=self.consume();q={'domain':ISSUE,'action':'ISSUE_COMMITTED_ACK','authorityId':self.j.a,'storeId':self.j.s,'nonce':h(u()),'payload':{'transition':t,'ack':self.make_ack(t)}}
+        k=keys(q)
+        with self.conn('nx_fixture_issuer') as db,self.conn('nx_fixture_ack_reader') as reader:
+            db.execute('BEGIN')
+            try:
+                for i in (0,2):
+                    need(db.execute('SELECT pg_try_advisory_xact_lock(%s::integer,%s::integer)',k[i:i+2]).fetchone()[0] is True)
+                with self.assertRaises(Exception):reader_observe(reader,q)
+            finally:db.execute('ROLLBACK')
+        print('R5_PG_REQUEST_MARKERS_WITHOUT_ROW_LOCK_DENIED PASS',flush=True)
     def test_pg_nonce_and_unlock(self):
         t=self.consume();q={'domain':ISSUE,'action':'ISSUE_COMMITTED_ACK','authorityId':self.j.a,'storeId':self.j.s,'nonce':h(u()),'payload':{'transition':t,'ack':self.make_ack(t)}}
         b=IssuerPgBoundary(lambda:self.conn('nx_fixture_issuer'),self.fp)

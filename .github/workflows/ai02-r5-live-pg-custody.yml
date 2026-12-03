@@ -45,4 +45,19 @@ jobs:
           test "$(git hash-object src/security/recovery-provider-runtime-admission.ts)" = ef1b08bbe1d2d88edb736a68d043af1cf11ccb08
           test "$(git hash-object sql/recovery-ack-issuance-lock-review.sql)" = 153db1ce530dfabbf4510ae02bdb2b84cd63ce5c
           PYTHONPATH="$work:$PWD/test/ai02" python -u test/ai02/r5-live-pg-integration.py 2>&1 | tee "$RUNNER_TEMP/r5-live-pg.txt"
-          test "$(grep -c '^R5_PG_.* PASS$' "$RUNNER_TEMP/r5-live-pg.txt")" = 8
+          python - "$RUNNER_TEMP/r5-live-pg.txt" <<'PY'
+          import re,sys
+          from pathlib import Path
+          markers=re.findall(r'\b(R5_PG_[A-Z_]+) PASS
+,Path(sys.argv[1]).read_text(),re.M)
+          expected={
+              'R5_PG_READER_ACL_DISJOINT','R5_PG_ACTUAL_SIGNER_ONCE_AND_RELEASE',
+              'R5_PG_MISSING_COMMITTED_CONSUME_DENIED','R5_PG_UNCOMMITTED_CONSUME_DENIED',
+              'R5_PG_WRONG_NONCE_AND_RELEASE_DENIED','R5_PG_REQUEST_MARKERS_WITHOUT_ROW_LOCK_DENIED',
+              'R5_PG_CONCURRENT_ISSUANCE_ONE_USE','R5_PG_BEFORE_BURN_LOSS_NO_ACK_NO_REPLAY',
+              'R5_PG_AFTER_BURN_LOSS_NO_ACK_NO_REPLAY','R5_PG_DURING_SIGN_LOSS_NO_ACK_NO_REPLAY',
+              'R5_PG_POST_SIGNER_LOSS_NO_REPLY_NO_REPLAY',
+          }
+          assert len(markers)==len(expected) and set(markers)==expected,markers
+          print('Exact R5 live PG markers 11/11 PASS')
+          PY
