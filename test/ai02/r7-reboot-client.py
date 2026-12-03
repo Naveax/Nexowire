@@ -12,22 +12,22 @@ class Client(RebootTests):
     def env_decision(self,v):
         raw=canonical(v)
         return {'payload':b64(raw),'signature':b64(self.operator.sign(REBOOT_DOMAIN.encode()+b'\0'+raw))}
-    def endpoint(self,fp,key,port,path):
+    def client_endpoint(self,fp,key,port,path):
         n=self.certs_by_fp[fp]
         return {**keypin(key),'endpoint':f'https://127.0.0.1:{port}'+path,'caPem':(self.p/'ca.pem').read_text(),'clientCertificatePem':(self.p/(n+'.pem')).read_text(),'clientKeyPem':(self.p/(n+'.key')).read_text(),'serverSpkiSha256':self.pin,'timeoutMs':2500}
     def config(self,fp):
         rr,_,_,_,file=self.routes[fp]
-        w=self.endpoint(fp,self.witnesskey,self.wp,'/v1/lifecycle/readback')
+        w=self.client_endpoint(fp,self.witnesskey,self.wp,'/v1/lifecycle/readback')
         witness={k:w[k] for k in ('endpoint','caPem','clientCertificatePem','clientKeyPem','serverSpkiSha256')}
         witness.update(authorityId=self.j.a,storeId=self.j.s,witnessPublicKeyPem=w['publicKeyPem'],witnessSpkiSha256=w['spkiSha256'],recoveryAckSpkiSha256=keypin(self.ackkey)['spkiSha256'])
-        writers={k:self.endpoint(fp,self.writerkeys[k],self.wp,'/v1/lifecycle/writer-evidence') for k in WRITERS}
-        return {'registration':rr,'witness':witness,'evidence':{'authorityId':self.j.a,'storeId':self.j.s,'directory':keypin(self.dirkey),'directoryId':rr['directoryId'],'installationId':rr['installationId'],'enrollmentId':rr['enrollmentId'],'participants':{k:keypin(self.writerkeys[k]) for k in WRITERS},'originalAuthorizationSignerSpkiSha256':keypin(self.issuer)['spkiSha256'],'restoreWitnessSpkiSha256':w['spkiSha256'],'recoveryAckSpkiSha256':keypin(self.ackkey)['spkiSha256']},'originalSigner':keypin(self.issuer),'directory':self.endpoint(fp,self.dirkey,self.dp,'/v1/lifecycle/owner-directory'),'participants':writers,'ack':self.endpoint(fp,self.ackkey,self.wp,'/v1/lifecycle/ack'),'ackRegistration':{'serviceIdentity':self.ack['ackServiceIdentity'],'registrationReceiptSha256':self.ack['ackRegistrationReceiptSha256'],'custodyReceiptSha256':self.ack['ackCustodyReceiptSha256']},'durableOperations':{'tenantId':self.s['tenantId'],'fileIdentitySha256':file,'writer':self.endpoint(fp,self.witnesskey,self.wp,'/v1/lifecycle/ordinary-writer'),'issuance':self.endpoint(fp,self.witnesskey,self.wp,'/v1/lifecycle/ack-issuance')}}
+        writers={k:self.client_endpoint(fp,self.writerkeys[k],self.wp,'/v1/lifecycle/writer-evidence') for k in WRITERS}
+        return {'registration':rr,'witness':witness,'evidence':{'authorityId':self.j.a,'storeId':self.j.s,'directory':keypin(self.dirkey),'directoryId':rr['directoryId'],'installationId':rr['installationId'],'enrollmentId':rr['enrollmentId'],'participants':{k:keypin(self.writerkeys[k]) for k in WRITERS},'originalAuthorizationSignerSpkiSha256':keypin(self.issuer)['spkiSha256'],'restoreWitnessSpkiSha256':w['spkiSha256'],'recoveryAckSpkiSha256':keypin(self.ackkey)['spkiSha256']},'originalSigner':keypin(self.issuer),'directory':self.client_endpoint(fp,self.dirkey,self.dp,'/v1/lifecycle/owner-directory'),'participants':writers,'ack':self.client_endpoint(fp,self.ackkey,self.wp,'/v1/lifecycle/ack'),'ackRegistration':{'serviceIdentity':self.ack['ackServiceIdentity'],'registrationReceiptSha256':self.ack['ackRegistrationReceiptSha256'],'custodyReceiptSha256':self.ack['ackCustodyReceiptSha256']},'durableOperations':{'tenantId':self.s['tenantId'],'fileIdentitySha256':file,'writer':self.client_endpoint(fp,self.witnesskey,self.wp,'/v1/lifecycle/ordinary-writer'),'issuance':self.client_endpoint(fp,self.witnesskey,self.wp,'/v1/lifecycle/ack-issuance')}}
     def node(self,action,v,d,fp=None,admin=None,prior=None):
         fp=self.fp2 if fp is None else fp
         base=next(x['runtimeRegistration'] for x in self.entries if fp in x['principals'])
         original={'reservationSha256':dh(v),'operationNonce':v['operationNonce'],'originalScopeSha256':dh(v)}
         data={'action':action,'original':original,'decision':self.env_decision(d),
-              'admin':{'endpoint':self.endpoint(self.admin if admin is None else admin,self.dirkey,self.dp,'/v1/directory/devices'),'registryOperator':keypin(self.operator),'baseRegistration':base,'tenantId':self.s['tenantId'],'deviceSetSha256':dh(self.setrec)},
+              'admin':{'endpoint':self.client_endpoint(self.admin if admin is None else admin,self.dirkey,self.dp,'/v1/directory/devices'),'registryOperator':keypin(self.operator),'baseRegistration':base,'tenantId':self.s['tenantId'],'deviceSetSha256':dh(self.setrec)},
               'config':self.config(fp),'scope':v,'settlement':{'reservationSha256':dh(v),'outcome':'NO_EFFECT','terminalEvidenceSha256':dh(self.archive)},'operatorEvidence':b64(b'LAB separate current historical consent')}
         if prior is not None:data['previous']=self.env_decision(prior)
         r=subprocess.run(['node',str(Path(__file__).with_suffix('.cjs'))],input=json.dumps(data),text=True,capture_output=True,timeout=10)
