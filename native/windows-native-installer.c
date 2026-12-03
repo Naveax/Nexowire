@@ -26,6 +26,9 @@
 #include "windows-ordinary-writer-r6-history.h"
 #include "windows-ordinary-writer-r6-archive.h"
 #include "windows-installer-lifecycle-custody.h"
+#include "windows-protected-supervisor.h"
+#include "windows-installer-supervisor-binding.h"
+#pragma comment(lib,"advapi32.lib")
 #pragma warning(pop)
 #define LIMIT (256LL*1024*1024)
 #define PATH_CAP 4096
@@ -203,7 +206,7 @@ static int deny(const char *code,int status){fputs(code,stderr);fputc('\n',stder
 int wmain(int argc,wchar_t **argv){
     held_file f[13];publisher_pin pins[3];wchar_t self[PATH_CAP];const wchar_t *paths[13],*digests[13];int i,rc=2,count=9;DWORD n;
     NX_HELD_FILE retained[13]={0};NX_HELD_FILE *refs[13]={0};NX_INSTALLER_RELEASE_CUSTODY custody={0};
-    const ULONGLONG limits[13]={LIMIT,LIMIT,LIMIT,32768,1024,1073741824,32768,1024,1073741824,8388608,1024,8388608,1024};
+    const ULONGLONG limits[13]={LIMIT,LIMIT,LIMIT,32768,1024,NX_MAX_FILE_BYTES,32768,1024,NX_MAX_FILE_BYTES,8388608,1024,8388608,1024};
     /* No mutation operation has a positive provider in frozen canonical.
      * Never silently substitute Setup.cmd, MSI, PowerShell or an old runtime. */
     if(argc==2){

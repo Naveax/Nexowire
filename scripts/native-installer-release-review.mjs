@@ -8,6 +8,9 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import os from 'node:os';
+// Supported compressed/on-disk cap is the exact existing AI01 native custody cap.
+// Uncompressed inventory total and per-entry expansion remain independently bounded.
+export const INSTALLER_ARCHIVE_CUSTODY_MAX_BYTES=256*1024*1024;
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const hex64=/^[a-f0-9]{64}$/, hex40=/^[a-f0-9]{40}$/;
 const version=/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
@@ -84,10 +87,16 @@ export async function prepareNativeInstallerReview({policyPath,policySha256,bund
   const {policy:p,key}=verifyReleasePolicy(raw,policySha256);
   if((await stableRead(installerPath,256*1024*1024,false)).sha256!==p.installer.artifactSha256)deny('INSTALLER_HASH_MISMATCH');
   const files=[],extras=[];
+  // Reject both oversize ZIPs before streaming either one or invoking native review.
+  for(const slot of ['target','rollback']){
+    const zip=path.join(bundleRoot,slot,'Nexowire-Windows-x64.zip');
+    const info=await lstat(zip,{bigint:true});
+    if(info.size>BigInt(INSTALLER_ARCHIVE_CUSTODY_MAX_BYTES))deny('ARCHIVE_CUSTODY_SIZE_LIMIT');
+  }
   for(const slot of ['target','rollback']){
     const base=path.join(bundleRoot,slot),exe=path.join(base,'installer.exe'),zip=path.join(base,'Nexowire-Windows-x64.zip');
     const manifest=await stableRead(path.join(base,'manifest.json'),32768,true),signature=await stableRead(path.join(base,'manifest.sig'),1024,true);
-    const artifact=await stableRead(exe,256*1024*1024,false),archive=await stableRead(zip,1024*1024*1024,false);
+    const artifact=await stableRead(exe,256*1024*1024,false),archive=await stableRead(zip,INSTALLER_ARCHIVE_CUSTODY_MAX_BYTES,false);
     checkRelease(p,key,slot,manifest.bytes,signature.bytes,artifact.sha256,archive.sha256);
     files.push([exe,artifact.sha256,p.publisher.certificateSha256,p.publisher.thumbprint,p.publisher.subject]);
     extras.push(path.join(base,'manifest.json'),manifest.sha256,path.join(base,'manifest.sig'),signature.sha256,zip,archive.sha256);
@@ -135,11 +144,14 @@ export function canonicalArchiveInventory(value){
 }
 export function archiveInventorySigningBytes(value){return Buffer.concat([inventoryDomain,canonicalArchiveInventory(value)]);}
 const run=promisify(execFile);
+const lifecycleReviewBindings=new WeakMap();
 /** Full offline content review, not a mutation grant. Both independent
  * inventory hashes are supplied out of band, not from the archive itself.
  * The original policy pin independently binds all release/archive bytes. */
 export async function prepareNativeInstallerLifecycleReview(input){
   if(process.platform!=='win32')deny('WINDOWS_CONTENT_REVIEW_REQUIRED');
+  input=Object.freeze({...input,inventoryPins:Object.freeze({...input.inventoryPins})});
+  if(input.signal?.aborted)deny('REVIEW_CANCELLED');
   if(!exact(input.inventoryPins,['target','rollback'])||!Object.values(input.inventoryPins).every(hashPin))deny('INVENTORY_PIN_REQUIRED');
   const legacy=await prepareNativeInstallerReview(input);
   const raw=(await stableRead(input.policyPath,16384,true)).bytes;
@@ -168,7 +180,7 @@ export async function prepareNativeInstallerLifecycleReview(input){
       // Only fixed non-sensitive structural classes, never child stderr,
       // paths, archive contents, error stack, signer details or cause.
       const reason=typeof error?.code==='number'&&!error.killed&&!error.signal&&typeof error.stderr==='string'?
-        /(?:^|[^A-Z_])NATIVE_INSTALLER_ARCHIVE_CONTENT_(MISSING|EXTRA|DIGEST|ALIAS|TYPE)(?![A-Z_])/.exec(error.stderr)?.[1]:undefined;
+        /(?:^|[^A-Z_])NATIVE_INSTALLER_ARCHIVE_CONTENT_(MISSING|EXTRA|DIGEST|ALIAS|TYPE|SIZE_LIMIT)(?![A-Z_])/.exec(error.stderr)?.[1]:undefined;
       deny(reason?'ARCHIVE_CONTENT_'+reason:'ARCHIVE_CONTENT_DENIED');
     }
     if(result.stdout.trim()!=='NATIVE_INSTALLER_ARCHIVE_CONTENT_MATCHED '+value.files.length||result.stderr.trim())deny('ARCHIVE_CONTENT_DENIED');
@@ -183,6 +195,61 @@ export async function prepareNativeInstallerLifecycleReview(input){
   if(JSON.stringify(final.nativeArguments)!==JSON.stringify(args)||input.signal?.aborted)deny('REVIEW_CHANGED');
   for(let i=0;i<heldExtras.length;i+=2)if((await stableRead(heldExtras[i],i%4===0?8*1024*1024:1024,false)).sha256!==heldExtras[i+1])deny('INVENTORY_CHANGED');
   if(input.signal?.aborted)deny('REVIEW_CANCELLED');
-  return Object.freeze({...final,nativeArguments:Object.freeze(['--review-lifecycle',...final.nativeArguments.slice(1),...heldExtras]),archiveCompletenessVerified:true,archiveReviews:Object.freeze(archiveReviews),
+  const result=Object.freeze({...final,nativeArguments:Object.freeze(['--review-lifecycle',...final.nativeArguments.slice(1),...heldExtras]),archiveCompletenessVerified:true,archiveReviews:Object.freeze(archiveReviews),
     mutationAuthorityAvailable:false,executionSafe:false,productionApproved:false});
+  // Exact native order: self, target PE, rollback PE, six original
+  // manifest/signature/ZIP inputs, then two inventory/signature pairs.
+  const indexes=[1,6,11,16,18,20,22,24,26,28,30,32,34];
+  const hashes=indexes.map(i=>result.nativeArguments[i]);
+  if(hashes.length!==13||!hashes.every(hashPin))deny('INTENT_RELEASE_BINDING_DENIED');
+  lifecycleReviewBindings.set(result,Object.freeze({policySha256:input.policySha256,
+    releaseSetSha256:sha(Buffer.concat([Buffer.from('nexowire.installer.release-set.v1\0'),...hashes.map(h=>Buffer.from(h,'hex'))]))}));
+  return result;
+}
+
+const intentDomain=Buffer.from('nexowire.installer.original-intent.v1\0');
+const attemptPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const validAttempt=v=>typeof v==='string'&&attemptPattern.test(v)&&v!=='00000000-0000-0000-0000-000000000000';
+const nonzeroHash=v=>hashPin(v)&&v!=='0'.repeat(64);
+const actionCode=Object.freeze({install:1,update:2,uninstall:3});
+const originalIntents=new WeakSet();
+/** Proposed exact intent codec for the existing ordinary MANUAL writer;
+ * no registration, transport, reservation or effect grant is created.
+ * Enrollment + ledger evidence must be independently authenticated by the
+ * actual protected supervisor. A historical rollback uses the immutable
+ * original forward intent, never a fresh operationId or a new reservation. */
+export function buildInstallerOriginalIntent(review,input){
+  const pair=lifecycleReviewBindings.get(review);
+  if(!pair||!exact(input,['action','attemptId','operationNonce','registrationSha256','fileIdentitySha256','ledgerEvidenceSha256'])||
+    typeof input.action!=='string'||!Object.hasOwn(actionCode,input.action)||!validAttempt(input.attemptId)||
+    ![input.operationNonce,input.registrationSha256,input.fileIdentitySha256,input.ledgerEvidenceSha256].every(nonzeroHash))deny('ORIGINAL_INTENT_INPUT_DENIED');
+  const binding=Object.freeze({...input,...pair});
+  const result=Object.freeze({binding,intentSha256:sha(Buffer.concat([intentDomain,Buffer.from([actionCode[binding.action]]),
+    Buffer.from(binding.attemptId,'ascii'),...['operationNonce','registrationSha256','fileIdentitySha256','ledgerEvidenceSha256','policySha256','releaseSetSha256'].map(k=>Buffer.from(binding[k],'hex'))])),
+    writer:'MANUAL',operationId:binding.attemptId,operationNonce:binding.operationNonce,effectAuthorized:false});
+  originalIntents.add(result);return result;
+}
+
+function validHead(h){return exact(h,['sequence','hash'])&&typeof h.sequence==='string'&&/^(0|[1-9][0-9]{0,18})$/.test(h.sequence)&&BigInt(h.sequence)<=9223372036854775807n&&hashPin(h.hash);}
+/** Exact existing AI02 OrdinaryWriterOperation shape. This is a request
+ * proposal only; never reserve an operation until protected effect
+ * admission is independently provisioned. */
+export function installerOrdinaryOperation(intent,head){
+  if(!originalIntents.has(intent)||!validHead(head))deny('ORDINARY_OPERATION_INPUT_DENIED');
+  return Object.freeze({writer:intent.writer,operationId:intent.operationId,operationNonce:intent.operationNonce,intentSha256:intent.intentSha256,
+    head:Object.freeze({sequence:head.sequence,hash:head.hash})});
+}
+const originalScopeKeys=['authorityId','storeId','ownerAccountId','ownerEpoch','directoryHead','deviceId','installationLineageId','resourceId','bootId','sessionEpoch','generation','directoryId','directoryGeneration','restoreEpoch','registrationSha256','tenantId','fileIdentitySha256','writer','operationId','operationNonce','intentSha256','head'];
+const sortJson=v=>v!==null&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,sortJson(v[k])])):v;
+/** Only supplementary equality against the already authenticated R6
+ * originalScope returned by AI02; no new reservation, signed receipt
+ * verification, permanent fence or settlement authorization is implied. */
+export function matchInstallerHistoricalOriginalScope(intent,scope,reservationSha256){
+  if(!originalIntents.has(intent)||!exact(scope,originalScopeKeys)||!nonzeroHash(reservationSha256)||!validHead(scope.head)||
+    !originalScopeKeys.filter(k=>k!=='head').every(k=>typeof scope[k]==='string')||
+    scope.writer!==intent.writer||scope.operationId!==intent.operationId||scope.operationNonce!==intent.operationNonce||
+    scope.intentSha256!==intent.intentSha256||scope.registrationSha256!==intent.binding.registrationSha256||
+    scope.fileIdentitySha256!==intent.binding.fileIdentitySha256||
+    sha(Buffer.from(JSON.stringify(sortJson(scope))))!==reservationSha256)deny('HISTORICAL_ORIGINAL_INTENT_DENIED');
+  return Object.freeze({status:'ORIGINAL_INTENT_MATCHED_STATUS_ONLY',reservationSha256,effectAuthorized:false,rollbackAuthorized:false});
 }

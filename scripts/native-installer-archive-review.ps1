@@ -8,7 +8,7 @@ Import-Module -Name 'C:\Windows\System32\WindowsPowerShell\v1.0\Modules\Microsof
 Microsoft.PowerShell.Utility\Add-Type -AssemblyName System.IO.Compression
 Microsoft.PowerShell.Utility\Add-Type -AssemblyName System.IO.Compression.FileSystem
 function Deny([string]$reason='DENIED'){
- if($reason -notin @('DENIED','ALIAS','EXTRA','MISSING','DIGEST','TYPE')){$reason='DENIED'}
+ if($reason -notin @('DENIED','ALIAS','EXTRA','MISSING','DIGEST','TYPE','SIZE_LIMIT')){$reason='DENIED'}
  throw ('NATIVE_INSTALLER_ARCHIVE_CONTENT_'+$reason)
 }
 function SafePath([string]$name){
@@ -41,7 +41,8 @@ try{
  foreach($f in $inv.files){SafePath $f.path;if(!$aliases.Add($f.path) -or $f.sha256 -cnotmatch '^[a-f0-9]{64}$' -or $f.bytes -lt 0 -or $f.bytes -gt 128MB){Deny};$expected.Add($f.path,$f)}
  if($expected.Count -lt 1 -or $expected.Count -gt 25000){Deny}
  $zipStream=OpenRead $Archive
- if($zipStream.Length -lt 1 -or $zipStream.Length -gt 1GB -or (HashStream $zipStream) -cne $ArchiveSha256){Deny}
+ if($zipStream.Length -gt 256MB){Deny 'SIZE_LIMIT'}
+ if($zipStream.Length -lt 1 -or (HashStream $zipStream) -cne $ArchiveSha256){Deny}
  $zipStream.Position=0
  $zip=[IO.Compression.ZipArchive]::new($zipStream,[IO.Compression.ZipArchiveMode]::Read,$true)
  $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
