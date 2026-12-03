@@ -1,0 +1,25 @@
+name: AI-02 R6 Actual Runtime Mode Barrier
+on:
+  push:
+    branches: [agent/nx-02-r6-freshness-archive-20261203]
+    paths:
+      - 'src/security/protected-transfer-services-startup.ts'
+      - 'src/security/recovery-r5-runtime-composition.ts'
+      - 'test/ai02/r6-runtime-mode-barrier.test.cjs'
+      - '.github/workflows/ai02-r6-runtime-mode-barrier.yml'
+permissions:
+  contents: read
+jobs:
+  barrier:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: node --test test/ai02/r6-runtime-mode-barrier.test.cjs

@@ -32,11 +32,22 @@ function inspect(c:ProtectedTransferServicesStartup):readonly unknown[]{
 
 export async function prepareR5ThreeListenerComposition(c:ProtectedTransferServicesStartup,
   provider:ProtectedRecoveryRuntimeAdmission,raw:Uint8Array,signal?:AbortSignal){
-  signal?.throwIfAborted();const before=inspect(c);
+  signal?.throwIfAborted();if(c.r6RuntimeAdmission!==undefined&&c.r6RuntimeAdmission!==provider)throw Error('R6_COMPOSITION_PROVIDER_MISMATCH');const before=inspect(c);
   const result=await prepareProtectedRecoveryRuntimeComposition(c,provider,raw,signal);
   signal?.throwIfAborted();const after=inspect(c);
   if(before.length!==after.length||before.some((v,i)=>!Object.is(v,after[i])))
     throw Error('R5_COMPOSITION_CHANGED_DURING_READBACK');
   return Object.freeze({...result,status:'R5_THREE_LISTENER_PREFLIGHT_ONLY' as const,
     providerCustodyVerified:false as const,listenerStarted:false as const});
+}
+
+/** Bind the actual startup configuration to the same R6 provider identity.
+ * This is a configuration object, not a cached permit or an activation API.
+ * The real factory denies anchored R6 until its positive supervisor and all
+ * participating writers exist. No legacy fallthrough. */
+export function bindR6ThreeListenerRuntimeConfiguration(c:ProtectedTransferServicesStartup,provider:ProtectedRecoveryRuntimeAdmission){
+  if(!(provider instanceof ProtectedRecoveryRuntimeAdmission)||
+     (c.r6RuntimeAdmission!==undefined&&c.r6RuntimeAdmission!==provider))throw Error('R6_COMPOSITION_PROVIDER_MISMATCH');
+  inspect(c);provider.assertComposition(c);
+  return Object.freeze({...c,r6RuntimeAdmission:provider});
 }
