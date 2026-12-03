@@ -1,0 +1,91 @@
+/* Private child of the protected supervisor service. No public pipe, service
+ * listener, effect execution, signer or caller-supplied command launch.
+ * The service provisions the exact executable and enrolled descriptor.
+ * Only the protected parent verifies authenticated external receipts.
+ */
+#include "windows-scheduled-v6-custody.c"
+#include "windows-scheduled-v6-writer-fence.h"
+#include "windows-ordinary-writer-fence-session.h"
+#include "windows-ordinary-writer-r5-boundary.h"
+#include "windows-ordinary-writer-r6-history.h"
+#include "windows-ordinary-writer-r6-archive.h"
+#include "windows-protected-supervisor.h"
+#include <stdio.h>
+static int hex_digit(wchar_t c){
+  if(c>=L'0'&&c<=L'9')return (int)(c-L'0');
+  if(c>=L'a'&&c<=L'f')return (int)(c-L'a')+10;
+  return -1;
+}
+static BOOL decode(const wchar_t *s,BYTE *p,size_t n){
+  if(wcslen(s)!=2*n)return FALSE;
+  for(size_t i=0;i<n;++i){int a=hex_digit(s[2*i]),b=hex_digit(s[2*i+1]);if(a<0||b<0)return FALSE;p[i]=(BYTE)(16*a+b);}
+  return TRUE;
+}
+static BOOL volume(const wchar_t *s,ULONGLONG *v){
+  if(wcslen(s)!=16)return FALSE;
+  *v=0;for(size_t i=0;i<16;++i){int a=hex_digit(s[i]);if(a<0)return FALSE;*v=(*v<<4)|(ULONGLONG)a;}return TRUE;
+}
+static BOOL pipe_io(void){
+  HANDLE in=GetStdHandle(STD_INPUT_HANDLE),out=GetStdHandle(STD_OUTPUT_HANDLE);
+  return in&&out&&in!=INVALID_HANDLE_VALUE&&out!=INVALID_HANDLE_VALUE&&
+    GetFileType(in)==FILE_TYPE_PIPE&&GetFileType(out)==FILE_TYPE_PIPE;
+}
+static void reply(const char *s){puts(s);fflush(stdout);}
+static BOOL parse_terminal(const wchar_t *outcome,const wchar_t *digest,NX_ORDINARY_TERMINAL *t){
+  if(!wcscmp(outcome,L"NO_EFFECT"))t->outcome=NX_ORDINARY_NO_EFFECT;
+  else if(!wcscmp(outcome,L"APPLIED"))t->outcome=NX_ORDINARY_APPLIED;
+  else return FALSE;
+  return decode(digest,t->evidence,32)&&nx_ordinary_terminal_valid(t);
+}
+static BOOL live(NX_PROTECTED_SUPERVISOR *s){
+  return s->mode==NX_SUPERVISOR_ORDINARY&&nx_ordinary_match(&s->ordinary,&s->ordinary.binding)&&
+    nx_supervisor_enrollment_live(&s->enrollment,&s->ordinary.fence.held);
+}
+static BOOL ordinary(NX_PROTECTED_SUPERVISOR *s,const wchar_t *line){
+  wchar_t op[24],a[65],b[65],c[65],d[65],extra[2];
+  int n=swscanf_s(line,L"%23ls %64ls %64ls %64ls %64ls %1ls",op,(unsigned)24,
+    a,(unsigned)65,b,(unsigned)65,c,(unsigned)65,d,(unsigned)65,extra,(unsigned)2);
+  if(!wcschr(line,L'\n')||!live(s))return FALSE;
+  if(n==1&&!wcscmp(op,L"CHECK"))return TRUE;
+  if(n==3||n==5){
+    BYTE request[32],principal[32];NX_ORDINARY_TERMINAL terminal={0};
+    if(!decode(a,request,32)||!decode(b,principal,32))return FALSE;
+    if(!wcscmp(op,L"BEGIN")){
+      if(n==5&&!parse_terminal(c,d,&terminal))return FALSE;
+      return nx_supervisor_begin_rpc(s,&s->ordinary.binding,n==5?&terminal:NULL,request,principal);
+    }
+    if(n==3&&!wcscmp(op,L"END"))return nx_supervisor_rpc_end(s,request,principal);
+  }
+  if(n==4&&!wcscmp(op,L"STAGE")){
+    wchar_t *end=NULL;unsigned long stage=wcstoul(a,&end,10);BYTE request[32],principal[32];
+    return a[0]&&end&&!*end&&stage<NX_R5_STAGE_COUNT&&decode(b,request,32)&&decode(c,principal,32)&&
+      nx_supervisor_rpc_stage(s,stage,request,principal);
+  }
+  if(n==1&&!wcscmp(op,L"OBSERVED")){
+    const NX_ORDINARY_TERMINAL *t=s->ordinary.phase==NX_ORDINARY_SETTLE_SENT?&s->ordinary.terminal:NULL;
+    return nx_r5_observed_verified(&s->r5,&s->ordinary,&s->ordinary.binding,t);
+  }
+  return FALSE;
+}
+int wmain(int argc,wchar_t **argv){
+  if(!pipe_io()||argc!=11||wcscmp(argv[1],L"--ordinary"))return 64;
+  wchar_t *end=NULL;unsigned long role=wcstoul(argv[2],&end,10);
+  if(!argv[2][0]||!end||*end||role<1||role>6)return 64;
+  NX_SUPERVISOR_ENROLLED_FILE e={0};NX_ORDINARY_BINDING b={0};
+  if(!decode(argv[4],e.descriptor_sha256,32)||!volume(argv[5],&e.id.VolumeSerialNumber)||
+     !decode(argv[6],e.id.FileId.Identifier,16)||!decode(argv[7],e.registration_sha256,32)||
+     !decode(argv[8],b.scope,32)||!decode(argv[9],b.operation_nonce,32)||!decode(argv[10],b.intent,32))return 64;
+  NX_PROTECTED_SUPERVISOR s={0};
+  if(!nx_supervisor_open_ordinary(&s,(NX_SUPERVISOR_WRITER)role,argv[3],&e,&b))return 65;
+  reply("HELD_STATUS_ONLY");
+  wchar_t line[384];
+  while(fgetws(line,384,stdin)){
+    if(!wcscmp(line,L"CLOSE\n")){
+      BOOL settled=s.ordinary.phase==NX_ORDINARY_SETTLED;
+      nx_supervisor_close(&s);reply(settled?"CLOSED_SETTLED_STATUS_ONLY":"CLOSED_UNKNOWN");return 0;
+    }
+    if(!ordinary(&s,line)){nx_supervisor_fail(&s);nx_supervisor_close(&s);reply("DENIED_UNKNOWN");return 66;}
+    reply("MATCHED_STATUS_ONLY");
+  }
+  nx_supervisor_close(&s);return 67;
+}
