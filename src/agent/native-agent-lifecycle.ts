@@ -1,4 +1,4 @@
-import {requireWindowsProtectedWriterAdmission} from '../security/windows-protected-writer-admission.js';
+import {requireWindowsProtectedWriterAdmission,windowsProtectedWriterAdmissionPowerShell} from '../security/windows-protected-writer-admission.js';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -302,6 +302,7 @@ export function buildNativeAgentLauncher(
     const lines = [
       "$ErrorActionPreference='Stop'",
       "$ProgressPreference='SilentlyContinue'",
+      windowsProtectedWriterAdmissionPowerShell('NATIVE_AGENT'),
     ];
     for (const [name, value] of Object.entries(env).sort(
       ([a], [b]) => a.localeCompare(b),

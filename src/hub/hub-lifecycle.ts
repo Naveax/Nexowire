@@ -1,3 +1,4 @@
+import {requireWindowsProtectedWriterAdmission,windowsProtectedWriterAdmissionPowerShell} from '../security/windows-protected-writer-admission.js';
 import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
@@ -244,6 +245,7 @@ export function buildHubLauncher(
     "}",
   );
   lines.push(
+    windowsProtectedWriterAdmissionPowerShell('MANUAL'),
     '& ' +
       psLiteral(rt.executable) +
       ' ' +
@@ -530,6 +532,7 @@ export async function installHubLifecycle(
   options: HubLifecycleOptions = {},
 ): Promise<HubLifecycleStatus> {
   assertWindows();
+  requireWindowsProtectedWriterAdmission('MANUAL');
   persistedHubEnvironment(options.env ?? process.env);
   await assertNoLegacyStackSupervisor(options.env ?? process.env);
   const root = rootDir(options);
@@ -646,6 +649,7 @@ async function controlHub(
 ): Promise<HubLifecycleStatus> {
   assertWindows();
   if (action !== 'stop') {
+    requireWindowsProtectedWriterAdmission('MANUAL');
     await assertNoLegacyStackSupervisor(options.env ?? process.env);
   }
   const commands =
@@ -693,6 +697,7 @@ export async function uninstallHubLifecycle(
   options: HubLifecycleOptions = {},
 ): Promise<{ removed: boolean; name: string }> {
   assertWindows();
+  requireWindowsProtectedWriterAdmission('MANUAL');
   const result = await runPowerShellJson<{ removed: boolean }>(
     [
       "$ErrorActionPreference='Stop'",
