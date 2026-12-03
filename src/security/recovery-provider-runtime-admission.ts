@@ -235,7 +235,7 @@ export class ProtectedRecoveryRuntimeAdmission {
   /** R6 historical readback validates the immutable original scope against
    * current independently enrolled stable identity. Never rebind old boot,
    * generation, owner epoch or original registration to the current values. */
-  #historicalScope(input:unknown){
+  #historicalScope(input:unknown):Readonly<Record<string,unknown>>{
     if(!this.#durable)return deny('DURABLE_PROVIDER_REQUIRED');
     const v=object(parse(json(input))),r=this.#r;
     fields(v,[...registeredScopeFields,'directoryId','directoryGeneration','restoreEpoch','registrationSha256',
