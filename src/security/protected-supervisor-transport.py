@@ -403,7 +403,7 @@ class RemoteWriterBoundary:
             current_registration_sha256=q['payload'].get('currentRegistrationSha256') if historical else None
             def __init__(self):self.binding=binding;self.stage=0
             def assert_held(self,stage,request):
-                need(canonical(request)==raw and self.stage<len(self.stages) and stage==STAGES[self.stage])
+                need(canonical(request)==raw and self.stage<len(stages) and stage==stages[self.stage])
                 need(owner._call(request,principal,'STAGE',stage)==binding);self.stage+=1
         guard=Guard()
         yield guard

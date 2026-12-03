@@ -84,12 +84,13 @@ class Cases(HistoricalTests):
         print('NX_HISTORY_TRANSPORT archive_same_bytes_foreign_id_denied PASS',flush=True)
     def test_historical_custody_loss(self):
         v,status,p,raw=self.prepared();before=read(self.j);self.start_history(raw)
-        original=self.remote._call
+        original=self.remote._call;reached=[]
         def call(q,principal,cmd,stage):
-            if stage=='BEFORE_PREPARE':self.sup.cancel()
+            if stage=='BEFORE_PREPARE':reached.append(stage);self.sup.cancel()
             return original(q,principal,cmd,stage)
         self.remote._call=call
         with self.assertRaises(Exception):self.sup.submit_exact(self.endpoint,self.client('client'),self.pin,raw)
+        self.assertEqual(reached,['BEFORE_PREPARE'])
         self.assertEqual(read(self.j),before);self.assertEqual(self.sup.state,'UNKNOWN')
         print('NX_HISTORY_TRANSPORT real_archive_worker_loss_pending_preserved PASS',flush=True)
 if __name__=='__main__':
