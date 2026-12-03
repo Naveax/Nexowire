@@ -16,7 +16,7 @@ typedef struct NX_WORKER_LAUNCH {
   wchar_t path[PATH_CAP];
   DWORD pid;
   ULONGLONG creation;
-  BOOL started,unknown;
+  BOOL started,unknown,signature_verified;
 } NX_WORKER_LAUNCH;
 static void nx_worker_launch_close(NX_WORKER_LAUNCH *s){
   if(!s)return;
@@ -24,7 +24,7 @@ static void nx_worker_launch_close(NX_WORKER_LAUNCH *s){
   if(s->process){WaitForSingleObject(s->process,2000);CloseHandle(s->process);s->process=NULL;}
   nx_v6_close_channel(&s->input);nx_v6_close_channel(&s->output);nx_v6_close_channel(&s->errors);
   if(s->parent_acl&&s->parent_acl!=INVALID_HANDLE_VALUE)CloseHandle(s->parent_acl);
-  s->parent_acl=NULL;nx_v6_close_file(&s->image);s->unknown=TRUE;
+  s->parent_acl=NULL;nx_v6_close_file(&s->image);s->unknown=TRUE;s->signature_verified=FALSE;
 }
 static BOOL nx_worker_launch_fail(NX_WORKER_LAUNCH *s){nx_worker_launch_close(s);return FALSE;}
 static void nx_worker_hex(const BYTE *b,size_t n,wchar_t *out){
@@ -60,12 +60,12 @@ static BOOL nx_worker_hold_signed_image(NX_WORKER_LAUNCH *s,const wchar_t *path,
      !read_at(f.file,0,&dos,sizeof(dos))||!read_at(f.file,dos.e_lfanew,&nt,sizeof(nt))||
      (nt.FileHeader.Characteristics&IMAGE_FILE_DLL)||!trusted_signature(&f,e->publisher)||!nx_worker_image_live(s))
     return nx_worker_launch_fail(s);
-  return TRUE;
+  s->signature_verified=TRUE;return TRUE;
 }
 static BOOL nx_worker_process_live(NX_WORKER_LAUNCH *s){
   wchar_t image[PATH_CAP];DWORD length=PATH_CAP;FILETIME c={0},e={0},k={0},u={0};
   BOOL inside=FALSE;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
-  if(!s||!s->process||!s->job||!nx_worker_image_live(s)||GetProcessId(s->process)!=s->pid||
+  if(!s||!s->signature_verified||!s->process||!s->job||!nx_worker_image_live(s)||GetProcessId(s->process)!=s->pid||
      !nx_noninheritable(s->process)||!nx_noninheritable(s->job)||WaitForSingleObject(s->process,0)!=WAIT_TIMEOUT||
      !QueryFullProcessImageNameW(s->process,0,image,&length)||_wcsicmp(image,s->path)||
      !GetProcessTimes(s->process,&c,&e,&k,&u)||(((ULONGLONG)c.dwHighDateTime<<32)|c.dwLowDateTime)!=s->creation||
@@ -74,27 +74,16 @@ static BOOL nx_worker_process_live(NX_WORKER_LAUNCH *s){
   DWORD flags=limits.BasicLimitInformation.LimitFlags;
   return (flags&JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)&&!(flags&(JOB_OBJECT_LIMIT_BREAKAWAY_OK|JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK));
 }
-/* Private fixed worker launch; image held throughout child lifetime, exact
- * handle allowlist. This Job is containment, never permanent fence proof.
- */
-static BOOL nx_worker_start_ordinary(NX_WORKER_LAUNCH *s,NX_SUPERVISOR_WRITER role,
-    const wchar_t *descriptor,const NX_SUPERVISOR_ENROLLED_FILE *e,const NX_ORDINARY_BINDING *b){
-  if(!s||s->started||!nx_worker_image_live(s)||!nx_supervisor_role_valid(role)||
-     !nx_canonical_path(descriptor)||!nx_supervisor_enrollment_valid(e)||!b||
-     !nx_ordinary_nonzero(b->scope)||!nx_ordinary_nonzero(b->operation_nonce)||!nx_ordinary_nonzero(b->intent))return nx_worker_launch_fail(s);
-  wchar_t sha[65],fid[33],reg[65],scope[65],nonce[65],intent[65],command[PATH_CAP*3];
-  nx_worker_hex(e->descriptor_sha256,32,sha);nx_worker_hex(e->id.FileId.Identifier,16,fid);
-  nx_worker_hex(e->registration_sha256,32,reg);nx_worker_hex(b->scope,32,scope);
-  nx_worker_hex(b->operation_nonce,32,nonce);nx_worker_hex(b->intent,32,intent);
-  if(swprintf_s(command,_countof(command),L"\"%ls\" --ordinary %u \"%ls\" %ls %016llx %ls %ls %ls %ls %ls",
-    s->path,(unsigned)role,descriptor,sha,(unsigned long long)e->id.VolumeSerialNumber,fid,reg,scope,nonce,intent)<0)
-    return nx_worker_launch_fail(s);
+/* Private fixed worker launch; both command builders are closed schemas.
+ * Job containment is not evidence of permanent quiescence. */
+static BOOL nx_worker_start_fixed(NX_WORKER_LAUNCH *s,wchar_t *command){
+  if(!s||!s->signature_verified||s->started||!nx_worker_image_live(s))return nx_worker_launch_fail(s);
   PROCESS_INFORMATION pi={0};STARTUPINFOEXW si={0};SIZE_T bytes=0;BOOL attrs=FALSE,ok=FALSE;
   LPPROC_THREAD_ATTRIBUTE_LIST list=NULL;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
   wchar_t system[PATH_CAP],windows[PATH_CAP],env[PATH_CAP*3];
   DWORD wn=GetWindowsDirectoryW(windows,PATH_CAP),sn=GetSystemDirectoryW(system,PATH_CAP);
   if(!wn||wn>=PATH_CAP||!sn||sn>=PATH_CAP)goto done;
-  int n=swprintf_s(env,_countof(env),L"PATH=%ls%cSystemRoot=%ls%cWINDIR=%ls%c",system,0,windows,0,windows,0);
+  int n=swprintf_s(env,sizeof(env)/sizeof(env[0]),L"PATH=%ls%cSystemRoot=%ls%cWINDIR=%ls%c",system,0,windows,0,windows,0);
   if(n<0)goto done;
   if(!nx_v6_open_channel(&s->input)||!nx_v6_open_channel(&s->output)||!nx_v6_open_channel(&s->errors))goto done;
   HANDLE inherit[3]={s->input.read_end,s->output.write_end,s->errors.write_end};
@@ -127,5 +116,45 @@ done:
   if(attrs)DeleteProcThreadAttributeList(list);
   if(list)HeapFree(GetProcessHeap(),0,list);
   return ok?TRUE:nx_worker_launch_fail(s);
+}
+/* Private fixed worker launch; image held throughout child lifetime, exact
+ * handle allowlist. This Job is containment, never permanent fence proof.
+ */
+static BOOL nx_worker_start_ordinary(NX_WORKER_LAUNCH *s,NX_SUPERVISOR_WRITER role,
+    const wchar_t *descriptor,const NX_SUPERVISOR_ENROLLED_FILE *e,const NX_ORDINARY_BINDING *b){
+  if(!s||!s->signature_verified||s->started||!nx_worker_image_live(s)||!nx_supervisor_role_valid(role)||
+     !nx_canonical_path(descriptor)||!nx_supervisor_enrollment_valid(e)||!b||
+     !nx_ordinary_nonzero(b->scope)||!nx_ordinary_nonzero(b->operation_nonce)||!nx_ordinary_nonzero(b->intent))return nx_worker_launch_fail(s);
+  wchar_t sha[65],fid[33],reg[65],scope[65],nonce[65],intent[65],command[PATH_CAP*3];
+  nx_worker_hex(e->descriptor_sha256,32,sha);nx_worker_hex(e->id.FileId.Identifier,16,fid);
+  nx_worker_hex(e->registration_sha256,32,reg);nx_worker_hex(b->scope,32,scope);
+  nx_worker_hex(b->operation_nonce,32,nonce);nx_worker_hex(b->intent,32,intent);
+  if(swprintf_s(command,sizeof(command)/sizeof(command[0]),L"\"%ls\" --ordinary %u \"%ls\" %ls %016llx %ls %ls %ls %ls %ls",
+    s->path,(unsigned)role,descriptor,sha,(unsigned long long)e->id.VolumeSerialNumber,fid,reg,scope,nonce,intent)<0)
+    return nx_worker_launch_fail(s);
+  return nx_worker_start_fixed(s,command);
+}
+static BOOL nx_worker_start_history(NX_WORKER_LAUNCH *s,NX_SUPERVISOR_WRITER role,
+    const wchar_t *descriptor,const NX_SUPERVISOR_ENROLLED_FILE *e,
+    const wchar_t *archive,const FILE_ID_INFO *archive_id,const NX_R6_HISTORY_BINDING *h){
+  if(!s||!s->signature_verified||s->started||!nx_worker_image_live(s)||
+     !nx_supervisor_role_valid(role)||!nx_canonical_path(descriptor)||!nx_canonical_path(archive)||
+     !nx_supervisor_enrollment_valid(e)||!archive_id||nx_r6_archive_same_id(&e->id,archive_id)||
+     !nx_r6_history_valid(h)||memcmp(e->registration_sha256,h->registration,32))
+    return nx_worker_launch_fail(s);
+  wchar_t sha[65],fid[33],reg[65],scope[65],nonce[65],intent[65],reservation[65],
+    file_id[65],terminal[65],request[65],principal[65],archive_fid[33],command[PATH_CAP*4];
+  nx_worker_hex(e->descriptor_sha256,32,sha);nx_worker_hex(e->id.FileId.Identifier,16,fid);
+  nx_worker_hex(h->registration,32,reg);nx_worker_hex(h->scope,32,scope);
+  nx_worker_hex(h->operation_nonce,32,nonce);nx_worker_hex(h->intent,32,intent);
+  nx_worker_hex(h->reservation,32,reservation);nx_worker_hex(h->file_identity,32,file_id);
+  nx_worker_hex(h->terminal_archive,32,terminal);nx_worker_hex(h->request,32,request);
+  nx_worker_hex(h->principal,32,principal);nx_worker_hex(archive_id->FileId.Identifier,16,archive_fid);
+  if(swprintf_s(command,sizeof(command)/sizeof(command[0]),
+    L"\"%ls\" --historical %u \"%ls\" %ls %016llx %ls %ls %ls %ls %ls %ls %ls %ls %ls %ls \"%ls\" %016llx %ls %ls",
+    s->path,(unsigned)role,descriptor,sha,(unsigned long long)e->id.VolumeSerialNumber,fid,reg,scope,nonce,intent,
+    reservation,file_id,terminal,request,principal,archive,(unsigned long long)archive_id->VolumeSerialNumber,
+    archive_fid,h->outcome==1?L"NO_EFFECT":L"APPLIED")<0)return nx_worker_launch_fail(s);
+  return nx_worker_start_fixed(s,command);
 }
 #endif
