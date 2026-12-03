@@ -17,7 +17,7 @@ import secrets
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass,replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -295,6 +295,13 @@ class HistoricalSupervisor(Supervisor):
         self.e=e;self.scope=scope;self.scope_sha=digest(scope)
         self._validate(q,e.device_principal)
         super().__init__(e,scope,(q,archive))
+    @classmethod
+    def from_r8(cls,e,raw,archive,cfg,tls,record_raw,enrollment_raw=None,enrollment_record_raw=None):
+        q=parse(raw)
+        current=parse(read_recovery_registration(cfg,tls,q['payload']['scope'],record_raw,e.device_principal,
+                                               enrollment_raw,enrollment_record_raw))
+        need(current['registrationSha256']==q['payload']['currentRegistrationSha256'])
+        return cls(e,raw,replace(archive,current_registration_sha256=current['registrationSha256']))
     def _validate(self,q,principal):
         need(principal==self.e.device_principal and canonical(q)==self.history_request and
              exact(q,'domain action authorityId storeId nonce payload'.split()) and q['domain']==DOMAIN and
@@ -318,6 +325,127 @@ class HistoricalSupervisor(Supervisor):
         return 'SETTLED'
     def submit(self,*args,**kwargs):
         raise CustodyDenied('HISTORICAL_EXACT_REQUEST_REQUIRED')
+
+
+REBOOT_ADMIN_DOMAIN='nexowire.owner-directory.device-set.v1'
+REBOOT_RECORD_DOMAIN='nexowire.owner-directory.reboot-recovery.v1'
+ENROLLMENT_DOMAIN='nexowire.owner-directory.recovery-enrollment.v1'
+REGISTRATION_FIELDS=frozenset('authorityId storeId ownerAccountId ownerEpoch directoryHead directoryId directoryGeneration restoreEpoch registrationSha256 deviceId installationLineageId resourceId bootId sessionEpoch generation installationId enrollmentId grantOwnerId deviceEpoch'.split())
+RECORD_FIELDS=frozenset('domain tenantId authorityId storeId deviceSetSha256 baseRuntimeRegistrationSha256 previousRecoverySha256 reservationSha256 operationNonce originalScopeSha256 runtimeRegistration issuedMs expiresMs'.split())
+RECOVERY_CHANGING={'bootId','sessionEpoch','deviceEpoch','generation','registrationSha256'}
+
+@dataclass(frozen=True)
+class SignerPin:
+    pem:bytes
+    spki_sha256:str
+    def key(self):
+        k=serialization.load_pem_public_key(self.pem)
+        need(isinstance(k,Ed25519PublicKey) and is_digest(self.spki_sha256) and
+             sha(k.public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo))==self.spki_sha256)
+        return k
+
+def signed_value(raw,pin,domain=None):
+    env=parse(raw);need(exact(env,['payload','signature']))
+    body=unb64(env['payload']);sig=unb64(env['signature']);need(len(sig)==64)
+    pin.key().verify(sig,body if domain is None else domain.encode('ascii')+b'\0'+body)
+    return parse(body)
+
+@dataclass(frozen=True)
+class RecoveryRegistryEnrollment:
+    """Independent local configuration, not supplied by a product writer.
+    The existing AI02 admin client performs registrations. This connector
+    reads only the exact committed R8 record from the original directory.
+    """
+    base_registration:bytes
+    device_set_sha256:str
+    base_principals:tuple[str,...]
+    operator:SignerPin
+    directory:SignerPin
+    enrollment:SignerPin|None
+    admin_certificate_sha256:str
+    server_spki_sha256:str
+    endpoint:str
+
+def read_recovery_registration(cfg:RecoveryRegistryEnrollment,tls,scope,record_raw,device_principal,
+                               enrollment_raw=None,enrollment_record_raw=None):
+    """Recovery-only status binding for native historical custody.
+    An independently signed operator record is insufficient without a fresh,
+    exact directory readback. Certificate replacement additionally requires
+    its original independent enrollment proof. The readback is not consent,
+    permanent fence, terminal evidence, or a mutation grant.
+    """
+    base=parse(cfg.base_registration);need(exact(base,REGISTRATION_FIELDS))
+    need(exact(scope,SCOPE_FIELDS) and all(scope[k]==base[k] for k in REGISTRATION_FIELDS if k in scope))
+    need(is_digest(cfg.device_set_sha256) and is_digest(device_principal) and is_digest(cfg.admin_certificate_sha256) and
+         cfg.admin_certificate_sha256!=device_principal and cfg.base_principals and
+         len(set(cfg.base_principals))==len(cfg.base_principals) and
+         all(is_digest(x) and x!=cfg.admin_certificate_sha256 for x in cfg.base_principals))
+    pins=[cfg.operator.spki_sha256,cfg.directory.spki_sha256,cfg.server_spki_sha256]
+    if cfg.enrollment is not None:pins.append(cfg.enrollment.spki_sha256)
+    need(all(is_digest(x) for x in pins) and len(set(pins))==len(pins))
+    original=digest(scope)
+    def record(raw):
+        v=signed_value(raw,cfg.operator,REBOOT_RECORD_DOMAIN)
+        need(exact(v,RECORD_FIELDS|({'recoveryPrincipalSha256','promotionRootSha256'}&set(v))) and
+             v['domain']==REBOOT_RECORD_DOMAIN and v['deviceSetSha256']==cfg.device_set_sha256 and
+             v['baseRuntimeRegistrationSha256']==digest(base) and
+             v['reservationSha256']==v['originalScopeSha256']==original and v['operationNonce']==scope['operationNonce'] and
+             all(v[k]==scope[k] for k in ('tenantId','authorityId','storeId')))
+        need(all(is_digest(v[k]) for k in ('recoveryPrincipalSha256','promotionRootSha256') if k in v) and
+             type(v['previousRecoverySha256']) is str and HEX.fullmatch(v['previousRecoverySha256']))
+        rr=v['runtimeRegistration']
+        need(exact(rr,REGISTRATION_FIELDS-{'registrationSha256'}) and
+             all(rr[k]==base[k] for k in rr if k not in RECOVERY_CHANGING) and
+             all(rr[k]!=base[k] for k in ('bootId','sessionEpoch','deviceEpoch')) and
+             type(rr['generation']) is str and re.fullmatch('[1-9][0-9]*',rr['generation']) and
+             int(rr['generation'])>int(base['generation']))
+        issued,expires=v['issuedMs'],v['expiresMs']
+        need(type(issued) is int and type(expires) is int and issued<=utc() and 0<expires-issued<=30000)
+        return v,{**rr,'registrationSha256':digest(v)}
+    v,current=record(record_raw)
+    if 'recoveryPrincipalSha256' not in v:
+        need(device_principal in cfg.base_principals and enrollment_raw is None and enrollment_record_raw is None)
+    else:
+        need(cfg.enrollment is not None and device_principal==v['recoveryPrincipalSha256'] and
+             device_principal not in cfg.base_principals and enrollment_raw is not None)
+        ev=signed_value(enrollment_raw,cfg.enrollment,ENROLLMENT_DOMAIN)
+        source,source_rr=record(enrollment_record_raw if enrollment_record_raw is not None else record_raw)
+        need(source.get('recoveryPrincipalSha256')==device_principal and
+             int(source_rr['generation'])<=int(current['generation']))
+        expected={'domain':ENROLLMENT_DOMAIN,'decision':'RECOVERY_CERTIFICATE_REPLACEMENT_ONLY',
+             'tenantId':scope['tenantId'],'authorityId':scope['authorityId'],'storeId':scope['storeId'],
+             'deviceId':scope['deviceId'],'installationLineageId':scope['installationLineageId'],
+             'reservationSha256':original,'originalScopeSha256':original,'fileIdentitySha256':scope['fileIdentitySha256'],
+             'recordSha256':digest(source),'newPrincipalSha256':device_principal,'oldPrincipalsRevoked':True,'possessionVerified':True}
+        need(exact(ev,set(expected)|{'nonce','previousPrincipals','issuedMs','expiresMs'}) and
+             all(ev[k]==z for k,z in expected.items()) and is_digest(ev['nonce']))
+        old=ev['previousPrincipals'];i,e=ev['issuedMs'],ev['expiresMs']
+        need(type(old) is list and old and len(set(old))==len(old) and all(is_digest(x) and x!=device_principal and
+             x!=cfg.admin_certificate_sha256 for x in old) and type(i) is int and type(e) is int and
+             i<=utc() and 0<e-i<=5000 and i<=source['expiresMs'])
+    # Never use the recovery record for an ordinary reservation or promotion.
+    u=urlsplit(cfg.endpoint)
+    need(u.scheme=='https' and u.hostname and u.port and u.path=='/v1/directory/devices' and not(u.username or u.password or u.query or u.fragment))
+    need(tls.verify_mode==ssl.CERT_REQUIRED and tls.check_hostname and tls.minimum_version==ssl.TLSVersion.TLSv1_3 and
+         tls.maximum_version==ssl.TLSVersion.TLSv1_3)
+    q={'domain':REBOOT_ADMIN_DOMAIN,'action':'READ_REBOOT_RECOVERY','authorityId':scope['authorityId'],
+       'storeId':scope['storeId'],'nonce':secrets.token_hex(32),'deviceId':scope['deviceId'],'reservationSha256':original}
+    raw=canonical(q);started=time.monotonic()
+    with contextlib.closing(http.client.HTTPSConnection(u.hostname,u.port,context=tls,timeout=2.5)) as con:
+        con.connect();need(con.sock.version()=='TLSv1.3' and spki(con.sock.getpeercert(binary_form=True))==cfg.server_spki_sha256)
+        con.request('POST',u.path,body=raw,headers={'Content-Type':'application/json','Connection':'close'})
+        res=con.getresponse();need(res.status==200 and res.getheader('Content-Type')=='application/json' and
+             not res.getheader('Transfer-Encoding') and not res.getheader('Content-Encoding'))
+        n=int(res.getheader('Content-Length'));need(0<n<=MAX);body=res.read(MAX+1);need(len(body)==n)
+    reply=signed_value(body,cfg.directory)
+    need(exact(reply,'domain action authorityId storeId nonce requestSha256 issuedMs expiresMs result'.split()) and
+         all(reply[k]==q[k] for k in ('domain','action','authorityId','storeId','nonce')) and
+         reply['requestSha256']==sha(raw))
+    i,e=reply['issuedMs'],reply['expiresMs']
+    need(type(i) is int and type(e) is int and i<=utc()<e and 0<e-i<=2000 and time.monotonic()-started<2.5)
+    need(reply['result']=={'currentRegistration':current,'registrationSha256':current['registrationSha256'],
+         'reservationSha256':original,'authorityGranted':False,'effectAuthorized':False,'settlementAuthorized':False})
+    return canonical(current)
 
 class CustodyServer(ThreadingHTTPServer):
     daemon_threads=True
