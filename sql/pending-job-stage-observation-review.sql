@@ -15,7 +15,7 @@ BEGIN
  AND x.pid=(o->>'pid')::int AND x.virtualtransaction=o->>'vxid' AND x.database=(o->>'database')::oid
  AND ((x.classid::bigint=(m[1]::bigint & 4294967295::bigint) AND x.objid::bigint=(m[2]::bigint & 4294967295::bigint))
  OR (x.classid::bigint=(m[3]::bigint & 4294967295::bigint) AND x.objid::bigint=(m[4]::bigint & 4294967295::bigint)));
- IF n<>CASE WHEN staged THEN 2 ELSE 0 END THEN RAISE EXCEPTION 'PENDING_STAGE_MARKER_DENIED'; END IF;
+ IF n<>(CASE WHEN staged THEN 2 ELSE 0 END) THEN RAISE EXCEPTION 'PENDING_STAGE_MARKER_DENIED'; END IF;
  RETURN o;
 END $$;
 ALTER FUNCTION helper_selection.observe_pending_job_stage_review(jsonb,text,boolean) OWNER TO nx_lifecycle_sql_owner;
