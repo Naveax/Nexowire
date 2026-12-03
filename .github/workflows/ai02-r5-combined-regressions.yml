@@ -1,0 +1,60 @@
+name: AI-02 R5 Additional Combined Regressions
+on:
+  push:
+    branches:
+      - agent/nx-02-r5-final-authority-20261203
+    paths:
+      - 'test/ai02/r5-combined-pg.py'
+      - 'test/ai02/fixtures/ai03-r5-multi-exact.py'
+      - '.github/workflows/ai02-r5-combined-regressions.yml'
+permissions:
+  contents: read
+jobs:
+  combined:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: New combined PG16 / R5 multi-device / actual mTLS / checkpoint cases only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          fixture=test/ai02/fixtures/ai03-r5-signer-exact.txt
+          echo "24102d407e48162fda0931dae9be1ffc058f08d8c248be9b111760cc45a9c3cf  $fixture" | sha256sum -c -
+          python - "$fixture" "$work" <<'PY'
+          import sys,re,hashlib
+          from pathlib import Path
+          raw=Path(sys.argv[1]).read_bytes();out=Path(sys.argv[2]);pos=0;names=set()
+          while pos<len(raw):
+              m=re.match(rb'===== FILE ([a-z0-9_]+[.](?:py|txt)) \| bytes=(\d+) \| SHA256=([0-9a-f]{64}) =====\n',raw[pos:])
+              assert m
+              n=m[1].decode();start=pos+m.end();end=start+int(m[2]);b=raw[start:end]
+              assert n not in names and len(b)==int(m[2]) and hashlib.sha256(b).hexdigest()==m[3].decode() and raw[end:end+1]==b'\n'
+              (out/n).write_bytes(b);names.add(n);pos=end+1
+          assert len(names)==18
+          PY
+          echo "02b3be9b41c2d9013c2883388871a6538ff5578e3cd3144d7ca374f3cbc76a3c  test/ai02/fixtures/ai03-r5-multi-exact.py" | sha256sum -c -
+          cp test/ai02/fixtures/ai03-r5-multi-exact.py "$work/test_r5_multi_device.py"
+          python -m pip install -r "$work/requirements.txt" 'psycopg[binary]==3.2.10'
+          PYTHONPATH="$work:$PWD/test/ai02" python -u test/ai02/r5-combined-pg.py 2>&1 | tee "$RUNNER_TEMP/r5-combined.txt"
+          python - "$RUNNER_TEMP/r5-combined.txt" <<'PY'
+          import sys,re
+          from pathlib import Path
+          markers=re.findall(r'\b(R5_COMBINED_[A-Z_]+) PASS$',Path(sys.argv[1]).read_text(),re.M)
+          expected={'R5_COMBINED_REAL_MULTI_PG_SIGNER','R5_COMBINED_OWNER_ROTATION_DURING_SIGNER_DENIED',
+              'R5_COMBINED_ROTATED_ROOT_OLD_REGISTRY_DENIED','R5_COMBINED_ACTUAL_TLS_CANCEL_NO_REISSUANCE',
+              'R5_COMBINED_WITNESS_AHEAD_PG_ROLLBACK_DENIED','R5_COMBINED_REAL_COMMIT_REPLY_LOST_NO_AUTO_ISSUANCE'}
+          assert len(markers)==len(expected) and set(markers)==expected,markers
+          print('New combined cases 6/6 PASS')
+          PY
