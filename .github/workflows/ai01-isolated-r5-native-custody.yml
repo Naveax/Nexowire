@@ -33,10 +33,12 @@ jobs:
             'native/windows-scheduled-v6-writer-fence.h'='fdd21c1e40fd646be38f0a82b928291701e9d883'
             'native/windows-ordinary-writer-fence-session.h'='61da28f12166ca0cd5f8244717f9ec1648036d35'
             'test/fixtures/windows-ordinary-writer-session-native.c'='3351765d20feac35eea738ac606b76f6624f8a46'
+            'native/windows-ordinary-writer-r5-boundary.h'='c53528a0b65b867c0ac0a2c46131a9197286042e'
+            'test/fixtures/windows-ordinary-writer-r5-boundary-native.c'='34070b07f2e7c04e0098cca47cd95f5c00d24870'
             'test/ai01/r4-native-supervisor.py'='08bedee7a0d868cce456f7fb807b6a51fae3ede1'
             'test/ai01/fixtures/r5-provider-exact.txt'='9fbd077f3e6107ce1fd3cc6e3a47ee837926a1df'
-            'test/ai01/r5_native_writer_boundary.py'='6440bcab43612a2d801b12ea5d61c95f63a3b3a0'
-            'test/ai01/r5-native-custody.py'='d90e23bedc81713ca65d1467017e6b0aebcf33d5'
+            'test/ai01/r5_native_writer_boundary.py'='67134b66eb9545b3cbbe4916e686ea89edc27013'
+            'test/ai01/r5-native-custody.py'='fa1b8bbb94d9f9afbabce535ad7319034ce33cde'
           }
           foreach($p in $pins.Keys){
             if((git hash-object --path=$p $p).Trim() -cne $pins[$p]){throw "BLOB_MISMATCH $p"}
@@ -49,7 +51,7 @@ jobs:
           $work=Join-Path $env:RUNNER_TEMP ('nx-r5-native-'+[guid]::NewGuid().ToString('N'))
           New-Item -ItemType Directory -Path $work | Out-Null
           try{
-            $source=(Resolve-Path 'test/fixtures/windows-ordinary-writer-session-native.c').Path
+            $source=(Resolve-Path 'test/fixtures/windows-ordinary-writer-r5-boundary-native.c').Path
             $exe=Join-Path $work 'fixture.exe'
             $obj=Join-Path $work 'fixture.obj'
             $batch=Join-Path $work 'build.cmd'

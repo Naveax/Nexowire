@@ -3,7 +3,7 @@ No previous R4 test methods selected. Real exact R5 provider + mTLS + checkpoint
 """
 import contextlib,http.client,socket,ssl,threading,unittest
 from native_supervisor import NativeR4,ROLES,EXE
-from r5_native_writer_boundary import NativeWriterBoundary,STAGES
+from r5_native_writer_boundary import NativeWriterBoundary,STAGES,native_r5_command
 from provider import canonical,dh,need,parse,ms
 from durable_operations import WRITER
 from test_provider import u,h,read
@@ -148,6 +148,32 @@ class NativeR5(NativeR4):
         fresh=self.scope('SYSTEM_HUB');self.open_native(fresh);self.reserve(fresh,expect=503);self.close_native('OS_CLOSED_UNKNOWN')
         self.assertEqual(read(self.j),before);self.assertEqual(self.signed,1)
         self.marker('historical_routes_absent_reboot_original_scope_no_thaw')
+
+    def native_guard_negative(self,mode):
+        before=read(self.j);cp=self.checkpoint_rows()
+        v=self.scope('MANUAL');self.open_native(v)
+        self.native.command('RESERVE_SENT');self.native.phase='RESERVE_SENT'
+        request=dh({'lab':'original','scope':v});principal=self.fp
+        native_r5_command(self.native,'R5_BEGIN',request,principal)
+        if mode=='request_substitution':line='R5_STAGE BEFORE_JOURNAL '+h('foreign')+' '+principal
+        elif mode=='principal_substitution':line='R5_STAGE BEFORE_JOURNAL '+request+' '+h('foreign principal')
+        elif mode=='skip_stage':line='R5_STAGE BEFORE_LOCAL_LOCK '+request+' '+principal
+        elif mode=='repeat_stage':
+            native_r5_command(self.native,'R5_STAGE','BEFORE_JOURNAL',request,principal)
+            line='R5_STAGE BEFORE_JOURNAL '+request+' '+principal
+        elif mode=='early_status':line='RESERVE_STATUS '+' '.join(self.native.key)
+        else:raise AssertionError(mode)
+        self.native.p.stdin.write(line+'\n');self.native.p.stdin.flush()
+        self.assertEqual(self.native.q.get(timeout=4),'DENIED_UNKNOWN')
+        self.assertEqual(self.native.p.wait(timeout=5),10);self.dead_close()
+        self.assertEqual(read(self.j),before);self.assertEqual(self.checkpoint_rows(),cp)
+        self.assertEqual(self.signed,0)
+        self.marker('native_guard_'+mode+'_denied')
+    def test_r5_native_request_substitution(self):self.native_guard_negative('request_substitution')
+    def test_r5_native_principal_substitution(self):self.native_guard_negative('principal_substitution')
+    def test_r5_native_skip_stage(self):self.native_guard_negative('skip_stage')
+    def test_r5_native_repeat_stage(self):self.native_guard_negative('repeat_stage')
+    def test_r5_native_early_status(self):self.native_guard_negative('early_status')
 
 if __name__=='__main__':
     names=[n for n in NativeR5.__dict__ if n.startswith('test_r5_')]
