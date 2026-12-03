@@ -30,6 +30,9 @@ PATH='/v1/supervisor/writer-custody'
 DOMAIN='nexowire.lifecycle.ordinary-writer.provider.v1'
 RESERVE='RESERVE_ORDINARY_WRITER'
 SETTLE='SETTLE_ORDINARY_WRITER'
+HISTORICAL='SETTLE_HISTORICAL_ORDINARY_WRITER'
+HISTORY_STAGES=('BEFORE_JOURNAL','BEFORE_LOCAL_LOCK','AFTER_ACQUIRE','BEFORE_HISTORICAL_SETTLEMENT',
+    'BEFORE_PREPARE','BEFORE_COMMIT','BEFORE_CONFIRM','AFTER_CONFIRM','AFTER_RESPONSE_SIGN','AFTER_RELEASE')
 ROLES=('PRELOGIN_AGENT','SYSTEM_HUB','NATIVE_AGENT','SCHEDULER_FORWARD','SCHEDULER_RELEASE','MANUAL')
 STAGES=('BEFORE_JOURNAL','BEFORE_LOCAL_LOCK','BEFORE_RESERVATION','BEFORE_PREPARE','BEFORE_COMMIT',
         'BEFORE_CONFIRM','AFTER_CONFIRM','AFTER_RESPONSE_SIGN','AFTER_RELEASE')
@@ -75,13 +78,19 @@ class Enrollment:
     witness_spki_sha256:str
 
 class NativeWorker:
-    def __init__(self,e,scope):
+    def __init__(self,e,scope,history=None):
         need(e.worker.is_absolute() and e.descriptor.is_absolute() and e.worker.is_file() and
              e.worker.resolve()==e.worker and e.descriptor.resolve()==e.descriptor and
              sha(e.worker.read_bytes())==e.worker_sha256)
-        self.p=subprocess.Popen([str(e.worker),'--ordinary',str(ROLES.index(scope['writer'])+1),str(e.descriptor),
+        args=[str(e.worker),'--ordinary',str(ROLES.index(scope['writer'])+1),str(e.descriptor),
             e.descriptor_sha256,e.volume_serial,e.file_id,scope['registrationSha256'],digest(scope),
-            scope['operationNonce'],scope['intentSha256']],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+            scope['operationNonce'],scope['intentSha256']]
+        if history is not None:
+            q,archive=history;p=q['payload']
+            args[1]='--historical';args[7]=p['currentRegistrationSha256']
+            args.extend([p['reservationSha256'],scope['fileIdentitySha256'],p['terminalEvidenceSha256'],
+                digest(q),e.device_principal,str(archive.path),archive.volume_serial,archive.file_id,p['outcome']])
+        self.p=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,encoding='ascii',text=True,close_fds=True,bufsize=1)
         self.lines=queue.Queue(maxsize=4)
         self.reader=threading.Thread(target=self._read,daemon=True);self.reader.start()
@@ -106,12 +115,13 @@ class NativeWorker:
         if not self.p.stdout.closed:self.p.stdout.close()
 
 class Supervisor:
+    stages=STAGES
     """Single enrolled session. One local trusted owner, one exact provider
     request at a time. A foreign transport principal cannot mutate state.
     Authenticated malformed, replayed or interrupted active requests poison
     the session; no reopen. A new session still requires durable admission.
     """
-    def __init__(self,e:Enrollment,scope):
+    def __init__(self,e:Enrollment,scope,history=None):
         self.e=e
         need(exact(scope,SCOPE_FIELDS) and scope['writer'] in ROLES)
         stable=parse(e.stable_scope_bytes)
@@ -124,7 +134,7 @@ class Supervisor:
         need(isinstance(self.witness,Ed25519PublicKey) and
              sha(self.witness.public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo))==e.witness_spki_sha256)
         self.scope=parse(canonical(scope));self.scope_sha=digest(self.scope);self.lock=threading.RLock()
-        self.native=NativeWorker(e,self.scope)
+        self.native=NativeWorker(e,self.scope,history)
         self.state='HELD';self.active=None;self.stage=0;self.binding=None;self.rpc_ended=False
         self.sent_nonces=set();self.expected=None
     def _abort(self):
@@ -149,6 +159,14 @@ class Supervisor:
         need(canonical(p['scope'])==canonical(self.scope))
         if q['action']==SETTLE:
             need(p['reservationSha256']==self.scope_sha and p['outcome'] in ('APPLIED','NO_EFFECT') and is_digest(p['terminalEvidenceSha256']))
+    def _expected_state(self,q):return 'HELD' if q['action']==RESERVE else 'PENDING'
+    def _begin(self,q,request_sha,principal):
+        p=q['payload'];suffix='' if q['action']==RESERVE else ' '+p['outcome']+' '+p['terminalEvidenceSha256']
+        self.native.command('BEGIN '+request_sha+' '+principal+suffix)
+    def _result(self,q,result):
+        wanted='PENDING' if q['action']==RESERVE else 'SETTLED'
+        need(result=={'status':wanted,'reservationSha256':self.scope_sha,'effectAuthorized':False})
+        return wanted
     def observe(self,message,peer):
         # Authenticate before touching the session, including on errors.
         need(peer==self.e.observer_principal)
@@ -161,19 +179,18 @@ class Supervisor:
                 request_sha=digest(q)
                 if cmd=='BEGIN':
                     need(stage is None and self.active is None and not self.rpc_ended and q['nonce'] not in self.sent_nonces and self.expected==canonical(q))
-                    need(self.state==('HELD' if q['action']==RESERVE else 'PENDING'))
-                    p=q['payload'];suffix='' if q['action']==RESERVE else ' '+p['outcome']+' '+p['terminalEvidenceSha256']
-                    self.native.command('BEGIN '+request_sha+' '+principal+suffix)
+                    need(self.state==self._expected_state(q))
+                    self._begin(q,request_sha,principal)
                     self.sent_nonces.add(q['nonce']);self.active=canonical(q);self.stage=0
                     self.binding=digest(['nexowire.native-supervisor.custody.v1',request_sha,principal,
                         self.scope['fileIdentitySha256'],str(self.native.p.pid),self.e.worker_sha256,self.e.descriptor_sha256])
                 else:
                     need(self.active==canonical(q) and not self.rpc_ended and self.binding is not None)
                     if cmd=='STAGE':
-                        need(type(stage) is str and self.stage<len(STAGES) and stage==STAGES[self.stage])
+                        need(type(stage) is str and self.stage<len(self.stages) and stage==self.stages[self.stage])
                         self.native.command('STAGE '+str(self.stage)+' '+request_sha+' '+principal);self.stage+=1
                     elif cmd=='END':
-                        need(stage is None and self.stage==len(STAGES))
+                        need(stage is None and self.stage==len(self.stages))
                         self.native.command('END '+request_sha+' '+principal);self.rpc_ended=True
                     else:need(False)
                 return {'binding':self.binding,'fileIdentitySha256':self.scope['fileIdentitySha256'],
@@ -181,25 +198,34 @@ class Supervisor:
             except BaseException:
                 self._abort();raise
     def submit(self,endpoint,tls,server_pin,action,settlement=None):
-        """Send one exact durable provider request, never retry after error.
-        The settlement payload references independently supplied evidence;
-        the provider must independently verify it. No local terminal issuer.
-        """
+        """Existing local caller. Same exact prearmed transport as private client."""
+        with self.lock:
+            payload={'scope':self.scope}
+            if settlement is not None:
+                need(exact(settlement,['reservationSha256','outcome','terminalEvidenceSha256']))
+                payload.update(settlement)
+            q={'domain':DOMAIN,'action':action,'authorityId':self.scope['authorityId'],'storeId':self.scope['storeId'],
+               'nonce':secrets.token_hex(32),'payload':payload}
+            raw=canonical(q)
+        return parse(unb64(parse(self.submit_exact(endpoint,tls,server_pin,raw))['payload']))['result'].copy()
+    def submit_exact(self,endpoint,tls,server_pin,raw):
+        """Protected composition's private child exchange. The existing
+        supervisor owns TLS, exact prearm, native stages and signed receipt.
+        Return original signed bytes only AFTER native OBSERVED. No grant."""
         u=urlsplit(endpoint)
         need(u.scheme=='https' and u.hostname and u.port and u.path=='/v1/lifecycle/ordinary-writer' and
              not(u.username or u.password or u.query or u.fragment) and is_digest(server_pin))
         need(tls.verify_mode==ssl.CERT_REQUIRED and tls.check_hostname and tls.minimum_version==ssl.TLSVersion.TLSv1_3 and
              tls.maximum_version==ssl.TLSVersion.TLSv1_3)
-        with self.lock:
-            need(self.expected is None and self.active is None and not self.rpc_ended and
-                 ((action==RESERVE and self.state=='HELD' and settlement is None) or
-                  (action==SETTLE and self.state=='PENDING' and exact(settlement,['reservationSha256','outcome','terminalEvidenceSha256']))))
-            payload={'scope':self.scope}
-            if settlement is not None:payload.update(settlement)
-            q={'domain':DOMAIN,'action':action,'authorityId':self.scope['authorityId'],'storeId':self.scope['storeId'],
-               'nonce':secrets.token_hex(32),'payload':payload}
-            self._validate(q,self.e.device_principal)
-            raw=canonical(q);need(len(raw)<=MAX);self.expected=raw
+        try:
+            q=parse(raw)
+            with self.lock:
+                self._validate(q,self.e.device_principal)
+                need(self.expected is None and self.active is None and not self.rpc_ended and
+                     q['nonce'] not in self.sent_nonces and self.state==self._expected_state(q))
+                self.expected=raw
+        except BaseException:
+            self.cancel();raise
         try:
             start=time.monotonic()
             with contextlib.closing(http.client.HTTPSConnection(u.hostname,u.port,context=tls,timeout=5)) as con:
@@ -209,7 +235,8 @@ class Supervisor:
                     not res.getheader('Transfer-Encoding') and not res.getheader('Content-Encoding'))
                 n=int(res.getheader('Content-Length'));need(0<n<=MAX)
                 data=res.read(MAX+1);need(len(data)==n and time.monotonic()-start<5)
-            return self._accept_receipt(data)
+            self._accept_receipt(data)
+            return data
         except BaseException:
             self.cancel();raise
     def _accept_receipt(self,raw):
@@ -226,8 +253,7 @@ class Supervisor:
                 need(all(v[k]==q[k] for k in ('domain','action','authorityId','storeId','nonce')) and v['requestSha256']==digest(q))
                 issued,expires=v['issuedMs'],v['expiresMs']
                 need(type(issued) is int and type(expires) is int and issued<=utc()<expires and 0<expires-issued<=2000)
-                wanted='PENDING' if q['action']==RESERVE else 'SETTLED'
-                need(v['result']=={'status':wanted,'reservationSha256':self.scope_sha,'effectAuthorized':False})
+                wanted=self._result(q,v['result'])
                 self.native.command('OBSERVED')
                 need(utc()<expires)
                 self.state=wanted;self.active=None;self.binding=None;self.rpc_ended=False;self.expected=None
@@ -243,6 +269,55 @@ class Supervisor:
                 need(self.native.p.wait(timeout=3)==0)
             finally:
                 self.native.abort();self.state='CLOSED'
+
+@dataclass(frozen=True)
+class ArchiveEnrollment:
+    path:Path
+    volume_serial:str
+    file_id:str
+    terminal_sha256:str
+    current_registration_sha256:str
+
+class HistoricalSupervisor(Supervisor):
+    """Exact original scope and independently enrolled archive plus CURRENT
+    registration. No issuance, old operation replay or inferred outcome.
+    Only protected composition may supply these enrollment inputs.
+    """
+    stages=HISTORY_STAGES
+    def __init__(self,e,raw,archive:ArchiveEnrollment):
+        q=parse(raw);scope=q['payload']['scope']
+        self.history_request=raw;self.archive=archive
+        need(archive.path.is_absolute() and archive.path.resolve()==archive.path and
+             re.fullmatch('[0-9a-f]{16}',archive.volume_serial) and re.fullmatch('[0-9a-f]{32}',archive.file_id) and
+             is_digest(archive.terminal_sha256) and is_digest(archive.current_registration_sha256))
+        # Original stable enrollment remains immutable. R8-derived current
+        # registration is separate and must originate from authenticated registry.
+        self.e=e;self.scope=scope;self.scope_sha=digest(scope)
+        self._validate(q,e.device_principal)
+        super().__init__(e,scope,(q,archive))
+    def _validate(self,q,principal):
+        need(principal==self.e.device_principal and canonical(q)==self.history_request and
+             exact(q,'domain action authorityId storeId nonce payload'.split()) and q['domain']==DOMAIN and
+             q['action']==HISTORICAL and is_digest(q['nonce']) and
+             all(q[k]==self.scope[k] for k in ('authorityId','storeId')))
+        p=q['payload']
+        need(exact(p,'scope reservationSha256 outcome terminalEvidenceSha256 currentRegistrationSha256 operatorEvidence'.split()) and
+             canonical(p['scope'])==canonical(self.scope) and p['reservationSha256']==self.scope_sha and
+             p['outcome'] in ('APPLIED','NO_EFFECT') and p['terminalEvidenceSha256']==self.archive.terminal_sha256 and
+             p['currentRegistrationSha256']==self.archive.current_registration_sha256 and
+             32<=len(unb64(p['operatorEvidence']))<=8192)
+    def _expected_state(self,q):return 'HELD'
+    def _begin(self,q,request_sha,principal):
+        self.native.command('CHECK') # native history context already bound to exact request
+    def _result(self,q,result):
+        p=q['payload'];need(exact(result,'originalScope status reservationSha256 outcome terminalEvidenceSha256 currentRegistrationSha256 checkpoint effectAuthorized'.split()))
+        need(result['originalScope']==self.scope and result['status']=='SETTLED' and result['effectAuthorized'] is False and
+             all(result[k]==p[k] for k in ('reservationSha256','outcome','terminalEvidenceSha256','currentRegistrationSha256')))
+        cp=result['checkpoint'];need(exact(cp,['sequence','hash']) and type(cp['sequence']) is str and
+             re.fullmatch(r'0|[1-9][0-9]*',cp['sequence']) and is_digest(cp['hash']))
+        return 'SETTLED'
+    def submit(self,*args,**kwargs):
+        raise CustodyDenied('HISTORICAL_EXACT_REQUEST_REQUIRED')
 
 class CustodyServer(ThreadingHTTPServer):
     daemon_threads=True
@@ -312,13 +387,24 @@ class RemoteWriterBoundary:
         return v['binding']
     @contextlib.contextmanager
     def writer_boundary(self,q,principal):
+        need(q['action'] in (RESERVE,SETTLE))
+        with self._boundary(q,principal) as guard:yield guard
+    @contextlib.contextmanager
+    def historical_writer_boundary(self,q,principal):
+        need(q['action']==HISTORICAL)
+        with self._boundary(q,principal) as guard:yield guard
+    @contextlib.contextmanager
+    def _boundary(self,q,principal):
+        historical=q['action']==HISTORICAL
+        stages=HISTORY_STAGES if historical else STAGES
         raw=canonical(q);binding=self._call(q,principal,'BEGIN',None);owner=self
         class Guard:
             file_identity_sha256=owner.file_identity
+            current_registration_sha256=q['payload'].get('currentRegistrationSha256') if historical else None
             def __init__(self):self.binding=binding;self.stage=0
             def assert_held(self,stage,request):
-                need(canonical(request)==raw and self.stage<len(STAGES) and stage==STAGES[self.stage])
+                need(canonical(request)==raw and self.stage<len(self.stages) and stage==STAGES[self.stage])
                 need(owner._call(request,principal,'STAGE',stage)==binding);self.stage+=1
         guard=Guard()
         yield guard
-        need(guard.stage==len(STAGES) and self._call(q,principal,'END',None)==binding)
+        need(guard.stage==len(stages) and self._call(q,principal,'END',None)==binding)

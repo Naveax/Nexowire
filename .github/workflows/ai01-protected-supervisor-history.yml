@@ -1,0 +1,73 @@
+name: AI01 historical archive authenticated transport
+on:
+  push:
+    branches: ['agent/nx-01-r8-supervisor-history-20261203']
+    paths:
+      - 'native/windows-protected-supervisor-worker.c'
+      - 'src/security/protected-supervisor-transport.py'
+      - 'test/ai01/protected-supervisor-history-transport.py'
+      - '.github/workflows/ai01-protected-supervisor-history.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai01-supervisor-history-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: ai01
+      - uses: actions/checkout@v4
+        with:
+          ref: 30d0d27b9f183fc98cc4a764c88126c5235c5e18
+          persist-credentials: false
+          path: ai02
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --disable-pip-version-check cryptography==46.0.4
+      - name: Actual native worker and two-hop provider transport
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $repo=(Resolve-Path ai01).Path
+          $ai02=(Resolve-Path ai02).Path
+          if((git -C $repo rev-parse HEAD).Trim() -cne '${{ github.sha }}'){throw 'HEAD_MISMATCH'}
+          $work=Join-Path $env:RUNNER_TEMP ('nx-supervisor-tls-'+[guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $work | Out-Null
+          try{
+            $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+            $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+            $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+            $worker=Join-Path $work 'worker.exe'
+            $inspect=Join-Path $work 'inspect.exe'
+            $batch=Join-Path $work 'build.cmd'
+            $commands=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
+              ('cl.exe /nologo /W4 /WX /wd4505 /O2 /utf-8 /Fo:"'+(Join-Path $work 'worker.obj')+'" /Fe:"'+$worker+'" "'+(Join-Path $repo 'native/windows-protected-supervisor-worker.c')+'" bcrypt.lib advapi32.lib'),
+              'if errorlevel 1 exit /b 1',
+              ('cl.exe /nologo /W4 /WX /O2 /utf-8 /Fo:"'+(Join-Path $work 'inspect.obj')+'" /Fe:"'+$inspect+'" "'+(Join-Path $repo 'test/fixtures/windows-ordinary-writer-r5-boundary-native.c')+'" bcrypt.lib'),
+              'exit /b %errorlevel%')
+            [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
+            & cmd.exe /d /c $batch
+            if($LASTEXITCODE -ne 0){throw 'BUILD_FAILED'}
+            Write-Host "NX_WORKER_SHA256 $((Get-FileHash $worker -Algorithm SHA256).Hash)"
+            & python (Join-Path $repo 'test/ai01/r6-exact-provider.py') $ai02 $work
+            if($LASTEXITCODE -ne 0){throw 'EXACT_PROVIDER_FAILED'}
+            $env:NX_REPO=$repo
+            $env:NX_WORKER=$worker
+            $env:NX_INSPECT=$inspect
+            $env:PYTHONPATH=$work
+            $env:TEMP=$work
+            $env:TMP=$work
+            $env:TMPDIR=$work
+            $env:PATH='C:\Program Files\Git\usr\bin;'+$env:PATH
+            & python -u (Join-Path $repo 'test/ai01/protected-supervisor-history-transport.py')
+            if($LASTEXITCODE -ne 0){throw 'SUPERVISOR_TRANSPORT_FAILED'}
+          }finally{
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+          }

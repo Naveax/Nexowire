@@ -67,8 +67,37 @@ static BOOL ordinary(NX_PROTECTED_SUPERVISOR *s,const wchar_t *line){
   }
   return FALSE;
 }
+static BOOL history_live(NX_PROTECTED_SUPERVISOR *s){
+  NX_R6_HISTORY_ARCHIVE *h=&s->history;
+  return s->mode==NX_SUPERVISOR_HISTORICAL&&
+    nx_supervisor_enrollment_live(&s->enrollment,&h->history.fence.held)&&
+    nx_supervisor_protected_file_acl(h->archive.file)&&
+    nx_r6_archive_live(h,&h->history.binding)&&
+    nx_v6_recheck_local_writer_fence(&h->history.fence);
+}
+static BOOL historical(NX_PROTECTED_SUPERVISOR *s,const wchar_t *line,BOOL *observed){
+  wchar_t op[24],a[65],b[65],c[65],extra[2];
+  int n=swscanf_s(line,L"%23ls %64ls %64ls %64ls %1ls",op,(unsigned)24,
+    a,(unsigned)65,b,(unsigned)65,c,(unsigned)65,extra,(unsigned)2);
+  if(!wcschr(line,L'\n')||!history_live(s)||*observed)return FALSE;
+  NX_R6_HISTORY_BINDING binding=s->history.history.binding;
+  if(n==1&&!wcscmp(op,L"CHECK"))return TRUE;
+  if(n==1&&!wcscmp(op,L"OBSERVED")&&s->history.history.phase==NX_R6_HISTORY_COMPLETE){
+    *observed=TRUE;return TRUE; /* parent independently verifies signed receipt */
+  }
+  if(n==4&&!wcscmp(op,L"STAGE")){
+    wchar_t *end=NULL;unsigned long stage=wcstoul(a,&end,10);
+    return a[0]&&end&&!*end&&stage<NX_R6_HISTORY_STAGES&&decode(b,binding.request,32)&&
+      decode(c,binding.principal,32)&&nx_supervisor_history_stage(s,stage,&binding);
+  }
+  if(n==3&&!wcscmp(op,L"END")&&decode(a,binding.request,32)&&decode(b,binding.principal,32))
+    return nx_supervisor_history_end(s,&binding);
+  return FALSE;
+}
 int wmain(int argc,wchar_t **argv){
-  if(!pipe_io()||argc!=11||wcscmp(argv[1],L"--ordinary"))return 64;
+  if(!pipe_io()||argc<2)return 64;
+  BOOL history=argc==20&&!wcscmp(argv[1],L"--historical");
+  if(!history&&(argc!=11||wcscmp(argv[1],L"--ordinary")))return 64;
   wchar_t *end=NULL;unsigned long role=wcstoul(argv[2],&end,10);
   if(!argv[2][0]||!end||*end||role<1||role>6)return 64;
   NX_SUPERVISOR_ENROLLED_FILE e={0};NX_ORDINARY_BINDING b={0};
@@ -76,15 +105,28 @@ int wmain(int argc,wchar_t **argv){
      !decode(argv[6],e.id.FileId.Identifier,16)||!decode(argv[7],e.registration_sha256,32)||
      !decode(argv[8],b.scope,32)||!decode(argv[9],b.operation_nonce,32)||!decode(argv[10],b.intent,32))return 64;
   NX_PROTECTED_SUPERVISOR s={0};
-  if(!nx_supervisor_open_ordinary(&s,(NX_SUPERVISOR_WRITER)role,argv[3],&e,&b))return 65;
+  if(history){
+    NX_R6_HISTORY_BINDING h={0};FILE_ID_INFO archive_id={0};
+    memcpy(h.scope,b.scope,32);memcpy(h.operation_nonce,b.operation_nonce,32);
+    memcpy(h.intent,b.intent,32);memcpy(h.registration,e.registration_sha256,32);
+    if(!decode(argv[11],h.reservation,32)||!decode(argv[12],h.file_identity,32)||
+       !decode(argv[13],h.terminal_archive,32)||!decode(argv[14],h.request,32)||
+       !decode(argv[15],h.principal,32)||!volume(argv[17],&archive_id.VolumeSerialNumber)||
+       !decode(argv[18],archive_id.FileId.Identifier,16))return 64;
+    if(!wcscmp(argv[19],L"NO_EFFECT"))h.outcome=1;
+    else if(!wcscmp(argv[19],L"APPLIED"))h.outcome=2;
+    else return 64;
+    if(!nx_supervisor_open_history(&s,(NX_SUPERVISOR_WRITER)role,argv[3],&e,argv[16],&archive_id,&h))return 65;
+  }else if(!nx_supervisor_open_ordinary(&s,(NX_SUPERVISOR_WRITER)role,argv[3],&e,&b))return 65;
+  BOOL observed=FALSE;
   reply("HELD_STATUS_ONLY");
   wchar_t line[384];
   while(fgetws(line,384,stdin)){
     if(!wcscmp(line,L"CLOSE\n")){
-      BOOL settled=s.ordinary.phase==NX_ORDINARY_SETTLED;
+      BOOL settled=history?observed&&history_live(&s):s.ordinary.phase==NX_ORDINARY_SETTLED;
       nx_supervisor_close(&s);reply(settled?"CLOSED_SETTLED_STATUS_ONLY":"CLOSED_UNKNOWN");return 0;
     }
-    if(!ordinary(&s,line)){nx_supervisor_fail(&s);nx_supervisor_close(&s);reply("DENIED_UNKNOWN");return 66;}
+    if(!(history?historical(&s,line,&observed):ordinary(&s,line))){nx_supervisor_fail(&s);nx_supervisor_close(&s);reply("DENIED_UNKNOWN");return 66;}
     reply("MATCHED_STATUS_ONLY");
   }
   nx_supervisor_close(&s);return 67;
