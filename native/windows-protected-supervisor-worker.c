@@ -41,18 +41,62 @@ static BOOL live(NX_PROTECTED_SUPERVISOR *s){
   return s->mode==NX_SUPERVISOR_ORDINARY&&nx_ordinary_match(&s->ordinary,&s->ordinary.binding)&&
     nx_supervisor_enrollment_live(&s->enrollment,&s->ordinary.fence.held);
 }
-static BOOL ordinary(NX_PROTECTED_SUPERVISOR *s,const wchar_t *line){
+/* R9 local observer and one-use response slot, NOT an issuer. The protected
+ * parent authenticates both exact signed envelopes before OBSERVED/TAKE.
+ * No effect command, process launch, alternate lock, or slot reconstruction. */
+typedef struct NX_R9_SLOT {
+  DWORD phase,next_stage;
+  HANDLE original;
+  BYTE principal[32],reserve_request[32],request[32];
+} NX_R9_SLOT;
+static BOOL effect_observe(NX_PROTECTED_SUPERVISOR *s,NX_R9_SLOT *g,const wchar_t *line){
+  wchar_t op[24],a[65],b[65],c[65],extra[2];
+  int n=swscanf_s(line,L"%23ls %64ls %64ls %64ls %1ls",op,(unsigned)24,
+    a,(unsigned)65,b,(unsigned)65,c,(unsigned)65,extra,(unsigned)2);
+  if(!live(s)||s->ordinary.phase!=NX_ORDINARY_PENDING||!g->original||
+     g->original!=s->ordinary.fence.held.file)return FALSE;
+  BYTE request[32],principal[32];
+  if(n==4&&(!wcscmp(op,L"EFFECT_BEGIN")||!wcscmp(op,L"EFFECT_STAGE"))){
+    if(!decode(b,request,32)||!decode(c,principal,32)||memcmp(principal,g->principal,32)||
+       !nx_ordinary_nonzero(request)||!memcmp(request,g->reserve_request,32))return FALSE;
+    if(!wcscmp(op,L"EFFECT_BEGIN")){
+      if((g->phase==0&&wcscmp(a,L"ISSUE"))||(g->phase==3&&wcscmp(a,L"CONSUME"))||
+         (g->phase!=0&&g->phase!=3)||!memcmp(request,g->request,32))return FALSE;
+      memcpy(g->request,request,32);g->next_stage=0;g->phase=g->phase==0?1:4;return TRUE;
+    }
+    wchar_t *end=NULL;unsigned long stage=wcstoul(a,&end,10);
+    if(!a[0]||!end||*end||(g->phase!=1&&g->phase!=4)||stage>=12||stage!=g->next_stage||
+       memcmp(request,g->request,32))return FALSE;
+    ++g->next_stage;return TRUE;
+  }
+  if(n!=3||!decode(a,request,32)||!decode(b,principal,32)||
+     memcmp(request,g->request,32)||memcmp(principal,g->principal,32))return FALSE;
+  if(!wcscmp(op,L"EFFECT_END")&&g->next_stage==12&&(g->phase==1||g->phase==4)){
+    ++g->phase;return TRUE;
+  }
+  if(!wcscmp(op,L"EFFECT_OBSERVED")&&(g->phase==2||g->phase==5)){
+    ++g->phase;return TRUE;
+  }
+  if(!wcscmp(op,L"EFFECT_TAKE")&&g->phase==6){g->phase=7;return TRUE;}
+  return FALSE;
+}
+static BOOL ordinary(NX_PROTECTED_SUPERVISOR *s,NX_R9_SLOT *g,const wchar_t *line){
   wchar_t op[24],a[65],b[65],c[65],d[65],extra[2];
   int n=swscanf_s(line,L"%23ls %64ls %64ls %64ls %64ls %1ls",op,(unsigned)24,
     a,(unsigned)65,b,(unsigned)65,c,(unsigned)65,d,(unsigned)65,extra,(unsigned)2);
   if(!wcschr(line,L'\n')||!live(s))return FALSE;
   if(n==1&&!wcscmp(op,L"CHECK"))return TRUE;
+  if(!wcsncmp(op,L"EFFECT_",7))return effect_observe(s,g,line);
+  if(g->phase)return FALSE;
   if(n==3||n==5){
     BYTE request[32],principal[32];NX_ORDINARY_TERMINAL terminal={0};
     if(!decode(a,request,32)||!decode(b,principal,32))return FALSE;
     if(!wcscmp(op,L"BEGIN")){
       if(n==5&&!parse_terminal(c,d,&terminal))return FALSE;
-      return nx_supervisor_begin_rpc(s,&s->ordinary.binding,n==5?&terminal:NULL,request,principal);
+      if(!nx_supervisor_begin_rpc(s,&s->ordinary.binding,n==5?&terminal:NULL,request,principal))return FALSE;
+      if(n==3){g->original=s->ordinary.fence.held.file;memcpy(g->principal,principal,32);
+        memcpy(g->reserve_request,request,32);}
+      return TRUE;
     }
     if(n==3&&!wcscmp(op,L"END"))return nx_supervisor_rpc_end(s,request,principal);
   }
@@ -118,7 +162,7 @@ int wmain(int argc,wchar_t **argv){
     else return 64;
     if(!nx_supervisor_open_history(&s,(NX_SUPERVISOR_WRITER)role,argv[3],&e,argv[16],&archive_id,&h))return 65;
   }else if(!nx_supervisor_open_ordinary(&s,(NX_SUPERVISOR_WRITER)role,argv[3],&e,&b))return 65;
-  BOOL observed=FALSE;
+  BOOL observed=FALSE;NX_R9_SLOT effect={0};
   reply("HELD_STATUS_ONLY");
   wchar_t line[384];
   while(fgetws(line,384,stdin)){
@@ -126,7 +170,7 @@ int wmain(int argc,wchar_t **argv){
       BOOL settled=history?observed&&history_live(&s):s.ordinary.phase==NX_ORDINARY_SETTLED;
       nx_supervisor_close(&s);reply(settled?"CLOSED_SETTLED_STATUS_ONLY":"CLOSED_UNKNOWN");return 0;
     }
-    if(!(history?historical(&s,line,&observed):ordinary(&s,line))){nx_supervisor_fail(&s);nx_supervisor_close(&s);reply("DENIED_UNKNOWN");return 66;}
+    if(!(history?historical(&s,line,&observed):ordinary(&s,&effect,line))){nx_supervisor_fail(&s);nx_supervisor_close(&s);reply("DENIED_UNKNOWN");return 66;}
     reply("MATCHED_STATUS_ONLY");
   }
   nx_supervisor_close(&s);return 67;

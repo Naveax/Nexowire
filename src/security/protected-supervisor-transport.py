@@ -27,6 +27,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import base64
 
 PATH='/v1/supervisor/writer-custody'
+EFFECT_PATH='/v1/supervisor/effect-custody'
+EFFECT_DOMAIN='nexowire.native-supervisor.effect-custody.v1'
+ISSUE_EFFECT='ISSUE_ORDINARY_EFFECT'
+CONSUME_EFFECT='CONSUME_ORDINARY_EFFECT'
+EFFECT_STAGES=('BEFORE_JOURNAL','BEFORE_LOCAL_LOCK','AFTER_ACQUIRE','BEFORE_RESERVATION','BEFORE_PREPARE',
+    'BEFORE_COMMIT','BEFORE_CONFIRM','AFTER_CONFIRM','BEFORE_EFFECT_SIGN','AFTER_EFFECT_SIGN','AFTER_RESPONSE_SIGN','AFTER_RELEASE')
 DOMAIN='nexowire.lifecycle.ordinary-writer.provider.v1'
 RESERVE='RESERVE_ORDINARY_WRITER'
 SETTLE='SETTLE_ORDINARY_WRITER'
@@ -116,6 +122,7 @@ class NativeWorker:
 
 class Supervisor:
     stages=STAGES
+    observer_path=PATH
     """Single enrolled session. One local trusted owner, one exact provider
     request at a time. A foreign transport principal cannot mutate state.
     Authenticated malformed, replayed or interrupted active requests poison
@@ -167,6 +174,12 @@ class Supervisor:
         wanted='PENDING' if q['action']==RESERVE else 'SETTLED'
         need(result=={'status':wanted,'reservationSha256':self.scope_sha,'effectAuthorized':False})
         return wanted
+    def _stage_rpc(self,request_sha,principal):
+        self.native.command('STAGE '+str(self.stage)+' '+request_sha+' '+principal)
+    def _end_rpc(self,request_sha,principal):
+        self.native.command('END '+request_sha+' '+principal)
+    def _observed_rpc(self,q,expires):
+        self.native.command('OBSERVED')
     def observe(self,message,peer):
         # Authenticate before touching the session, including on errors.
         need(peer==self.e.observer_principal)
@@ -188,10 +201,10 @@ class Supervisor:
                     need(self.active==canonical(q) and not self.rpc_ended and self.binding is not None)
                     if cmd=='STAGE':
                         need(type(stage) is str and self.stage<len(self.stages) and stage==self.stages[self.stage])
-                        self.native.command('STAGE '+str(self.stage)+' '+request_sha+' '+principal);self.stage+=1
+                        self._stage_rpc(request_sha,principal);self.stage+=1
                     elif cmd=='END':
                         need(stage is None and self.stage==len(self.stages))
-                        self.native.command('END '+request_sha+' '+principal);self.rpc_ended=True
+                        self._end_rpc(request_sha,principal);self.rpc_ended=True
                     else:need(False)
                 return {'binding':self.binding,'fileIdentitySha256':self.scope['fileIdentitySha256'],
                         'requestSha256':request_sha,'principal':principal,'command':cmd,'stage':stage,'effectAuthorized':False}
@@ -254,7 +267,7 @@ class Supervisor:
                 issued,expires=v['issuedMs'],v['expiresMs']
                 need(type(issued) is int and type(expires) is int and issued<=utc()<expires and 0<expires-issued<=2000)
                 wanted=self._result(q,v['result'])
-                self.native.command('OBSERVED')
+                self._observed_rpc(q,expires)
                 need(utc()<expires)
                 self.state=wanted;self.active=None;self.binding=None;self.rpc_ended=False;self.expected=None
                 return v['result'].copy()
@@ -277,6 +290,8 @@ class ArchiveEnrollment:
     file_id:str
     terminal_sha256:str
     current_registration_sha256:str
+    effect_state:str|None=None
+    effect_consumption_sha256:str|None=None
 
 class HistoricalSupervisor(Supervisor):
     """Exact original scope and independently enrolled archive plus CURRENT
@@ -317,7 +332,16 @@ class HistoricalSupervisor(Supervisor):
     def _begin(self,q,request_sha,principal):
         self.native.command('CHECK') # native history context already bound to exact request
     def _result(self,q,result):
-        p=q['payload'];need(exact(result,'originalScope status reservationSha256 outcome terminalEvidenceSha256 currentRegistrationSha256 checkpoint effectAuthorized'.split()))
+        p=q['payload'];fields='originalScope status reservationSha256 outcome terminalEvidenceSha256 currentRegistrationSha256 checkpoint effectAuthorized'.split()
+        if self.archive.effect_state is not None:
+            fields+=['effectState','effectConsumptionSha256']
+            need(self.archive.effect_state in ('RESERVED','ISSUED','CONSUMED') and
+                 result.get('effectState')==self.archive.effect_state and
+                 result.get('effectConsumptionSha256')==self.archive.effect_consumption_sha256 and
+                 (is_digest(self.archive.effect_consumption_sha256) if self.archive.effect_state=='CONSUMED' else
+                  self.archive.effect_consumption_sha256 is None) and
+                 (p['outcome']!='APPLIED' or self.archive.effect_state=='CONSUMED'))
+        need(exact(result,fields))
         need(result['originalScope']==self.scope and result['status']=='SETTLED' and result['effectAuthorized'] is False and
              all(result[k]==p[k] for k in ('reservationSha256','outcome','terminalEvidenceSha256','currentRegistrationSha256')))
         cp=result['checkpoint'];need(exact(cp,['sequence','hash']) and type(cp['sequence']) is str and
@@ -447,6 +471,140 @@ def read_recovery_registration(cfg:RecoveryRegistryEnrollment,tls,scope,record_r
          'reservationSha256':original,'authorityGranted':False,'effectAuthorized':False,'settlementAuthorized':False})
     return canonical(current)
 
+
+class EffectSupervisor(Supervisor):
+    """R9 observer and private verified response slot. Not a product effect hook.
+
+    One live native session owns reserve/issue/consume. Both signed envelopes
+    are verified here before the native response slot can be taken once.
+    No effect executor, caller-supplied grant, persistent permit, or replay.
+    Only an independently protected composition may instantiate this class.
+    """
+    observer_path=EFFECT_PATH
+    def __init__(self,e,scope,consent:SignerPin,signer:SignerPin):
+        need(len({consent.spki_sha256,signer.spki_sha256,e.witness_spki_sha256})==3)
+        consent.key();signer.key()
+        self.consent=consent;self.signer=signer
+        self._observer_nonces=set();self._common=None;self._ticket=None;self._ticket_value=None
+        self._ticket_deadline=None;self._slot=None;self._submit_started=None
+        super().__init__(e,scope)
+        self.session_binding=digest(['nexowire.native-supervisor.session.v1',secrets.token_hex(32),
+            self.scope_sha,e.device_principal,e.worker_sha256,e.descriptor_sha256,str(self.native.p.pid)])
+    def _abort(self):
+        self._slot=None;self._ticket=None
+        super()._abort()
+    def _validate(self,q,principal):
+        if q.get('action')==RESERVE:return super()._validate(q,principal)
+        need(exact(q,'domain action authorityId storeId nonce payload'.split()) and
+             principal==self.e.device_principal and q['domain']==DOMAIN and
+             q['action'] in (ISSUE_EFFECT,CONSUME_EFFECT) and is_digest(q['nonce']) and
+             all(q[k]==self.scope[k] for k in ('authorityId','storeId')))
+        p=q['payload'];issuing=q['action']==ISSUE_EFFECT
+        need(exact(p,['scope','reservationSha256','operatorEvidence']+([] if issuing else ['ticket'])) and
+             canonical(p['scope'])==canonical(self.scope) and p['reservationSha256']==self.scope_sha and
+             32<=len(unb64(p['operatorEvidence']))<=8192)
+        if not issuing:
+            need(self._ticket is not None and canonical(p['ticket'])==self._ticket and
+                 utc()<self._ticket_value['expiresMs'] and time.monotonic()<self._ticket_deadline)
+    def _expected_state(self,q):
+        return {RESERVE:'HELD',ISSUE_EFFECT:'PENDING',CONSUME_EFFECT:'ISSUED'}[q['action']]
+    def _begin(self,q,request_sha,principal):
+        self.stages=STAGES if q['action']==RESERVE else EFFECT_STAGES
+        if q['action']==RESERVE:return super()._begin(q,request_sha,principal)
+        self.native.command('EFFECT_BEGIN '+('ISSUE' if q['action']==ISSUE_EFFECT else 'CONSUME')+' '+request_sha+' '+principal)
+    def _stage_rpc(self,request_sha,principal):
+        if self.stages==STAGES:return super()._stage_rpc(request_sha,principal)
+        self.native.command('EFFECT_STAGE '+str(self.stage)+' '+request_sha+' '+principal)
+    def _end_rpc(self,request_sha,principal):
+        if self.stages==STAGES:return super()._end_rpc(request_sha,principal)
+        self.native.command('EFFECT_END '+request_sha+' '+principal)
+    def observe(self,message,peer):
+        need(peer==self.e.observer_principal)
+        with self.lock:
+            try:
+                need(exact(message,'domain command request principal stage observerNonce'.split()) and
+                     message['domain']==EFFECT_DOMAIN and is_digest(message['observerNonce']) and
+                     message['observerNonce'] not in self._observer_nonces and len(self._observer_nonces)<40)
+                self._observer_nonces.add(message['observerNonce'])
+                result=super().observe({k:message[k] for k in ('command','request','principal','stage')},peer)
+                return {**result,'domain':EFFECT_DOMAIN,'observerNonce':message['observerNonce'],
+                        'sessionBinding':self.session_binding}
+            except BaseException:
+                if self.state!='UNKNOWN':self._abort()
+                raise
+    def submit_exact(self,endpoint,tls,server_pin,raw):
+        with self.lock:
+            need(self._submit_started is None and server_pin not in
+                 (self.signer.spki_sha256,self.consent.spki_sha256,self.e.witness_spki_sha256))
+            self._submit_started=time.monotonic()
+        try:return super().submit_exact(endpoint,tls,server_pin,raw)
+        finally:
+            with self.lock:self._submit_started=None
+    def _result(self,q,result):
+        if q['action']==RESERVE:
+            wanted=super()._result(q,result)
+            self._common={'scopeSha256':self.scope_sha,'reservationSha256':self.scope_sha,
+                'operationNonce':self.scope['operationNonce'],'intentSha256':self.scope['intentSha256'],
+                'principal':self.e.device_principal,'fileIdentitySha256':self.scope['fileIdentitySha256'],
+                'registrationSha256':self.scope['registrationSha256'],'sessionBinding':self.session_binding,
+                'reservationBinding':self.binding,'reservationNonce':q['nonce'],
+                'consentSpkiSha256':self.consent.spki_sha256,'signerSpkiSha256':self.signer.spki_sha256}
+            return wanted
+        issuing=q['action']==ISSUE_EFFECT;key='ticket' if issuing else 'grant'
+        need(exact(result,['status','reservationSha256','effectAuthorized',key]) and
+             result['status']==('ISSUED_INTENT_ONLY' if issuing else 'CONSUMED_ONCE_UNKNOWN') and
+             result['reservationSha256']==self.scope_sha and result['effectAuthorized'] is (not issuing))
+        v=signed_value(canonical(result[key]),self.signer);common=self._common
+        need(common is not None and all(v.get(k)==z for k,z in common.items()))
+        i,e=v['issuedMs'],v['expiresMs'];now=utc();mono=time.monotonic()
+        need(type(i) is int and type(e) is int and i<=now<e and 0<e-i<=2000 and
+             self._submit_started is not None and mono-self._submit_started<2.2 and is_digest(v.get('consentSha256')))
+        if issuing:
+            need(exact(v,set(common)|{'domain','issuanceNonce','consentSha256','issuedMs','expiresMs'}) and
+                 v['domain']=='nexowire.provider.ordinary-effect-ticket.v1' and v['issuanceNonce']==q['nonce'])
+            self._ticket=canonical(result[key]);self._ticket_value=v
+            self._ticket_deadline=mono+(e-now)/1000
+            return 'ISSUED'
+        t=self._ticket_value;cp=v.get('checkpoint')
+        need(exact(v,set(common)|set('domain liveBinding ticketSha256 consumptionSha256 consumptionNonce requestSha256 consentSha256 checkpoint issuedMs expiresMs'.split())) and
+             v['domain']=='nexowire.provider.ordinary-effect-consumed.v1' and
+             v['liveBinding']==self.binding and v['ticketSha256']==digest(t) and
+             v['consumptionNonce']==q['nonce'] and v['requestSha256']==digest(q) and
+             e<=t['expiresMs'] and mono<self._ticket_deadline and
+             exact(cp,['sequence','hash']) and type(cp['sequence']) is str and
+             re.fullmatch(r'0|[1-9][0-9]*',cp['sequence']) and is_digest(cp['hash']))
+        record={k:common[k] for k in ('principal','sessionBinding','reservationBinding','reservationNonce',
+            'consentSpkiSha256','signerSpkiSha256')}
+        record.update(state='CONSUMED',ticketSha256=digest(t),issuanceNonce=t['issuanceNonce'],
+            issuanceConsentSha256=t['consentSha256'],expiresMs=t['expiresMs'],consumptionNonce=q['nonce'],
+            consumptionConsentSha256=v['consentSha256'],consumptionBinding=self.binding)
+        need(v['consumptionSha256']==digest(record))
+        self._slot=(canonical(q),v['consumptionSha256'],e,min(self._ticket_deadline,mono+(e-now)/1000))
+        return 'CONSUMED'
+    def _observed_rpc(self,q,expires):
+        if q['action']==RESERVE:return super()._observed_rpc(q,expires)
+        self.native.command('EFFECT_OBSERVED '+digest(q)+' '+self.e.device_principal)
+        if q['action']==CONSUME_EFFECT:
+            raw,consumed,e,deadline=self._slot
+            now=utc();mono=time.monotonic();need(now<min(e,expires) and mono<deadline)
+            self._slot=(raw,consumed,min(e,expires),min(deadline,mono+(expires-now)/1000))
+        else:need(utc()<self._ticket_value['expiresMs'] and time.monotonic()<self._ticket_deadline)
+    def _take_verified_consumption(self,raw):
+        """Private live slot, not an exported permit. Product-specific action
+        must be bound and performed by the protected host; no generic callback."""
+        with self.lock:
+            try:
+                need(self.state=='CONSUMED' and self._slot is not None)
+                expected,consumed,expires,deadline=self._slot
+                self._slot=None;self._ticket=None
+                need(raw==expected and utc()<expires and time.monotonic()<deadline)
+                self.native.command('EFFECT_TAKE '+sha(raw)+' '+self.e.device_principal)
+                need(utc()<expires and time.monotonic()<deadline)
+                self.state='CONSUMED_TAKEN'
+                return consumed
+            except BaseException:
+                self._abort();raise
+
 class CustodyServer(ThreadingHTTPServer):
     daemon_threads=True
     request_queue_size=4
@@ -470,7 +628,7 @@ class CustodyHandler(BaseHTTPRequestHandler):
             need(self.connection.version()=='TLSv1.3')
             peer=sha(self.connection.getpeercert(binary_form=True))
             need(peer==self.server.supervisor.e.observer_principal)
-            need(self.path==PATH and self.headers.get('Content-Type')=='application/json' and
+            need(self.path==self.server.supervisor.observer_path and self.headers.get('Content-Type')=='application/json' and
                  not self.headers.get('Transfer-Encoding') and not self.headers.get('Content-Encoding') and
                  len(self.headers.get_all('Content-Length',[]))==1)
             length=int(self.headers['Content-Length']);need(0<length<=MAX)
