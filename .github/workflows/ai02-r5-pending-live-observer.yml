@@ -1,0 +1,50 @@
+name: AI-02 R5 Pending Job Live Observer
+on:
+  push:
+    branches:
+      - agent/nx-02-r5-final-authority-20261203
+    paths:
+      - 'sql/recovery-pending-job-live-observation-review.sql'
+      - 'src/security/recovery-pending-job-custody.ts'
+      - 'test/ai02/r5-pending-live-*'
+      - 'test/ai02/pending_job_pg_observer.py'
+      - 'test/ai02/fixtures/ai07-pending-job-exact.sql'
+      - '.github/workflows/ai02-r5-pending-live-observer.yml'
+permissions:
+  contents: read
+jobs:
+  observer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: npm ci --ignore-scripts
+      - run: python -m pip install 'psycopg[binary]==3.2.10'
+      - name: Existing AI07 SQL + new independent observer, actual PG16
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          test "$(git hash-object sql/legacy-terminal-cas-review.sql)" = fb6746cb1a81ff4894033df6bb8d36be36c1bf5d
+          test "$(git hash-object test/ai02/fixtures/ai07-pending-job-exact.sql)" = 1918c2d98f5b55d00140451fd946ae281580ed42
+          test "$(git hash-object src/security/recovery-provider-runtime-admission.ts)" = ef1b08bbe1d2d88edb736a68d043af1cf11ccb08
+          PYTHONPATH="$PWD/test/ai02" python -u test/ai02/r5-pending-live-pg.py | tee "$RUNNER_TEMP/pending-live.txt"
+          python - "$RUNNER_TEMP/pending-live.txt" <<'PY'
+          import sys
+          from pathlib import Path
+          got=[s for s in Path(sys.argv[1]).read_text().splitlines() if s.startswith('PASS R5_PENDING_')]
+          expected=['PASS R5_PENDING_LIVE_ACL','PASS R5_PENDING_MARKERS_WITHOUT_LOCKS_DENIED','PASS R5_PENDING_MVCC_ORIGINAL_VS_STAGED_AND_ROLLBACK','PASS R5_PENDING_CONNECTION_LOSS_ROLLBACK','PASS R5_PENDING_COMMITTED_SUCCESSOR_NOT_OLD_CUSTODY','PASS R5_PENDING_ACTUAL_NODE_SAME_TX_ATTACHMENT']
+          assert got==expected,got
+          PY
+          npm run typecheck
