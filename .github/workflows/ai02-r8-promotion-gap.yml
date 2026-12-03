@@ -4,6 +4,7 @@ on:
     branches: [agent/nx-02-r8-composition-prep-20261203]
     paths:
       - 'test/ai02/r8-promotion-gap-client.py'
+      - 'test/ai02/r8-reboot-client.cjs'
       - '.github/workflows/ai02-r8-promotion-gap.yml'
 permissions:
   contents: read
