@@ -1,0 +1,144 @@
+name: AI04 Hosted Dependency Audit Acceptance
+on:
+  push:
+    branches:
+      - agent/nx-04-dependency-acceptance-20261203
+    paths:
+      - package-lock.json
+      - .github/workflows/ai04-dependency-acceptance.yml
+permissions:
+  contents: read
+concurrency:
+  group: ai04-dependency-acceptance-${{ github.sha }}
+  cancel-in-progress: false
+env:
+  CANONICAL: 5d03f105b5a67960f3a7d3468cf03a1fe061c7c2
+  BASE_LOCK: b4b0e6feacc5a340133363f68ff63b44ee649dc5
+  CANDIDATE_LOCK: 845963728a0a6863e7a15e1aac603aff875e875b
+  BASE_PACKAGE: c63eb0fcdf4898a6953f29b97217872159054ede
+  npm_config_registry: https://registry.npmjs.org/
+  npm_config_strict_ssl: 'true'
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      clean: ${{ steps.evidence.outputs.clean }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Exact canonical and provisional candidate audits and SRI install
+        id: evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          export npm_config_cache="$RUNNER_TEMP/ai04-empty-npm-cache"
+          mkdir -p "$npm_config_cache" evidence
+          test "$(git rev-parse HEAD^)" = "$CANONICAL"
+          test "$(git hash-object package.json)" = "$BASE_PACKAGE"
+          test "$(git hash-object package-lock.json)" = "$CANDIDATE_LOCK"
+          test "$(git diff --name-only "$CANONICAL" HEAD | sort)" = "$(printf '%s\n' .github/workflows/ai04-dependency-acceptance.yml package-lock.json | sort)"
+          { git rev-parse HEAD; node --version; npm --version; npm config get registry; } | tee evidence/environment.txt
+          cp package-lock.json evidence/candidate-package-lock.json
+          cp package.json evidence/package.json
+          git show "$CANONICAL:package-lock.json" > package-lock.json
+          test "$(git hash-object package-lock.json)" = "$BASE_LOCK"
+          cp package-lock.json evidence/baseline-package-lock.json
+          audit() {
+            local name="$1"; shift
+            local rc=0
+            npm audit "$@" --json > "evidence/$name.json" 2> "evidence/$name.stderr" || rc=$?
+            printf '%s\n' "$rc" > "evidence/$name.exit"
+            cat "evidence/$name.json"
+            node -e 'const a=require("./"+process.argv[1]);if(a.error||!a.metadata||!a.metadata.vulnerabilities||!a.vulnerabilities||a.auditReportVersion!==2)process.exit(2)' "evidence/$name.json"
+            test "$rc" -le 1
+          }
+          audit before-full
+          audit before-production --omit=dev
+          cp evidence/candidate-package-lock.json package-lock.json
+          test "$(git hash-object package-lock.json)" = "$CANDIDATE_LOCK"
+          rc=0
+          npm ci --ignore-scripts --no-audit --no-fund > evidence/install.stdout 2> evidence/install.stderr || rc=$?
+          printf '%s\n' "$rc" > evidence/install.exit
+          cat evidence/install.stdout evidence/install.stderr
+          test "$(git hash-object package-lock.json)" = "$CANDIDATE_LOCK"
+          test "$rc" -eq 0
+          npm ls --all --json > evidence/installed-tree.json
+          audit after-full
+          audit after-production --omit=dev
+          node -e 'const fs=require("fs");const names=["before-full","before-production","after-full","after-production"];const o=Object.fromEntries(names.map(n=>[n,require("./evidence/"+n+".json").metadata.vulnerabilities]));fs.writeFileSync("evidence/comparison.json",JSON.stringify(o,null,2)+"\n");console.log(o);fs.appendFileSync(process.env.GITHUB_OUTPUT,"clean="+(o["after-full"].total===0&&o["after-production"].total===0)+"\n")'
+      - name: Save raw audit and install receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai04-audit-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: error
+  compatibility:
+    needs: audit
+    if: needs.audit.outputs.clean == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Exact install and targeted checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          export npm_config_cache="$RUNNER_TEMP/ai04-compat-npm-cache"
+          test "$(git hash-object package-lock.json)" = "$CANDIDATE_LOCK"
+          test "$(git hash-object package.json)" = "$BASE_PACKAGE"
+          { git rev-parse HEAD; node --version; npm --version; } | tee evidence/environment.txt
+          npm ci --no-audit --no-fund 2>&1 | tee evidence/npm-ci.log
+          npm run typecheck 2>&1 | tee evidence/typecheck.log
+          npm run build 2>&1 | tee evidence/build.log
+          node --test --import tsx --test-concurrency=1 test/agent-journal-restart-regression.test.ts test/agent-journal-owner-incarnation.test.ts test/clean14-wss-tls-negative.test.ts test/v2-03-authenticated-mcp-acceptance.test.ts test/windows-user-bundle.test.ts test/release-metadata.test.ts test/release-candidate-verify.test.ts 2>&1 | tee evidence/targeted.tap
+          test "$(git hash-object package-lock.json)" = "$CANDIDATE_LOCK"
+      - name: Native Windows fixtures
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test --import tsx --test-concurrency=1 test/native-agent-singleton.test.ts test/windows-dpapi-secret.test.ts test/protected-secret-files.test.ts test/ci/windows-node-runtime-extraction.test.ts 2>&1 | tee evidence/windows-native.tap
+      - name: Npm package contract and dry release artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --import tsx scripts/check-release-package.ts 2>&1 | tee evidence/package-check.log
+          npm pack --json --pack-destination evidence > evidence/npm-pack.json
+          test "$(git hash-object package-lock.json)" = "$CANDIDATE_LOCK"
+      - name: Native Windows ZIP (review only)
+        if: runner.os == 'Windows' && matrix.node == 24
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          ./scripts/build-windows-job-owner.ps1
+          node --import tsx scripts/build-windows-user-bundle.ts --output-dir evidence/windows --source-sha "$env:GITHUB_SHA"
+          if($LASTEXITCODE -ne 0){throw 'BUNDLE_FAILED'}
+          node --import tsx scripts/smoke-windows-user-setup.ts --bundle-dir evidence/windows
+          if($LASTEXITCODE -ne 0){throw 'BUNDLE_SMOKE_FAILED'}
+      - name: Save compatibility and package receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai04-compat-${{ matrix.os }}-node-${{ matrix.node }}-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: error
