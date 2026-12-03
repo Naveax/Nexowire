@@ -1,9 +1,9 @@
 """Actual held original signed envelope bytes plus exact R6 provider/client.
 Archive write/enrollment and signer are disposable LAB fixtures, not a
 production archive issuance API or evidence that an old operation is fenced."""
-import importlib.util,os,queue,subprocess,threading,unittest
+import importlib.util,os,queue,subprocess,threading,unittest,sys,time
 from pathlib import Path
-from provider import canonical,dh,need,sha
+from provider import canonical,dh,need,sha,parse,unb64,ms
 from test_provider import read
 
 p=Path(__file__).with_name('r6-native-history.py')
@@ -56,6 +56,19 @@ class ArchiveCases(mod.NativeHistorical):
         return v,s,p
     def test_nx_r6_archive_exact_bytes_and_sharing(self):
         v,s,p=self.prepare_old();self.probe_archive=True
+        # LAB transport latency only. Keep exact signed response bytes, strict
+        # freshness and single-attempt semantics; no client or provider edits.
+        app=self.server.app
+        original=app.handle
+        def delivered(*args,**kwargs):
+            raw=original(*args,**kwargs)
+            response=parse(unb64(parse(raw)['payload']))
+            if 'issuedMs' in response:
+                before=ms();time.sleep(0.05);after=ms()
+                need(response['issuedMs']<=before<=after<response['expiresMs'])
+                print(f"NX_R6_ARCHIVE LAB_DELIVERY {response['action']} issued={response['issuedMs']} expires={response['expiresMs']} delivered={after}",flush=True)
+            return raw
+        app.handle=delivered
         self.assertEqual(self.node('read',v,s,p)['status'],'PENDING')
         r=self.node('settle',v,s,p)
         self.assertEqual((r['status'],r['originalScope'],r['effectAuthorized']),('SETTLED',v,False))
@@ -97,5 +110,6 @@ class ArchiveCases(mod.NativeHistorical):
         print('NX_R6_ARCHIVE real_archive_handle_loss_before_confirm_readback_only PASS',flush=True)
 
 if __name__=='__main__':
-    suite=unittest.TestSuite(ArchiveCases(n) for n in dir(ArchiveCases) if n.startswith('test_nx_r6_archive_'))
+    names=sys.argv[1:] or [n for n in dir(ArchiveCases) if n.startswith('test_nx_r6_archive_')]
+    suite=unittest.TestSuite(ArchiveCases(n) for n in names)
     raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
