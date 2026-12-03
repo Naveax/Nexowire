@@ -55,10 +55,10 @@ jobs:
           from pathlib import Path
           raw=Path(sys.argv[1]).read_bytes();out=Path(sys.argv[2]);pos=0;names=set()
           while pos<len(raw):
-              m=re.match(rb'===== FILE ([a-z0-9_]+[.]py) \\| bytes=(\\d+) \\| SHA256=([0-9a-f]{64}) =====\\n',raw[pos:])
+              m=re.match(rb'===== FILE ([a-z0-9_]+[.]py) \| bytes=(\d+) \| SHA256=([0-9a-f]{64}) =====\n',raw[pos:])
               assert m
               n=m[1].decode();start=pos+m.end();end=start+int(m[2]);b=raw[start:end]
-              assert n not in names and len(b)==int(m[2]) and hashlib.sha256(b).hexdigest()==m[3].decode() and raw[end:end+1]==b'\\n'
+              assert n not in names and len(b)==int(m[2]) and hashlib.sha256(b).hexdigest()==m[3].decode() and raw[end:end+1]==b'\n'
               (out/n).write_bytes(b);names.add(n);pos=end+1
           assert len(names)==12
           print('R6 overlay 12/12 PASS')
