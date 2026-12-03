@@ -459,7 +459,7 @@ export class ProtectedRecoveryRebootAdmin{
       typeof env.signature!=='string'||!/^[A-Za-z0-9_-]{86}$/.test(env.signature))return deny('REBOOT_DECISION_DENIED');
     const raw=Buffer.from(env.payload,'base64url'),sig=Buffer.from(env.signature,'base64url');
     if(raw.toString('base64url')!==env.payload||sig.length!==64||sig.toString('base64url')!==env.signature||
-      !verify(null,Buffer.concat([Buffer.concat([Buffer.from(rebootDomain),Buffer.from([0])]),raw]),this.#operator,sig))return deny('REBOOT_DECISION_DENIED');
+      !verify(null,Buffer.concat([Buffer.from(rebootDomain),Buffer.from([0]),raw]),this.#operator,sig))return deny('REBOOT_DECISION_DENIED');
     const v=object(parse(raw.toString('utf8')));fields(v,rebootFields);
     const rr=object(v.runtimeRegistration);fields(rr,registrationFields.filter(k=>k!=='registrationSha256'));
     const o=object(parse(json(original)));fields(o,['reservationSha256','operationNonce','originalScopeSha256']);
@@ -508,10 +508,11 @@ export class ProtectedRecoveryRebootAdmin{
   async historicalClient(c:RecoveryRuntimeProviderConfig,decision:RecoveryRebootDecision,original:RecoveryRebootOriginal,signal?:AbortSignal){
     if(!c.durableOperations||c.durableOperations.tenantId!==this.#tenant||
       sha(new X509Certificate(c.durableOperations.writer.clientCertificatePem).raw)===this.#adminPrincipal)return deny('REBOOT_DEVICE_CREDENTIAL_REQUIRED');
-    const live=await this.readRebootRecovery(decision,original,signal);
+    const expected=Object.freeze({...original});
+    const live=await this.readRebootRecovery(decision,expected,signal);
     if(!same(c.registration,live.currentRegistration))return deny('REBOOT_CURRENT_REGISTRATION_DENIED');
     const p=new ProtectedRecoveryRuntimeAdmission(c);
-    const reservation=original.reservationSha256,nonce=original.operationNonce;
+    const reservation=expected.reservationSha256,nonce=expected.operationNonce;
     return Object.freeze({
       readStatus:(active?:AbortSignal)=>p.readOrdinaryWriterStatus(reservation,nonce,active),
       settle:(scope:unknown,v:OrdinaryWriterSettlement,evidence:Uint8Array,active?:AbortSignal)=>{

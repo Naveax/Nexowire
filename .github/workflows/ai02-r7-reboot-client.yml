@@ -1,0 +1,53 @@
+name: AI-02 R7 Reboot Admin Client
+on:
+  push:
+    branches: [agent/nx-02-r7-anchored-runtime-20261203]
+    paths:
+      - 'src/security/recovery-provider-runtime-admission.ts'
+      - 'test/ai02/r7-reboot-client.*'
+      - 'test/ai02/fixtures/ai03-r7-reboot-overlay.txt'
+      - '.github/workflows/ai02-r7-reboot-client.yml'
+permissions:
+  contents: read
+jobs:
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Exact R7 provider new admin-client cases only
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          python - "$work" <<'PY'
+          import sys,re,hashlib
+          from pathlib import Path
+          out=Path(sys.argv[1])
+          for name,count in [('ai03-r5-signer-exact.txt',18),('ai03-r6-historical-overlay.txt',9),('ai03-r7-reboot-overlay.txt',4)]:
+              raw=(Path('test/ai02/fixtures')/name).read_bytes();pos=0;names=set()
+              while pos<len(raw):
+                  m=re.match(rb'===== FILE ([a-z0-9_]+[.](?:py|txt)) \| bytes=(\d+) \| SHA256=([0-9a-f]{64}) =====\n',raw[pos:])
+                  assert m
+                  n=m[1].decode();start=pos+m.end();end=start+int(m[2]);b=raw[start:end]
+                  assert n not in names and len(b)==int(m[2]) and hashlib.sha256(b).hexdigest()==m[3].decode() and raw[end:end+1]==b'\n'
+                  (out/n).write_bytes(b);names.add(n);pos=end+1
+              assert len(names)==count
+          pins={'durable_operations.py':'1f5ca67253501b2a94bfda5aa84cee9a6ef95776a5e59722db2a2f5e4875e982','multi_device.py':'4db5e545c95bdb56a569aefb81251cdf0fe47cfcff5a60293fc83bc5e4e00dcb','reboot_registration.py':'af231b7999606da05becfceede25fa66d7faa60b0b78d033b4bddc4da9f5e016','test_r7_reboot_registration.py':'e0a9286e9f1c1153b7e9c41b2bbf3ef8e5b8c17a6c4442974f57981c5e22bf33'}
+          for n,h in pins.items():assert hashlib.sha256((out/n).read_bytes()).hexdigest()==h,n
+          PY
+          echo "02b3be9b41c2d9013c2883388871a6538ff5578e3cd3144d7ca374f3cbc76a3c  test/ai02/fixtures/ai03-r5-multi-exact.py" | sha256sum -c -
+          cp test/ai02/fixtures/ai03-r5-multi-exact.py "$work/test_r5_multi_device.py"
+          python -m pip install -r "$work/requirements.txt"
+          PYTHONPATH="$work" python -u test/ai02/r7-reboot-client.py
