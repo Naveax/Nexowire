@@ -1,0 +1,44 @@
+name: AI01 protected worker package preparation
+on:
+  push:
+    branches: ['agent/nx-01-r8-supervisor-package-20261203']
+    paths:
+      - 'native/windows-protected-supervisor-worker-launch.h'
+      - 'scripts/build-windows-protected-supervisor.ps1'
+      - '.github/workflows/ai01-protected-supervisor-package.yml'
+permissions:
+  contents: read
+jobs:
+  stage:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: ai01
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: f68948c8b8b40905b731dba593d3c20a0d974fe2
+          path: ai05
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: e56768b9cef235214b4c1198608c91eea5b67085
+          path: ai02
+          persist-credentials: false
+      - name: Build actual worker and compile existing-signature protected host launcher
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP ('nx-stage-'+[guid]::NewGuid().ToString('N'))
+          try {
+            & (Join-Path (Resolve-Path ai01).Path 'scripts/build-windows-protected-supervisor.ps1') -OutputDirectory $out -InstallerSourceRoot (Resolve-Path ai05).Path -ClockSourceRoot (Resolve-Path ai02).Path
+            $m=Get-Content -LiteralPath (Join-Path $out 'supervisor-staging-manifest.json') -Raw|ConvertFrom-Json
+            if($m.sourceSha -cne '${{ github.sha }}' -or $m.runtimeAuthorized -ne $false -or $m.effectAuthorized -ne $false -or $m.productionReady -ne $false -or @(Get-ChildItem -LiteralPath $out).Count -ne 4){throw 'STAGE_CONTRACT'}
+            foreach($f in $m.files){if((Get-FileHash -LiteralPath (Join-Path $out $f.name) -Algorithm SHA256).Hash.ToLowerInvariant() -cne $f.sha256){throw 'STAGE_HASH'}}
+            Write-Host 'NX_SUPERVISOR_PACKAGE_EXACT_INVENTORY_PASS'
+          } finally {
+            if(Test-Path -LiteralPath $out){Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction Stop}
+          }
