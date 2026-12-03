@@ -1,0 +1,467 @@
+===== FILE multi_device.py | bytes=17688 | SHA256=696af25d9ea8468d0794c8aca42bd71f4d1379cae599d0e7380d103b997bf6e2 =====
+"""Signed multi-device enrollment/routing in the existing directory journal.
+One physical checkpoint slot per authority/store; no per-device witness.
+A signed registry does not itself grant an effect or live native custody.
+"""
+import contextlib
+from provider import *
+from binding import INSTANCE_FIELDS, validate_runtime_registration, check_instance_record, verify_original_envelope
+from external_checkpoint import scope as anchor_scope
+
+DOMAIN='nexowire.owner-directory.device-set.v1'
+from reboot_registration import REGISTER_REBOOT, READ_REBOOT, HISTORICAL_ACTIONS, register_reboot, read_reboot, stored_recovery, retire_recovery, recovery_principals, ENROLL_DOMAIN, REBOOT_DOMAIN
+ACTIONS={'REGISTER_DEVICE_SET','READ_DEVICE_SET',REGISTER_REBOOT,READ_REBOOT}
+OWNER=('ownerAccountId','ownerEpoch','directoryHead')
+SHARED=('authorityId','storeId','directoryId','restoreEpoch','ownerAccountId','ownerEpoch','directoryHead')
+SET_FIELDS='domain tenantId authorityId storeId rootRegistrationSha256 directoryId directoryGeneration restoreEpoch ownerAccountId ownerEpoch directoryHead version previousSetSha256 entries issuedMs expiresMs'
+ENTRY_FIELDS='registrationDecision runtimeRegistration principals fileIdentitySha256'
+
+def key_for(pin):
+    need(exact(pin,'publicKeyPem spkiSha256'));return pub(pin['publicKeyPem'],pin['spkiSha256'])
+
+def config_check(c):
+    v=c['multiDevice'];need(exact(v,'registryOperator adminPrincipals'+(' recoveryEnrollmentKey' if 'recoveryEnrollmentKey' in v else '')) and isinstance(v['adminPrincipals'],list) and 0<len(v['adminPrincipals'])<=16 and all(digest(p) and p!='0'*64 for p in v['adminPrincipals']) and len(set(v['adminPrincipals']))==len(v['adminPrincipals']));key_for(v['registryOperator']);need(v['registryOperator']['spkiSha256'] not in (c['signer']['spkiSha256'],c['tls']['serverSpkiSha256'],c['originalAuthorizationSigner']['spkiSha256']))
+    if 'recoveryEnrollmentKey' in v:
+        enrollment=v['recoveryEnrollmentKey'];key_for(enrollment)
+        def pins(obj):
+            if isinstance(obj,dict):
+                for k,z in obj.items():
+                    if k=='recoveryEnrollmentKey':continue
+                    if k in ('spkiSha256','serverSpkiSha256') and isinstance(z,str):yield z
+                    else:yield from pins(z)
+            elif isinstance(obj,list):
+                for z in obj:yield from pins(z)
+        need(enrollment['spkiSha256'] not in set(pins(c)))
+    if c['role']=='directory':need(c['registrationOperator']==v['registryOperator'])
+    elif 'durableOperations' in c:need(c['durableOperations']['directoryOperatorKey']==v['registryOperator'])
+    return ACTIONS if c['role']=='directory' and ('runtime' not in c or c['runtime']['mode']=='directory') else set()
+
+def envelope_value(env,key,domain,limit=MAX):
+    need(exact(env,'payload signature'));raw=unb64(env['payload'],limit);sig=unb64(env['signature'],64);need(len(sig)==64);key.verify(sig,domain.encode('ascii')+b'\0'+raw);return parse(raw)
+
+def registration_entry(entry,key,root,issuer_pin,*,new=False):
+    need(exact(entry,ENTRY_FIELDS) and isinstance(entry['principals'],list) and 1<=len(entry['principals'])<=16 and all(digest(x) and x!='0'*64 for x in entry['principals']) and len(set(entry['principals']))==len(entry['principals']) and digest(entry['fileIdentitySha256']) and entry['fileIdentitySha256']!='0'*64)
+    r=envelope_value(entry['registrationDecision'],key,REG,16000);registration(r,root['authorityId'],root['storeId'],require_fresh=new);rr=entry['runtimeRegistration'];validate_runtime_registration(rr,{k:r[k] for k in INSTANCE_FIELDS},{k:root[k] for k in OWNER});need(all(r[k]==root[k] for k in SHARED) and r['generation']==root['generation'] and r['issuerSpkiSha256']==issuer_pin['spkiSha256'] and r['issuerPublicKeyPem']==issuer_pin['publicKeyPem'])
+    need(rr['registrationSha256']==dh(r) and rr['directoryGeneration']==r['generation'] and all(rr[k]==r[k] for k in (*SHARED,'deviceId','installationLineageId','installationId','enrollmentId')))
+    return r,rr
+
+def registry(state,anchor,pin,issuer_pin,admin_principals,*,new_env=None):
+    """Authenticate exact current set against the already anchored root row."""
+    anchor=anchor_scope(anchor);key=key_for(pin);root=state.get('registration');need(isinstance(root,dict) and state['registrationSha256']==dh(root) and envelope_value(state['operatorDecision'],key,REG,16000)==root);registration(root,anchor['authorityId'],anchor['storeId'],require_fresh=False);need(all(root[k]==anchor[k] for k in INSTANCE_FIELDS))
+    env=new_env if new_env is not None else state.get('deviceSetDecision');r=envelope_value(env,key,DOMAIN);need(exact(r,SET_FIELDS) and r['domain']==DOMAIN and all(r[k]==anchor[k] for k in ('tenantId','authorityId','storeId')) and r['rootRegistrationSha256']==dh(root) and r['directoryGeneration']==root['generation'] and all(r[k]==root[k] for k in ('directoryId','restoreEpoch',*OWNER)) and seq(r['version'],True) and digest(r['previousSetSha256']) and integer(r['issuedMs']) and integer(r['expiresMs']) and r['issuedMs']<=ms() and 0<r['expiresMs']-r['issuedMs']<=30000)
+    if new_env is not None:need(ms()<r['expiresMs'])
+    else:need(state.get('deviceSet')==r and state.get('deviceSetSha256')==dh(r))
+    entries=r['entries'];need(isinstance(entries,list) and 1<=len(entries)<=16);by_device={};by_principal={};unique={k:set() for k in ('installationLineageId','installationId','enrollmentId','resourceId')}
+    for entry in entries:
+        reg,rr=registration_entry(entry,key,root,issuer_pin);device=rr['deviceId'];need(device not in by_device)
+        for k,seen in unique.items():need(rr[k] not in seen);seen.add(rr[k])
+        for fp in entry['principals']:need(fp not in by_principal and fp not in admin_principals);by_principal[fp]=entry
+        by_device[device]=entry
+    need(list(by_device)==sorted(by_device) and root['deviceId'] in by_device and by_device[root['deviceId']]['registrationDecision']==state['operatorDecision'])
+    return r,by_device,by_principal
+
+def selected_registration(state,anchor,pin,issuer_pin,admin_principals,principal):
+    r,devices,principals=registry(state,anchor,pin,issuer_pin,admin_principals);entry=principals.get(principal);need(entry is not None);return r,devices,entry
+
+def device_entry_record(entry):
+    rr=entry['runtimeRegistration'];return parse(unb64(entry['registrationDecision']['payload'],16000)),entry['registrationDecision'],rr
+
+class RegistryService:
+    def __init__(self,c,j,adapter):self.c=c;self.j=j;self.adapter=adapter;self.cfg=c['multiDevice'];self.anchor=adapter.upstream.instance;need(j.role=='directory' and config_check(c)==ACTIONS)
+    def run(self,q,path,principal,finalize):
+        need(path=='/v1/directory/devices' and q['domain']==DOMAIN and q['action'] in ACTIONS and principal in self.cfg['adminPrincipals']);act=q['action'];
+        if act==REGISTER_REBOOT:return register_reboot(self,q,principal,finalize)
+        if act==READ_REBOOT:return read_reboot(self,q,principal,finalize)
+        need(exact(q,'domain action authorityId storeId nonce'+(' decision' if act=='REGISTER_DEVICE_SET' else '')))
+        if act=='REGISTER_DEVICE_SET':envelope_value(q['decision'],key_for(self.cfg['registryOperator']),DOMAIN)
+        def operation(old,hold):
+            pin=self.cfg['registryOperator'];issuer=self.c['originalAuthorizationSigner'];admins=self.cfg['adminPrincipals']
+            if act=='READ_DEVICE_SET':r,_,_=registry(old,self.anchor,pin,issuer,admins);return None,{'deviceSet':r,'deviceSetSha256':dh(r),'decision':old['deviceSetDecision'],'authorityGranted':False}
+            peer=peer_journal(hold,self.j.a,self.j.s,'witness');validate_witness_state(peer,self.j.a,self.j.s);need(peer['state'] in ('UNANCHORED','COMMITTED') and peer['active'] is None and not ordinary_pending(peer) and peer.get('pendingJob') is None)
+            r,new,_=registry(old,self.anchor,pin,issuer,admins,new_env=q['decision']);need(all(r[k]==hold.owner[k] for k in OWNER));prev=old.get('deviceSet');need(r['version']==('1' if prev is None else str(int(prev['version'])+1)) and r['previousSetSha256']==('0'*64 if prev is None else old['deviceSetSha256']))
+            prior={} if prev is None else {e['runtimeRegistration']['deviceId']:e for e in prev['entries']};historical={};fp_history={};revoked=set();identity_history={k:{} for k in ('installationLineageId','installationId','enrollmentId','resourceId')}
+            with contextlib.closing(self.j.connect()) as db:
+                for raw, in db.execute('SELECT state FROM journal'):
+                    historical_state=parse(raw);hist=historical_state.get('deviceSet');
+                    enrollment=(historical_state.get('rebootRecovery') or {}).get('enrollmentDecision')
+                    if enrollment is not None:
+                        need('recoveryEnrollmentKey' in self.cfg);e=envelope_value(enrollment,key_for(self.cfg['recoveryEnrollmentKey']),ENROLL_DOMAIN)
+                        dev=e['deviceId'];fp=e['newPrincipalSha256'];need(fp_history.get(fp,dev)==dev);fp_history[fp]=dev
+                        revoked.update(e['previousPrincipals'])
+                    if hist is None:continue
+                    for e in hist['entries']:
+                        rr=e['runtimeRegistration'];dev=rr['deviceId'];historical[dev]=rr['installationLineageId']
+                        for k,seen in identity_history.items():need(seen.get(rr[k],dev)==dev);seen[rr[k]]=dev
+                        for fp in e['principals']:need(fp_history.get(fp,dev)==dev);fp_history[fp]=dev
+            for dev,e in new.items():
+                reg,rr=registration_entry(e,key_for(pin),old['registration'],issuer);old_entry=prior.get(dev);need(dev not in historical or old_entry is not None)
+                for k,seen in identity_history.items():need(seen.get(rr[k],dev)==dev)
+                for fp in e['principals']:need(fp_history.get(fp,dev)==dev and fp not in revoked)
+                if old_entry is None:
+                    if dev!=self.anchor['deviceId']:registration(reg,self.j.a,self.j.s)
+                else:
+                    prev_reg,_,prev_rr=device_entry_record(old_entry);need(rr['installationLineageId']==prev_rr['installationLineageId'] and int(rr['generation'])>=int(prev_rr['generation']))
+                    if reg!=prev_reg:need(reg['previousRegistrationSha256']==dh(prev_reg) and int(reg['generation'])>int(prev_reg['generation']));registration(reg,self.j.a,self.j.s,require_fresh=dev!=self.anchor['deviceId'])
+                    if any(rr[k]!=prev_rr[k] for k in ('resourceId','bootId','sessionEpoch','installationId','enrollmentId','deviceEpoch')) or e['fileIdentitySha256']!=old_entry['fileIdentitySha256']:need(int(rr['generation'])>int(prev_rr['generation']))
+            retire_recovery(old,new,self.anchor,pin,self.cfg.get('recoveryEnrollmentKey'))
+            need(ms()<r['expiresMs']);newstate={**old,'deviceSet':r,'deviceSetSha256':dh(r),'deviceSetDecision':q['decision']};newstate.pop('rebootRecovery',None);return newstate,{'deviceSetSha256':dh(r),'version':r['version'],'deviceCount':len(new),'authorityGranted':False}
+        return self.j.change(act,q,principal,self.adapter,operation,finalize)
+
+class MultiDeviceGate:
+    """Route by authenticated TLS principal, revalidate against exact directory
+    journal under one root external authority hold. No caller-selected mapping."""
+    def __init__(self,upstream,c):
+        self.upstream=upstream;self.c=c;self.cfg=c['multiDevice'];config_check(c);need(getattr(upstream,'shared_authority',False) is True);self.anchor=upstream.instance;need(all(c['instanceScope'][k]==self.anchor[k] for k in INSTANCE_FIELDS));self.issuer=c['originalAuthorizationSigner']
+    @contextlib.contextmanager
+    def hold(self,role,a,s,action,principal,request,checkpoint,state):
+        need((a,s)==(self.anchor['authorityId'],self.anchor['storeId']))
+        admin=principal in self.cfg['adminPrincipals'];admin_action=action in ACTIONS or action=='REGISTER'
+        need(admin==admin_action)
+        with self.upstream.hold(role,a,s,action,principal,request,checkpoint,state) as hold:
+            if admin:
+                need(role=='directory' and (action in ACTIONS or action=='REGISTER'));validate_runtime_registration(getattr(hold,'runtime_registration',None),self.c['instanceScope'],hold.owner)
+                if action=='REGISTER':check_instance_record(parse(unb64(request['decision']['payload'],16000)),self.c['instanceScope'])
+                yield hold;return
+            ds=state if role=='directory' else peer_journal(hold,a,s,'directory');r,devices,principals=registry(ds,self.anchor,self.cfg['registryOperator'],self.issuer,self.cfg['adminPrincipals']);entry=principals.get(principal)
+            if ds.get('rebootRecovery') is not None:
+                # Normal cert routing is suspended, including revoked certs.
+                rec=envelope_value(ds['rebootRecovery']['decision'],key_for(self.cfg['registryOperator']),REBOOT_DOMAIN)
+                entry=devices.get(rec['runtimeRegistration']['deviceId']);need(entry is not None and principal in recovery_principals(ds,entry,self.anchor,self.cfg['registryOperator'],self.cfg.get('recoveryEnrollmentKey')))
+            need(entry is not None);rr=entry['runtimeRegistration'];recovery=stored_recovery(ds,entry,self.anchor,self.cfg['registryOperator'])
+            # Until explicit promotion, no other device may open a new
+            # reservation/transition that could strand the recovery record.
+            need(ds.get('rebootRecovery') is None or recovery is not None)
+            if recovery is not None:
+                record,rr=recovery;need(role=='witness' and action in HISTORICAL_ACTIONS)
+                p=request.get('payload',{});need(p.get('reservationSha256')==record['reservationSha256'] and p.get('currentRegistrationSha256')==rr['registrationSha256'])
+                if action=='READ_ORDINARY_WRITER_STATUS':need(p.get('operationNonce')==record['operationNonce'])
+                else:need(dh(p.get('scope'))==record['originalScopeSha256'])
+            selected={k:rr[k] for k in INSTANCE_FIELDS};need(getattr(hold,'runtime_registration',None)==rr and all(hold.owner[k]==rr[k] for k in OWNER));validate_runtime_registration(rr,selected,hold.owner)
+            p=request.get('payload',{});t=request.get('transition') or (p.get('transition') if isinstance(p,dict) else None)
+            if isinstance(t,dict) and 'scope' in t:check_instance_record(t['scope'],selected)
+            if isinstance(p,dict) and 'scope' in p:check_instance_record(p['scope'],selected)
+            if action in ('RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER','READ_ORDINARY_WRITER_STATUS','SETTLE_HISTORICAL_ORDINARY_WRITER'):need(getattr(hold,'enrolled_file_identity_sha256',None)==entry['fileIdentitySha256'])
+            if role=='witness' and action=='READ_FROZEN':need(state.get('transition') is not None);check_instance_record(state['transition']['scope'],selected)
+            # Historical terminal and pending-job actions cannot expose another
+            # device's record. Their actual two-device ancestry is additionally
+            # checked by the existing legacy / AI07 service.
+            ch=p.get('challenge') if isinstance(p,dict) else None;bound_devices=ch.get('devices') if isinstance(ch,dict) else None
+            if request.get('domain')==LEG and action not in ('READ_FROZEN_TERMINAL_STATE','PREPARE_FROZEN_TERMINAL'):bound_devices=state.get('legacyDeviceBindings')
+            if request.get('domain')=='nexowire.lifecycle.transfer-pending.provider.v1' and action not in ('READ_FROZEN_PENDING_JOB_STATE','READ_PENDING_TERMINAL_CLAIM','PREPARE_FROZEN_PENDING_JOB','READ_PENDING_JOB_FENCE','VERIFY_PENDING_JOB_MUTATION','VERIFY_PENDING_JOB_RECONSTRUCTION'):
+                pj=state.get('pendingJob');bound_devices=None if pj is None else pj['challenge']['devices'];need(bound_devices is not None)
+            if request.get('domain')==LEG and action not in ('READ_FROZEN_TERMINAL_STATE',):need(bound_devices is not None)
+            if bound_devices is not None:need(isinstance(bound_devices,list) and rr['deviceId'] in bound_devices and all(d in devices for d in bound_devices) and len(set(bound_devices))==len(bound_devices))
+            if action=='READ_PENDING_JOB_FENCE':need(p['deviceId']==rr['deviceId'])
+            if action in ('PREPARE_PENDING','COMPARE_APPEND') and t['kind']=='CONSUME':verify_original_envelope(getattr(hold,'original_authorization',None),t['scope'],rr,self.issuer)
+            class Routed:
+                selected_entry=entry;device_entries=devices;registry_value=r;route_principal=principal
+                def __getattr__(self,k):return getattr(hold,k)
+            # This is the authenticated peer directory row already compared to
+            # the external checkpoint. It is included in an ACK reservation.
+            route=Routed();route.reboot_recovery_registration=rr if recovery is not None else None;route.directory_row=getattr(hold,'directory_journal_row',None) if role=='witness' else None
+            yield route
+    def ack_boundary(self,q,principal):return self.upstream.ack_boundary(q,principal)
+    def writer_boundary(self,q,principal):return self.upstream.writer_boundary(q,principal)
+    def pending_job_boundary(self,q,principal):
+        need(callable(getattr(self.upstream,'pending_job_boundary',None)))
+        return self.upstream.pending_job_boundary(q,principal)
+    def historical_writer_boundary(self,q,principal):
+        need(callable(getattr(self.upstream,'historical_writer_boundary',None)))
+        return self.upstream.historical_writer_boundary(q,principal)
+    def sign(self,raw):return self.upstream.sign(raw)
+
+===== FILE reboot_registration.py | bytes=17521 | SHA256=60889b3f35bb12981c10eb50099a1cb3f1028e8e4219359ec2ee675b9b14a571 =====
+"""Recovery-only reboot registration in the existing directory journal.
+No ordinary registry rotation, new effect permission, automatic settlement or ledger.
+Stable enrollment/file identity required. Certificate replacement requires an
+independent enrollment authority; the existing policy supplies live boot evidence.
+"""
+from provider import *
+from binding import validate_runtime_registration, REG_FIELDS
+from runtime_routes import signed, fresh
+
+REGISTER_REBOOT='REGISTER_REBOOT_RECOVERY'
+READ_REBOOT='READ_REBOOT_RECOVERY'
+REBOOT_DOMAIN='nexowire.owner-directory.reboot-recovery.v1'
+OBS_DOMAIN='nexowire.provider.reboot-registration-observation.v1'
+ENROLL_DOMAIN='nexowire.owner-directory.recovery-enrollment.v1'
+HISTORICAL_ACTIONS={'READ_ORDINARY_WRITER_STATUS','SETTLE_HISTORICAL_ORDINARY_WRITER'}
+FIELDS='domain tenantId authorityId storeId deviceSetSha256 baseRuntimeRegistrationSha256 previousRecoverySha256 reservationSha256 operationNonce originalScopeSha256 runtimeRegistration issuedMs expiresMs'
+CHANGING={'bootId','sessionEpoch','deviceEpoch','generation','registrationSha256'}
+
+def checked_record(decision,entry,anchor,set_sha,pin,*,prior=None,new=False,certificate_change=False):
+    from multi_device import envelope_value,key_for
+    v=envelope_value(decision,key_for(pin),REBOOT_DOMAIN)
+    base=entry['runtimeRegistration'];rr=v.get('runtimeRegistration')
+    if 'recoveryPrincipalSha256' in v:need(digest(v['recoveryPrincipalSha256']) and v['recoveryPrincipalSha256']!='0'*64)
+    if 'promotionRootSha256' in v:need(digest(v['promotionRootSha256']) and v['promotionRootSha256']!='0'*64)
+    need(exact(v,FIELDS+(' recoveryPrincipalSha256' if 'recoveryPrincipalSha256' in v else '')+(' promotionRootSha256' if 'promotionRootSha256' in v else '')) and v['domain']==REBOOT_DOMAIN and all(v[k]==anchor[k] for k in ('tenantId','authorityId','storeId')) and v['deviceSetSha256']==set_sha and v['baseRuntimeRegistrationSha256']==dh(base))
+    need(all(digest(v[k]) and v[k]!='0'*64 for k in ('reservationSha256','operationNonce','originalScopeSha256')) and digest(v['previousRecoverySha256']))
+    need(exact(rr,' '.join(k for k in REG_FIELDS if k!='registrationSha256')) and all(rr[k]==base[k] for k in rr if k not in CHANGING))
+    current={**rr,'registrationSha256':dh(v)};validate_runtime_registration(current,base,{k:base[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')})
+    need(integer(v['issuedMs']) and integer(v['expiresMs']) and v['issuedMs']<=ms() and 0<v['expiresMs']-v['issuedMs']<=30000)
+    need(int(current['generation'])>int(base['generation']) and all(current[k]!=base[k] for k in ('bootId','sessionEpoch','deviceEpoch')))
+    if new:
+        need(ms()<v['expiresMs'] and v['previousRecoverySha256']==('0'*64 if prior is None else prior['registrationSha256']))
+        previous=base if prior is None else prior
+        need(int(current['generation'])==int(previous['generation'])+1)
+        ids=('bootId','sessionEpoch','deviceEpoch')
+        need(all(current[k]!=previous[k] for k in ids) or (certificate_change and prior is not None and all(current[k]==previous[k] for k in ids)))
+    return v,current
+
+def stored_recovery(state,entry,anchor,pin):
+    rec=state.get('rebootRecovery')
+    if rec is None:return None
+    need(exact(rec,'decision recordSha256 observationSha256'+(' enrollmentDecision' if 'enrollmentDecision' in rec else '')) and digest(rec['observationSha256']))
+    # The record is bound to the current normal device set. A different device
+    # is not allowed to use it. The directory row is checkpoint-authenticated.
+    from multi_device import envelope_value,key_for
+    value=envelope_value(rec['decision'],key_for(pin),REBOOT_DOMAIN)
+    if value['runtimeRegistration']['deviceId']!=entry['runtimeRegistration']['deviceId']:return None
+    v,rr=checked_record(rec['decision'],entry,anchor,state['deviceSetSha256'],pin)
+    need(rec['recordSha256']==dh(v));return v,rr
+
+def recovery_principals(state,entry,anchor,pin,enrollment_pin):
+    found=stored_recovery(state,entry,anchor,pin)
+    if found is None:return entry['principals']
+    v,rr=found;env=state['rebootRecovery'].get('enrollmentDecision')
+    if 'recoveryPrincipalSha256' not in v:
+        need(env is None);return entry['principals']
+    from multi_device import envelope_value,key_for
+    need(enrollment_pin is not None and env is not None)
+    e=envelope_value(env,key_for(enrollment_pin),ENROLL_DOMAIN)
+    need(e['newPrincipalSha256']==v['recoveryPrincipalSha256'] and all(e[k]==v[k] for k in ('tenantId','authorityId','storeId','reservationSha256','originalScopeSha256')) and e['deviceId']==rr['deviceId'] and e['installationLineageId']==rr['installationLineageId'] and e['fileIdentitySha256']==entry['fileIdentitySha256'])
+    return [e['newPrincipalSha256']]
+
+def enroll_replacement(service,q,v,rr,entry,old,expiry):
+    from multi_device import envelope_value,key_for
+    cfg=service.cfg;pin=cfg.get('recoveryEnrollmentKey');old_principals=recovery_principals(old,entry,service.anchor,cfg['registryOperator'],pin)
+    previous=(old.get('rebootRecovery') or {}).get('enrollmentDecision')
+    new=v.get('recoveryPrincipalSha256');env=q.get('enrollmentDecision')
+    if env is None:
+        need(new==(old_principals[0] if previous is not None else None));return previous,expiry
+    need(pin is not None and new is not None and new not in old_principals and new not in cfg['adminPrincipals'])
+    e=envelope_value(env,key_for(pin),ENROLL_DOMAIN)
+    expected={'domain':ENROLL_DOMAIN,'decision':'RECOVERY_CERTIFICATE_REPLACEMENT_ONLY','tenantId':v['tenantId'],'authorityId':v['authorityId'],'storeId':v['storeId'],'deviceId':rr['deviceId'],'installationLineageId':rr['installationLineageId'],'reservationSha256':v['reservationSha256'],'originalScopeSha256':v['originalScopeSha256'],'fileIdentitySha256':entry['fileIdentitySha256'],'recordSha256':dh(v),'nonce':q['nonce'],'previousPrincipals':old_principals,'newPrincipalSha256':new,'oldPrincipalsRevoked':True,'possessionVerified':True}
+    need(exact(e,' '.join([*expected,'issuedMs','expiresMs'])) and all(e[k]==z for k,z in expected.items()))
+    expiry=min(expiry,fresh(e,ms()+5000))
+    # The enrollment authority attests actual proof-of-possession and revocation.
+    # This does not enroll a TLS cert on the fly: the protected listener ACL must
+    # already contain the candidate, and still verifies the CA/actual TLS peer.
+    need(any(p['certificateSha256']==new and p['notBeforeMs']<=ms()<p['expiresMs'] for p in service.c['principals']))
+    with contextlib.closing(service.j.connect()) as db:
+        for raw, in db.execute('SELECT state FROM journal'):
+            state=parse(raw)
+            for prior in (state.get('deviceSet') or {}).get('entries',[]):need(new not in prior['principals'])
+            previous_record=(state.get('rebootRecovery') or {}).get('enrollmentDecision')
+            if previous_record is not None:
+                old_e=envelope_value(previous_record,key_for(pin),ENROLL_DOMAIN);need(new!=old_e['newPrincipalSha256'] and new not in old_e['previousPrincipals'])
+    return env,expiry
+
+def recovery_registry(service,old,hold):
+    """Read the exact historical base set only during the settled promotion gap.
+    Never use this path for device routing or normal registration. The new root
+    must be the exact next signed root of the SAME owner/epoch/enrollment.
+    """
+    from multi_device import registry,envelope_value,key_for
+    cfg=service.cfg;pin=cfg['registryOperator'];issuer=service.c['originalAuthorizationSigner'];admins=cfg['adminPrincipals'];anchor=service.anchor
+    prior_set=old.get('deviceSet');need(isinstance(prior_set,dict));root=old['registration'];need(old['registrationSha256']==dh(root))
+    if prior_set['rootRegistrationSha256']==dh(root):return (*registry(old,anchor,pin,issuer,admins),None)
+    need(old.get('rebootRecovery') is not None and root['previousRegistrationSha256']==prior_set['rootRegistrationSha256'])
+    need(envelope_value(old['operatorDecision'],key_for(pin),REG,16000)==root);registration(root,service.j.a,service.j.s,require_fresh=False)
+    archived=None
+    with contextlib.closing(service.j.connect()) as db:
+        for raw, in db.execute('SELECT state FROM journal ORDER BY seq DESC'):
+            historical=parse(raw)
+            if historical.get('registrationSha256')==prior_set['rootRegistrationSha256'] and historical.get('deviceSetSha256')==old['deviceSetSha256']:
+                archived=historical;break
+    need(archived is not None);prior=archived['registration'];need(int(root['generation'])==int(prior['generation'])+1 and root['directoryHead']!=prior['directoryHead'])
+    need(all(root[k]==prior[k] for k in prior if k not in ('generation','previousRegistrationSha256','directoryHead','issuedMs','expiresMs')))
+    need(all(root[k]==hold.owner[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')))
+    r,devices,principals=registry(archived,anchor,pin,issuer,admins);need(r==prior_set and dh(r)==old['deviceSetSha256'])
+    return r,devices,principals,dh(root)
+
+def register_reboot(service,q,principal,finalize):
+    from multi_device import registry,envelope_value,key_for
+    cfg=service.cfg;anchor=service.anchor;pin=cfg['registryOperator'];j=service.j
+    need(exact(q,'domain action authorityId storeId nonce decision'+(' enrollmentDecision' if 'enrollmentDecision' in q else '')) and 'runtime' in service.c and service.c['runtime']['mode']=='directory')
+    obskey=key_for(service.c['runtime']['nativeEvidenceKey']);need(service.c['runtime']['nativeEvidenceKey']['spkiSha256']!=pin['spkiSha256'])
+    proposed=envelope_value(q['decision'],key_for(pin),REBOOT_DOMAIN);expiry=None
+    def guard(stage):
+        if expiry is not None:need(ms()<expiry)
+    def operation(old,hold):
+        nonlocal expiry
+        r,devices,_,promotion_root=recovery_registry(service,old,hold)
+        entry=devices.get(proposed['runtimeRegistration']['deviceId']);need(entry is not None)
+        base=entry['runtimeRegistration'];previous=stored_recovery(old,entry,anchor,pin)
+        need(old.get('rebootRecovery') is None or previous is not None)
+        v,rr=checked_record(q['decision'],entry,anchor,dh(r),pin,prior=None if previous is None else previous[1],new=True,certificate_change='enrollmentDecision' in q)
+        peer=peer_journal(hold,j.a,j.s,'witness');validate_witness_state(peer,j.a,j.s)
+        need(v.get('promotionRootSha256')==promotion_root)
+        need(all(base[k]==hold.owner[k] for k in ('ownerAccountId','ownerEpoch')+(('directoryHead',) if promotion_root is None else ())))
+        need(peer['state']=='COMMITTED' and peer['active'] is None and peer.get('legacyPending') is None and not peer.get('legacyUnknown') and peer.get('pendingJob') is None and peer['owner']=={k:base[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')})
+        if promotion_root is not None:need(previous is not None and peer.get('ordinaryWriter',{}).get('status')=='SETTLED')
+        # A subsequent boot may extend an existing recovery chain after exact
+        # SETTLED, never create a first recovery record from settled history.
+        need(ordinary_pending(peer) or (previous is not None and peer.get('ordinaryWriter',{}).get('status')=='SETTLED'))
+        original=peer['ordinaryWriter'];scope=original['scope'];need(peer['head']==scope['head'])
+        need(v['reservationSha256']==original['reservationSha256']==dh(scope)==v['originalScopeSha256'] and v['operationNonce']==scope['operationNonce'])
+        need(all(scope[k]==base[k] for k in ('authorityId','storeId','ownerAccountId','ownerEpoch','directoryHead','directoryId','directoryGeneration','restoreEpoch','registrationSha256','deviceId','installationLineageId','resourceId','bootId','sessionEpoch','generation')) and scope['tenantId']==anchor['tenantId'] and scope['fileIdentitySha256']==entry['fileIdentitySha256'])
+        if previous is not None:need(all(previous[0][k]==v[k] for k in ('reservationSha256','operationNonce','originalScopeSha256')))
+        # Independent boot observer, NOT the operator signing the decision.
+        env=getattr(hold,'reboot_registration_observation',None);obs=signed(env,obskey)
+        expected={'domain':OBS_DOMAIN,'decision':'CURRENT_BOOT_RECOVERY_ONLY','tenantId':anchor['tenantId'],'authorityId':j.a,'storeId':j.s,'requestSha256':dh(q),'nonce':q['nonce'],'recordSha256':dh(v),'runtimeRegistrationSha256':dh(rr),'reservationSha256':v['reservationSha256'],'fileIdentitySha256':entry['fileIdentitySha256']}
+        need(exact(obs,' '.join([*expected,'issuedMs','expiresMs'])) and all(obs[k]==z for k,z in expected.items()))
+        expiry=min(v['expiresMs'],fresh(obs,ms()+5000));guard('BEFORE_WRITE')
+        # Reject old reboot identities even if the operator re-signs them.
+        # Only a separately authorized certificate replacement may retain the
+        # exact current recovery boot/session/epoch, never an older tuple.
+        same_boot=previous is not None and all(rr[k]==previous[1][k] for k in ('bootId','sessionEpoch','deviceEpoch'))
+        need(not same_boot or 'enrollmentDecision' in q)
+        with contextlib.closing(j.connect()) as db:
+            for (raw,) in db.execute('SELECT state FROM journal'):
+                state=parse(raw);historic=state.get('rebootRecovery')
+                for old_entry in (state.get('deviceSet') or {}).get('entries',[]):
+                    old_rr=old_entry['runtimeRegistration']
+                    if old_rr['deviceId']==rr['deviceId']:need(all(old_rr[k]!=rr[k] for k in ('bootId','sessionEpoch','deviceEpoch')))
+                if historic is None:continue
+                prior=envelope_value(historic['decision'],key_for(pin),REBOOT_DOMAIN)['runtimeRegistration']
+                if prior['deviceId']==rr['deviceId']:
+                    need(all(prior[k]!=rr[k] for k in ('bootId','sessionEpoch','deviceEpoch')) or (same_boot and all(prior[k]==rr[k] for k in ('bootId','sessionEpoch','deviceEpoch'))))
+        enrollment,expiry=enroll_replacement(service,q,v,rr,entry,old,expiry);guard('BEFORE_WRITE')
+        record={'decision':q['decision'],'recordSha256':dh(v),'observationSha256':dh(env)}
+        if enrollment is not None:record['enrollmentDecision']=enrollment
+        return {**old,'rebootRecovery':record},{'currentRegistration':rr,'registrationSha256':dh(v),'reservationSha256':v['reservationSha256'],'authorityGranted':False,'effectAuthorized':False,'settlementAuthorized':False}
+    def finish(result):guard('AFTER_CONFIRM');out=finalize(result);guard('AFTER_RESPONSE_SIGN');return out
+    result=j.change(REGISTER_REBOOT,q,principal,service.adapter,operation,finish,live_guard=guard);guard('AFTER_RELEASE');return result
+
+def retire_recovery(old,new,anchor,pin,enrollment_pin=None):
+    """Called only AFTER the unchanged normal rotation admission has passed."""
+    if old.get('rebootRecovery') is None:return
+    from multi_device import envelope_value,key_for
+    v=envelope_value(old['rebootRecovery']['decision'],key_for(pin),REBOOT_DOMAIN);rr=v['runtimeRegistration'];entry=new.get(rr['deviceId']);need(entry is not None)
+    if 'promotionRootSha256' in v:need(v['promotionRootSha256']==old['registrationSha256'])
+    candidate=entry['runtimeRegistration'];need(int(candidate['generation'])>=int(rr['generation']) and all(candidate[k]==rr[k] for k in ('bootId','sessionEpoch','deviceEpoch','installationLineageId','installationId','enrollmentId','resourceId','grantOwnerId')))
+    # Do not silently replace the file identity/principal on promotion.
+    prior=next(e for e in old['deviceSet']['entries'] if e['runtimeRegistration']['deviceId']==rr['deviceId'])
+    need(entry['fileIdentitySha256']==prior['fileIdentitySha256'] and entry['principals']==recovery_principals(old,prior,anchor,pin,enrollment_pin))
+
+
+def read_reboot(service,q,principal,finalize):
+    from multi_device import registry
+    need(exact(q,'domain action authorityId storeId nonce deviceId reservationSha256') and uid(q['deviceId']) and digest(q['reservationSha256']))
+    def operation(old,hold):
+        r,devices,_,promotion_root=recovery_registry(service,old,hold)
+        entry=devices.get(q['deviceId']);need(entry is not None)
+        found=stored_recovery(old,entry,service.anchor,service.cfg['registryOperator']);need(found is not None)
+        record,rr=found;need(record['reservationSha256']==q['reservationSha256'] and all(rr[k]==hold.owner[k] for k in ('ownerAccountId','ownerEpoch')+(('directoryHead',) if promotion_root is None else ())))
+        if promotion_root is not None:
+            peer=peer_journal(hold,service.j.a,service.j.s,'witness');validate_witness_state(peer,service.j.a,service.j.s);w=peer.get('ordinaryWriter');need(peer['state']=='COMMITTED' and peer['active'] is None and peer.get('legacyPending') is None and not peer.get('legacyUnknown') and peer.get('pendingJob') is None and peer['owner']=={k:rr[k] for k in ('ownerAccountId','ownerEpoch','directoryHead')} and w is not None and w['status']=='SETTLED' and w['reservationSha256']==record['reservationSha256'] and w['scope']['operationNonce']==record['operationNonce'] and dh(w['scope'])==record['originalScopeSha256'] and peer['head']==w['scope']['head'])
+        return None,{'currentRegistration':rr,'registrationSha256':rr['registrationSha256'],'reservationSha256':record['reservationSha256'],'authorityGranted':False,'effectAuthorized':False,'settlementAuthorized':False}
+    return service.j.change(READ_REBOOT,q,principal,service.adapter,operation,finalize)
+
+===== FILE test_r8_recovery.py | bytes=10608 | SHA256=10f0b5e551af9b8b293b7fec41ac1f77ca50c79b394d269930ed274a1ae73f0b =====
+"""R8 targeted lab tests: real mTLS/SQLite/CAS, independent LAB enrollment key.
+No physical boot, production enrollment authority or effect issuance is assumed.
+"""
+import unittest,copy,subprocess
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from test_r7_reboot_registration import RebootTests,DEVICE_DOMAIN,REGISTER_REBOOT,READ_REBOOT,REBOOT_DOMAIN,STATUS,SETTLE
+from test_provider import read,u,h,keypin
+from provider import *
+from reboot_registration import ENROLL_DOMAIN
+from multi_device import config_check
+
+class RecoveryTests(RebootTests):
+    def setup_enrollment(self):
+        self.enrollkey=Ed25519PrivateKey.generate()
+        self.multi['recoveryEnrollmentKey']=keypin(self.enrollkey)
+        config_check(self.c);config_check(self.dc)
+        def run(*args):subprocess.run(['openssl',*args],cwd=self.p,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        name='replacement';run('req','-newkey','rsa:2048','-nodes','-keyout',name+'.key','-out',name+'.csr','-subj','/CN='+name);run('x509','-req','-in',name+'.csr','-CA','ca.pem','-CAkey','ca.key','-CAcreateserial','-out',name+'.pem','-days','1','-extfile',str(Path(self.certs.name)/'client.ext'))
+        fp=sha(x509.load_pem_x509_certificate((self.p/(name+'.pem')).read_bytes()).public_bytes(serialization.Encoding.DER));self.certs_by_fp[fp]=name
+        self.routes[fp]=self.routes[self.fp2]
+        for cfg in (self.c,self.dc):
+            old=next(p for p in cfg['principals'] if p['certificateSha256']==self.fp2);cfg['principals'].append({**old,'certificateSha256':fp})
+        return fp
+    def replacement(self,v,fp,*,status=200,old=None,override=None,key=None,omit=False):
+        v={**v,'recoveryPrincipalSha256':fp};raw=canonical(v);decision={'payload':b64(raw),'signature':b64(self.operator.sign(REBOOT_DOMAIN.encode()+b'\0'+raw))};q=self.q(DEVICE_DOMAIN,REGISTER_REBOOT,decision=decision)
+        rr=v['runtimeRegistration'];entry=next(e for e in self.entries if e['runtimeRegistration']['deviceId']==rr['deviceId'])
+        e={'domain':ENROLL_DOMAIN,'decision':'RECOVERY_CERTIFICATE_REPLACEMENT_ONLY','tenantId':v['tenantId'],'authorityId':v['authorityId'],'storeId':v['storeId'],'deviceId':rr['deviceId'],'installationLineageId':rr['installationLineageId'],'reservationSha256':v['reservationSha256'],'originalScopeSha256':v['originalScopeSha256'],'fileIdentitySha256':entry['fileIdentitySha256'],'recordSha256':dh(v),'nonce':q['nonce'],'previousPrincipals':entry['principals'] if old is None else old,'newPrincipalSha256':fp,'oldPrincipalsRevoked':True,'possessionVerified':True,'issuedMs':ms(),'expiresMs':ms()+4000}
+        if override:e.update(override)
+        if not omit:
+            raw=canonical(e);q['enrollmentDecision']={'payload':b64(raw),'signature':b64((key or self.enrollkey).sign(ENROLL_DOMAIN.encode()+b'\0'+raw))}
+        return self.rpc_multi(self.dp,'/v1/directory/devices',q,self.admin,status)
+    def test_settled_second_reboot_no_replay(self):
+        v=self.reserve(self.fp2);rr=self.reboot(self.decision(v,self.fp2))['currentRegistration'];self.activate_lab(self.fp2,rr)
+        self.writer_rpc(self.fp2,SETTLE,self.settlement(v,rr));settled=read(self.j);old=read(self.dj)
+        d=self.decision(v,self.fp2,rr);self.reboot({**d,'operationNonce':h('foreign nonce')},503);self.assertEqual(read(self.dj),old)
+        rr2=self.reboot(d)['currentRegistration'];self.activate_lab(self.fp2,rr2)
+        self.assertEqual(self.writer_rpc(self.fp2,STATUS,self.status(v,rr2))['status'],'SETTLED')
+        self.writer_rpc(self.fp2,STATUS,self.status(v,rr),503);self.writer_rpc(self.fp1,STATUS,self.status(v,rr2),503)
+        self.writer_rpc(self.fp2,SETTLE,self.settlement(v,rr2),503)
+        self.writer_rpc(self.fp1,'RESERVE_ORDINARY_WRITER',{'scope':self.writer_scope(self.fp1)},503)
+        self.writer_rpc(self.fp2,'RESERVE_ORDINARY_WRITER',{'scope':self.writer_scope(self.fp2)},503)
+        self.reboot(d,503);self.assertEqual(read(self.j),settled)
+    def test_replacement_independent_enrollment_and_revocation(self):
+        fp=self.setup_enrollment();v=self.reserve(self.fp2);before=read(self.j);old=read(self.dj);d=self.decision(v,self.fp2)
+        for kwargs in ({'omit':True},{'key':self.operator},{'override':{'possessionVerified':False}},{'override':{'oldPrincipalsRevoked':False}},{'override':{'fileIdentitySha256':h('foreign')}},{'override':{'nonce':h('wrong nonce')}}):
+            self.replacement(d,fp,status=503,**kwargs);self.assertEqual(read(self.dj),old)
+        self.replacement(d,self.fp1,status=503);self.assertEqual(read(self.dj),old)
+        rr=self.replacement(d,fp)['currentRegistration'];self.activate_lab(fp,rr);self.activate_lab(self.fp2,rr)
+        self.writer_rpc(self.fp2,STATUS,self.status(v,rr),503);self.writer_rpc(self.fp1,STATUS,self.status(v,rr),503)
+        self.assertEqual(self.writer_rpc(fp,STATUS,self.status(v,rr))['originalScope'],v)
+        self.writer_rpc(fp,'RESERVE_ORDINARY_WRITER',{'scope':self.writer_scope(fp)},503)
+        for missing in ('archive','fence','consent'):
+            self.history_missing=missing;self.writer_rpc(fp,SETTLE,self.settlement(v,rr),503);self.assertEqual(read(self.j),before)
+        self.history_missing=None;self.writer_rpc(fp,SETTLE,self.settlement(v,rr));settled=read(self.j)
+        d2=self.decision(v,self.fp2,rr);d2['recoveryPrincipalSha256']=fp
+        rr2=self.reboot(d2)['currentRegistration'];self.activate_lab(fp,rr2);self.activate_lab(self.fp2,rr2)
+        self.assertEqual(self.writer_rpc(fp,STATUS,self.status(v,rr2))['status'],'SETTLED');self.writer_rpc(self.fp2,STATUS,self.status(v,rr2),503)
+        self.replacement(self.decision(v,self.fp2,rr2),self.fp2,status=503,old=[fp]);self.assertEqual(read(self.j),settled)
+    def test_certificate_only_replacement_and_promotion(self):
+        fp=self.setup_enrollment();v=self.reserve(self.fp2)
+        rr=self.reboot(self.decision(v,self.fp2))['currentRegistration'];self.activate_lab(self.fp2,rr)
+        d=self.decision(v,self.fp2,rr);d['runtimeRegistration'].update({k:rr[k] for k in ('bootId','sessionEpoch','deviceEpoch')})
+        self.reboot(d,503) # same boot without enrollment is never an update
+        rr2=self.replacement(d,fp)['currentRegistration'];self.activate_lab(fp,rr2);self.activate_lab(self.fp2,rr2)
+        self.writer_rpc(self.fp2,STATUS,self.status(v,rr2),503);self.assertEqual(self.writer_rpc(fp,STATUS,self.status(v,rr2))['status'],'PENDING')
+        self.register_set(self.make_set(self.entries,'2',dh(self.setrec)),503)
+        self.writer_rpc(fp,SETTLE,self.settlement(v,rr2));settled=read(self.j)
+        # Perform existing two-step normal registry promotion; latest boot and
+        # actual replacement principal must both be retained, no reissue.
+        self.owner={**self.owner,'directoryHead':h('lab promoted head')};entries=[]
+        for principal in (self.fp1,self.fp2):
+            entry=next(x for x in self.entries if principal in x['principals']);prior=parse(unb64(entry['registrationDecision']['payload']));reg={**prior,**self.owner,'generation':'2','previousRegistrationSha256':dh(prior),'issuedMs':ms(),'expiresMs':ms()+20000};raw=canonical(reg);decision={'payload':b64(raw),'signature':b64(self.operator.sign(REG.encode()+b'\0'+raw))}
+            route=fp if principal==self.fp2 else principal;current={**self.routes[route][0],**self.owner,'directoryGeneration':'2','registrationSha256':dh(reg)}
+            if route==self.fp1:current['generation']='2';root_decision=decision
+            self.activate_lab(route,current);entries.append({**entry,'registrationDecision':decision,'runtimeRegistration':current,'principals':[route]})
+        entries.sort(key=lambda e:e['runtimeRegistration']['deviceId'])
+        self.rpc_multi(self.dp,'/v1/directory/registration',self.q(REG,'REGISTER',decision=root_decision),self.admin)
+        bad=copy.deepcopy(entries);next(e for e in bad if fp in e['principals'])['principals']=[self.fp2];self.register_set(self.make_set(bad,'2',dh(self.setrec)),503)
+        # Second boot in the actual root-advanced/set-unpromoted interval.
+        # Native status and reservation remain closed, only admin can extend
+        # the settled recovery chain against the exact new root.
+        self.writer_rpc(fp,STATUS,self.status(v,rr2),503)
+        root_sha=read(self.dj)[2]['registrationSha256'];d3=self.decision(v,self.fp2,rr2);d3['recoveryPrincipalSha256']=fp
+        self.reboot(d3,503);d3['promotionRootSha256']=h('wrong root');self.reboot(d3,503)
+        d3['promotionRootSha256']=root_sha;rr3=self.reboot(d3)['currentRegistration'];self.assertEqual(read(self.j),settled)
+        self.writer_rpc(fp,STATUS,self.status(v,rr3),503)
+        self.register_set(self.make_set(entries,'2',dh(self.setrec)),503) # stale boot
+        info=self.rpc_multi(self.dp,'/v1/directory/devices',self.q(DEVICE_DOMAIN,READ_REBOOT,deviceId=v['deviceId'],reservationSha256=dh(v)),self.admin);self.assertEqual(info['currentRegistration'],rr3)
+        ent=next(e for e in entries if fp in e['principals']);ent['runtimeRegistration']={**ent['runtimeRegistration'],**{k:rr3[k] for k in ('bootId','sessionEpoch','deviceEpoch','generation')}};self.activate_lab(fp,ent['runtimeRegistration'])
+        self.assertEqual(self.register_set(self.make_set(entries,'2',dh(self.setrec)))['version'],'2')
+        self.assertIsNone(read(self.dj)[2].get('rebootRecovery'));self.assertEqual(read(self.j),settled)
+        self.rpc_multi(self.dp,'/v1/directory/registration',self.q(REG,'CURRENT_REGISTRATION'),self.fp2,503)
+        self.assertEqual(self.rpc_multi(self.dp,'/v1/directory/registration',self.q(REG,'CURRENT_REGISTRATION'),fp)['registrationSha256'],self.routes[fp][0]['registrationSha256'])
+    def test_no_recovery_from_unrelated_settled_history(self):
+        v=self.reserve(self.fp2)
+        self.writer_rpc(self.fp2,'SETTLE_ORDINARY_WRITER',{'scope':v,'reservationSha256':dh(v),'outcome':'NO_EFFECT','terminalEvidenceSha256':dh(self.archive)})
+        old=read(self.dj);settled=read(self.j);self.reboot(self.decision(v,self.fp2),503);self.assertEqual(read(self.dj),old);self.assertEqual(read(self.j),settled)
+
+if __name__=='__main__':
+    suite=unittest.TestSuite(RecoveryTests(n) for n in ('test_settled_second_reboot_no_replay','test_replacement_independent_enrollment_and_revocation','test_certificate_only_replacement_and_promotion','test_no_recovery_from_unrelated_settled_history'))
+    raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
+
