@@ -1,0 +1,37 @@
+name: AI02 shared precise evidence clock
+on:
+  push:
+    branches: [agent/nx-02-r8-shared-clock-20261203]
+    paths:
+      - 'src/security/recovery-runtime-clock.ts'
+      - 'test/ai02/shared-runtime-clock.test.cjs'
+      - '.github/workflows/ai02-r8-shared-clock.yml'
+permissions:
+  contents: read
+jobs:
+  verifiers:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Build existing precise native module (unsigned LAB)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          npm exec --yes --package=node-gyp@11.5.0 -- node-gyp rebuild --directory native/recovery-precise-clock
+          if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
+          $p=(Resolve-Path 'native/recovery-precise-clock/build/Release/nx_recovery_clock.node').Path
+          "NX_TEST_PRECISE_CLOCK_PATH=$p" >> $env:GITHUB_ENV
+          "C:\Program Files\Git\usr\bin" >> $env:GITHUB_PATH
+      - run: node --import tsx --test test/ai02/shared-runtime-clock.test.cjs
