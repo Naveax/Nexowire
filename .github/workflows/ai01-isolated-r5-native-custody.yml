@@ -1,0 +1,96 @@
+name: AI-01 isolated native R5 live custody
+on:
+  push:
+    branches: ['agent/nx-01-r5-native-custody-20261203']
+permissions:
+  contents: read
+concurrency:
+  group: ai01-r5-native-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  native-r5:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install isolated Python test dependency
+        run: python -m pip install --disable-pip-version-check cryptography==46.0.4
+      - name: Actual native live guard and exact R5 provider over loopback
+        shell: powershell
+        env:
+          EXPECTED_HEAD: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse HEAD).Trim() -cne $env:EXPECTED_HEAD){throw 'HEAD_MISMATCH'}
+          $pins=@{
+            'native/windows-scheduled-v6-custody.c'='a4941f6b4b0c9dfdb331230a6c8b03c2323e00a9'
+            'native/windows-scheduled-v6-writer-fence.h'='fdd21c1e40fd646be38f0a82b928291701e9d883'
+            'native/windows-ordinary-writer-fence-session.h'='61da28f12166ca0cd5f8244717f9ec1648036d35'
+            'test/fixtures/windows-ordinary-writer-session-native.c'='3351765d20feac35eea738ac606b76f6624f8a46'
+            'test/ai01/r4-native-supervisor.py'='08bedee7a0d868cce456f7fb807b6a51fae3ede1'
+            'test/ai01/fixtures/r5-provider-exact.txt'='9fbd077f3e6107ce1fd3cc6e3a47ee837926a1df'
+            'test/ai01/r5_native_writer_boundary.py'='6440bcab43612a2d801b12ea5d61c95f63a3b3a0'
+            'test/ai01/r5-native-custody.py'='d90e23bedc81713ca65d1467017e6b0aebcf33d5'
+          }
+          foreach($p in $pins.Keys){
+            if((git hash-object --path=$p $p).Trim() -cne $pins[$p]){throw "BLOB_MISMATCH $p"}
+            Write-Host "EXACT $p $($pins[$p])"
+          }
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(-not $vs){throw 'MSVC_NOT_FOUND'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $work=Join-Path $env:RUNNER_TEMP ('nx-r5-native-'+[guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $work | Out-Null
+          try{
+            $source=(Resolve-Path 'test/fixtures/windows-ordinary-writer-session-native.c').Path
+            $exe=Join-Path $work 'fixture.exe'
+            $obj=Join-Path $work 'fixture.obj'
+            $batch=Join-Path $work 'build.cmd'
+            $commands=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
+              ('cl.exe /nologo /W4 /WX /O2 /utf-8 /Fo:"'+$obj+'" /Fe:"'+$exe+'" "'+$source+'" bcrypt.lib'),
+              'exit /b %errorlevel%')
+            [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
+            & cmd.exe /d /c $batch
+            if($LASTEXITCODE -ne 0){throw 'NATIVE_BUILD_FAILED'}
+            Write-Host "NX_R5_NATIVE_BUILD_PASS $((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash)"
+            $git=(Get-Command git.exe).Source
+            $env:NX_NATIVE_FENCE_FIXTURE=$exe
+            $env:TEMP=$work
+            $env:TMP=$work
+            $env:TMPDIR=$work
+            $env:PATH='C:\Program Files\Git\usr\bin;'+$env:PATH
+            $fixture=Join-Path $work 'provider.txt'
+            & python -c "import pathlib,subprocess,sys;pathlib.Path(sys.argv[2]).write_bytes(subprocess.check_output([sys.argv[1],'cat-file','blob',sys.argv[3]]))" $git $fixture $pins['test/ai01/fixtures/r5-provider-exact.txt']
+            if($LASTEXITCODE -ne 0){throw 'GIT_READ_FAILED'}
+            if((Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant() -cne '24102d407e48162fda0931dae9be1ffc058f08d8c248be9b111760cc45a9c3cf'){throw 'R5_FIXTURE_SHA_MISMATCH'}
+            $extract=@'
+          import sys,re,hashlib
+          from pathlib import Path
+          raw=Path(sys.argv[1]).read_bytes();out=Path(sys.argv[2]);pos=0;names=set()
+          while pos<len(raw):
+              m=re.match(rb'===== FILE ([a-z0-9_]+[.](?:py|txt)) \| bytes=(\d+) \| SHA256=([0-9a-f]{64}) =====\n',raw[pos:])
+              assert m
+              n=m[1].decode();start=pos+m.end();end=start+int(m[2]);b=raw[start:end]
+              assert n not in names and len(b)==int(m[2]) and hashlib.sha256(b).hexdigest()==m[3].decode() and raw[end:end+1]==b'\n'
+              (out/n).write_bytes(b);names.add(n);pos=end+1
+          assert len(names)==18
+          print('R5 exact fixture 18/18 PASS')
+          '@
+            & python -c $extract $fixture $work
+            if($LASTEXITCODE -ne 0){throw 'R5_EXACT_FAILED'}
+            Copy-Item -LiteralPath 'test/ai01/r4-native-supervisor.py' -Destination (Join-Path $work 'native_supervisor.py')
+            Copy-Item -LiteralPath 'test/ai01/r5_native_writer_boundary.py' -Destination $work
+            Copy-Item -LiteralPath 'test/ai01/r5-native-custody.py' -Destination $work
+            & python (Join-Path $work 'r5-native-custody.py')
+            if($LASTEXITCODE -ne 0){throw 'R5_NATIVE_TEST_FAILED'}
+          }finally{
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+            Write-Host 'NX_R5_CLEANUP_PASS'
+          }
