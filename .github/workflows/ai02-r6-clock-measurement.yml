@@ -1,0 +1,26 @@
+name: AI-02 R6 Clock Measurement
+on:
+  push:
+    branches: [agent/nx-02-r5-final-authority-20261203]
+    paths: ['test/ai02/r6-clock-probe.*', '.github/workflows/ai02-r6-clock-measurement.yml']
+permissions:
+  contents: read
+jobs:
+  clock:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -u test/ai02/r6-clock-probe.py
