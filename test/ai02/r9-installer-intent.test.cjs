@@ -108,9 +108,9 @@ test('AI05 enrolled original installer intent is checked before R9 reserve and c
  const streams=[new PassThrough(),new PassThrough()],actualPipe=new runtime.ProtectedSupervisorStatusPipe(...streams);let requests=0;streams[1].on('data',()=>requests++);
  const issuer=key(),consent=key(),tenant=uid(),file=h('f');
  const original={action:'update',attemptId:uid(),operationNonce:h('1'),registrationSha256:r.registrationSha256,fileIdentitySha256:file,ledgerEvidenceSha256:h('2'),policySha256:h('3'),releaseFileSha256:Array.from({length:13},(_,i)=>sha('file-'+i)),head:{sequence:'17',hash:h('4')}};
- const releases=sha(Buffer.concat([Buffer.from('nexowire.installer.release-set.v1\\0'),...original.releaseFileSha256.map(x=>Buffer.from(x,'hex'))]));
+ const releases=sha(Buffer.concat([Buffer.from('nexowire.installer.release-set.v1'),Buffer.from([0]),...original.releaseFileSha256.map(x=>Buffer.from(x,'hex'))]));
  const {head,releaseFileSha256,...rest}=original,binding={...rest,releaseSetSha256:releases};
- const intent=sha(Buffer.concat([Buffer.from('nexowire.installer.original-intent.v1\\0'),Buffer.from([2]),Buffer.from(original.attemptId,'ascii'),...['operationNonce','registrationSha256','fileIdentitySha256','ledgerEvidenceSha256','policySha256','releaseSetSha256'].map(k=>Buffer.from(binding[k],'hex'))]));
+ const intent=sha(Buffer.concat([Buffer.from('nexowire.installer.original-intent.v1'),Buffer.from([0]),Buffer.from([2]),Buffer.from(original.attemptId,'ascii'),...['operationNonce','registrationSha256','fileIdentitySha256','ledgerEvidenceSha256','policySha256','releaseSetSha256'].map(k=>Buffer.from(binding[k],'hex'))]));
  const operation={writer:'MANUAL',operationId:original.attemptId,operationNonce:original.operationNonce,intentSha256:intent,head};
  const writer={...c.ack,endpoint:new URL('/v1/lifecycle/ordinary-writer',c.ack.endpoint).href,publicKeyPem:f.restore.pin.publicKeyPem,spkiSha256:c.evidence.restoreWitnessSpkiSha256};
  const issuance={...writer,endpoint:new URL('/v1/lifecycle/ack-issuance',writer.endpoint).href};
