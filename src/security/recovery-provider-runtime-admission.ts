@@ -6,6 +6,7 @@ import {request} from 'node:https';
 import {checkServerIdentity} from 'node:tls';
 import {validateRecoveryRuntimeFreshness,resolveRecoveryRuntimeClock,type RuntimeClock,type RecoveryPreciseClockConfig} from './recovery-runtime-clock.js';
 import {Readable,Writable} from 'node:stream';
+import {verifyInstallerOrdinaryIntent,type InstallerOriginalBinding,type InstallerEnrolledOriginal} from './installer-ordinary-intent.js';
 import type {Head,Scope,EffectAck,Transition,IndependentRecoveryBoundary} from './recovery-authority-contract.js';
 import type {DispatchStoreConnection,DispatchStorePool} from '../agent/postgres-broker-dispatch-authority.js';
 import {ProtectedRecoveryWitnessReadback,createRecoveryCommitReadback} from './recovery-provider-readback.js';
@@ -52,7 +53,7 @@ export interface RecoveryRuntimeProviderConfig {
   ack:RecoveryProviderEndpoint;
   ackRegistration:Readonly<{serviceIdentity:string;registrationReceiptSha256:string;custodyReceiptSha256:string}>;
   // Explicit independently enrolled configuration; never inferred from owner/device IDs.
-  durableOperations?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:RecoveryProviderEndpoint;issuance:RecoveryProviderEndpoint;supervisorStatusPipe?:ProtectedSupervisorStatusPipe;historicalSupervisorStatusPipe?:ProtectedSupervisorStatusPipe;ordinaryEffect?:Readonly<{consentKey:PublicSigner;signerKey:PublicSigner}>}>;
+  durableOperations?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:RecoveryProviderEndpoint;issuance:RecoveryProviderEndpoint;supervisorStatusPipe?:ProtectedSupervisorStatusPipe;historicalSupervisorStatusPipe?:ProtectedSupervisorStatusPipe;ordinaryEffect?:Readonly<{consentKey:PublicSigner;signerKey:PublicSigner;installerIntent?:Readonly<{binding:InstallerOriginalBinding;original:InstallerEnrolledOriginal}>}>}>;
 }
 function publicKey(p:PublicSigner):KeyObject{
   if(!p||!hex(p.spkiSha256)||typeof p.publicKeyPem!=='string'||!/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/.test(p.publicKeyPem))return deny('PUBLIC_PIN_DENIED');
@@ -180,7 +181,7 @@ export class ProtectedRecoveryRuntimeAdmission {
   readonly #directoryKey:KeyObject;
   readonly #ackPublic:PublicSigner;
   readonly #durable?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:ReturnType<typeof channel>;history:ReturnType<typeof channel>;status:ReturnType<typeof channel>;issuance:ReturnType<typeof channel>}>;
-  readonly #effect?:Readonly<{pipe:ProtectedSupervisorStatusPipe;signer:KeyObject;signerPin:string;consentPin:string;principal:string}>;
+  readonly #effect?:Readonly<{pipe:ProtectedSupervisorStatusPipe;signer:KeyObject;signerPin:string;consentPin:string;principal:string;installerIntent?:Readonly<{binding:InstallerOriginalBinding;original:InstallerEnrolledOriginal}>}>;
   #effectAttempted=false;
   constructor(c:RecoveryRuntimeProviderConfig){
     this.#clock=resolveRecoveryRuntimeClock(c.preciseClock,c.sharedClock);
@@ -208,7 +209,16 @@ export class ProtectedRecoveryRuntimeAdmission {
         if(!pipe)throw Error('RECOVERY_RUNTIME_EFFECT_SUPERVISOR_REQUIRED');
         if(f.consentKey.spkiSha256===f.signerKey.spkiSha256||[f.consentKey.spkiSha256,f.signerKey.spkiSha256].some(p=>forbidden.includes(p)))deny('EFFECT_SIGNER_SEPARATION_DENIED');
         void consent; // provider and native supervisor verify actual independent consent; only its digest is returned on this wire.
-        this.#effect=Object.freeze({pipe,signer,signerPin:f.signerKey.spkiSha256,consentPin:f.consentKey.spkiSha256,principal});
+        // Optional independently enrolled installer context. Copy exact
+        // original attempt and artifact hashes before any asynchronous RPC.
+        let installerIntent:Readonly<{binding:InstallerOriginalBinding;original:InstallerEnrolledOriginal}>|undefined;
+        if(f.installerIntent!==undefined){
+          const i=f.installerIntent,original=i.original,binding=i.binding;
+          if(!original||!binding||original.registrationSha256!==r.registrationSha256||original.fileIdentitySha256!==d.fileIdentitySha256||
+             !Array.isArray(original.releaseFileSha256)||original.releaseFileSha256.length!==13||!original.head)deny('INSTALLER_EFFECT_ENROLLMENT_DENIED');
+          installerIntent=Object.freeze({binding:Object.freeze({...binding}),original:Object.freeze({...original,head:Object.freeze({...original.head}),releaseFileSha256:Object.freeze([...original.releaseFileSha256])})});
+        }
+        this.#effect=Object.freeze({pipe,signer,signerPin:f.signerKey.spkiSha256,consentPin:f.consentKey.spkiSha256,principal,installerIntent});
       }
       this.#durable=Object.freeze({tenantId:d.tenantId,fileIdentitySha256:d.fileIdentitySha256,
         writer:channel(d.writer,'/v1/lifecycle/ordinary-writer','nexowire.lifecycle.ordinary-writer.provider.v1',r,this.#clock,'payload',d.supervisorStatusPipe),
@@ -314,6 +324,18 @@ export class ProtectedRecoveryRuntimeAdmission {
     return Object.freeze({status:'SETTLED' as const,reservationSha256:digest(scope),effectAuthorized:false as const});
   }
 
+  /** Verify AI05's original intent against the protected composition's
+   * immutable enrollment. Equality alone is never consent or a permit. */
+  verifyEnrolledInstallerIntent(operation:OrdinaryWriterOperation){
+    const i=this.#effect?.installerIntent;
+    if(!i)return deny('INSTALLER_EFFECT_ENROLLMENT_DENIED');
+    return verifyInstallerOrdinaryIntent(i.binding,operation,i.original);
+  }
+  async consumeInstallerEffectForProtectedHost(input:OrdinaryWriterOperation,issueEvidence:Uint8Array,consumeEvidence:Uint8Array,signal?:AbortSignal){
+    const operation=Object.freeze({...input,head:Object.freeze({...input.head})});
+    this.verifyEnrolledInstallerIntent(operation);
+    return this.consumeOrdinaryEffectForProtectedHost(operation,issueEvidence,consumeEvidence,signal);
+  }
   /** R9 reserve -> ISSUE intent ticket -> CONSUME on one existing private
    * supervisor pipe. Ticket bytes never leave this invocation, and neither
    * signed grant nor local execution capability is returned. The native host
@@ -325,7 +347,9 @@ export class ProtectedRecoveryRuntimeAdmission {
     assertOutsideLegacyObserver();signal?.throwIfAborted();
     const f=this.#effect,d=this.#durable;if(!f||!d||this.#effectAttempted)return deny('EFFECT_CHAIN_DENIED');
     const evidence=(v:Uint8Array)=>{if(!(v instanceof Uint8Array)||v.byteLength<32||v.byteLength>8192)return deny('EFFECT_EVIDENCE_DENIED');return Buffer.from(v).toString('base64url');};
-    const scope=this.#ordinaryScope(input),reservationSha256=digest(scope),issue=evidence(issueEvidence),consume=evidence(consumeEvidence);
+    const operation=Object.freeze({...input,head:Object.freeze({...input.head})});
+    if(f.installerIntent)this.verifyEnrolledInstallerIntent(operation);
+    const scope=this.#ordinaryScope(operation),reservationSha256=digest(scope),issue=evidence(issueEvidence),consume=evidence(consumeEvidence);
     this.#effectAttempted=true;
     const start=this.#clock.sample(),nonzero=(v:unknown):v is string=>hex(v)&&v!=='0'.repeat(64);
     try{

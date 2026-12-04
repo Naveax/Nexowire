@@ -7,11 +7,12 @@ const {createServer}=require('node:https'),{execFileSync}=require('node:child_pr
 const {mkdtempSync,readFileSync,writeFileSync,rmSync}=require('node:fs');
 const {tmpdir}=require('node:os'),path=require('node:path'),Module=require('node:module'),ts=require('typescript');
 function compile(p,imports={}){const f=path.resolve(__dirname,'../../src/security/'+p);const out=ts.transpileModule(readFileSync(f,'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS},reportDiagnostics:true});assert.equal(out.diagnostics.length,0);const m=new Module(f,module);m.filename=f;const req=m.require.bind(m);m.require=id=>Object.hasOwn(imports,id)?imports[id]:req(id);m._compile(out.outputText,f);return m.exports;}
+const installerIntentModule=compile('installer-ordinary-intent.ts');
 const sharedClockModule=compile('recovery-runtime-clock.ts');
 const witnessModule=compile('recovery-provider-readback.ts',{'./recovery-runtime-clock.js':sharedClockModule});
 const legacy=compile('recovery-legacy-admission.ts',{'./recovery-provider-readback.js':witnessModule});
 const verifier=compile('recovery-boundary-evidence.ts',{'./recovery-runtime-clock.js':sharedClockModule,'./recovery-provider-readback.js':witnessModule,'./recovery-legacy-admission.js':legacy});
-const {ProtectedRecoveryRuntimeAdmission,prepareProtectedRecoveryRuntimeComposition}=compile('recovery-provider-runtime-admission.ts',{'./recovery-runtime-clock.js':sharedClockModule,'./recovery-provider-readback.js':witnessModule,'./recovery-boundary-evidence.js':verifier,'./recovery-legacy-admission.js':legacy});
+const {ProtectedRecoveryRuntimeAdmission,prepareProtectedRecoveryRuntimeComposition}=compile('recovery-provider-runtime-admission.ts',{'./installer-ordinary-intent.js':installerIntentModule,'./recovery-runtime-clock.js':sharedClockModule,'./recovery-provider-readback.js':witnessModule,'./recovery-boundary-evidence.js':verifier,'./recovery-legacy-admission.js':legacy});
 
 const input=JSON.parse(readFileSync(0,'utf8'));
 const {config,scope,status,settlement,action}=input;
