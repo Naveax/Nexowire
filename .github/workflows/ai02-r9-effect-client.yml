@@ -1,7 +1,7 @@
 name: AI02 R9 exact TypeScript native effect client
 on:
   push:
-    branches: ['agent/nx-02-r9-effect-client-20261204']
+    branches: ['agent/nx-02-r9-installer-intent-20261204']
     paths:
       - 'src/security/recovery-provider-runtime-admission.ts'
       - 'src/security/protected-supervisor-transport.py'
