@@ -16,7 +16,7 @@ class Cases(pipe.Cases):
         self.lab_worker=root/'windows-protected-supervisor-worker.exe'
         self.lab_worker.write_bytes(pipe.base.base.WORKER.read_bytes());pipe.base.base.acl(self.lab_worker)
         # Actual exact repository artifacts, NOT signed release inventory.
-        files=sorted((REPO/'native').glob('windows-*.h'))[:13]
+        files=sorted(p for p in (REPO/'native').glob('windows-*') if p.is_file() and p.suffix in ('.c','.h'))[:13]
         self.assertEqual(len(files),13);self.artifacts=[]
         for n,source in enumerate(files):
             raw=source.read_bytes();target=root/('%02d-%s'%(n,source.name))
