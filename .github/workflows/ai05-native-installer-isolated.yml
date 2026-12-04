@@ -1,59 +1,88 @@
-name: AI-05 Native Installer Authority Binding
+name: AI05 R9 installer same-session custody integration
 on:
   push:
     branches: ['agent/nx-05-native-installer-20261202']
 permissions:
   contents: read
 concurrency:
-  group: ai05-installer-lifecycle-${{ github.sha }}
+  group: ai05-installer-r9-${{ github.sha }}
   cancel-in-progress: false
 jobs:
-  native-lifecycle:
-    if: github.repository == 'Naveax/Nexowire' && github.ref == 'refs/heads/agent/nx-05-native-installer-20261202'
+  windows:
     runs-on: windows-2022
-    timeout-minutes: 12
+    timeout-minutes: 16
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          path: candidate
+      - uses: actions/checkout@v4
+        with:
+          ref: bd6aa40528f7724cdc5e4670eb3928891ff0c6fb
+          persist-credentials: false
+          path: ai01
+      - uses: actions/checkout@v4
+        with:
+          ref: e56768b9cef235214b4c1198608c91eea5b67085
+          persist-credentials: false
+          path: ai02
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Exact new supervisor and common cap acceptance
-        shell: pwsh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --disable-pip-version-check cryptography==46.0.4
+      - name: Actual native worker and two-hop provider transport
+        shell: powershell
         run: |
           $ErrorActionPreference='Stop'
-          if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'EXACT_HEAD_MISMATCH'}
-          $pins=@{
-            'native/windows-scheduled-v6-custody.c'='a4941f6b4b0c9dfdb331230a6c8b03c2323e00a9'
-            'native/windows-scheduled-v6-writer-fence.h'='fdd21c1e40fd646be38f0a82b928291701e9d883'
-            'native/windows-ordinary-writer-fence-session.h'='61da28f12166ca0cd5f8244717f9ec1648036d35'
-            'native/windows-ordinary-writer-r5-boundary.h'='c53528a0b65b867c0ac0a2c46131a9197286042e'
-            'native/windows-ordinary-writer-r6-history.h'='d32e0a4ccfef2523b7d18373ca0432bba89a500b'
-            'native/windows-ordinary-writer-r6-archive.h'='1a26f382ad10bfa53ec82bd9a6770049d2a6fccc'
-            'native/windows-protected-supervisor.h'='d4cc46358cbddb991c1cb9f88f3671d1d403938b'
-          }
-          foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "AI01_PIN_MISMATCH $p"}}
-          $work=Join-Path $env:RUNNER_TEMP ('nx-installer-lifecycle-'+[guid]::NewGuid().ToString('N'))
-          [void][IO.Directory]::CreateDirectory($work)
+          $candidate=(Resolve-Path candidate).Path
+          $repo=(Resolve-Path ai01).Path
+          $ai02=(Resolve-Path ai02).Path
+          if((git -C $candidate rev-parse HEAD).Trim() -cne '${{ github.sha }}'){throw 'HEAD_MISMATCH'}
+          if((git -C $repo rev-parse HEAD).Trim() -cne 'bd6aa40528f7724cdc5e4670eb3928891ff0c6fb'){throw 'AI01_HEAD_MISMATCH'}
+          if((git -C $ai02 rev-parse HEAD).Trim() -cne 'e56768b9cef235214b4c1198608c91eea5b67085'){throw 'AI02_HEAD_MISMATCH'}
+          if((git -C $ai02 rev-parse HEAD:src/security/installer-ordinary-intent.ts).Trim() -cne '319f8c1be0ad5f6c1dd6865de7fcb790a7add14c'){throw 'AI02_CODEC_PIN_MISMATCH'}
+          $work=Join-Path $env:RUNNER_TEMP ('nx-supervisor-tls-'+[guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $work | Out-Null
           try{
-            $exe=Join-Path $work 'Nexowire-Native-Installer.exe'
-            & ./scripts/build-windows-native-installer.ps1 -OutputPath $exe
-            $fixture=Join-Path $work 'custody.exe'
-            $vswhere=Join-Path (Get-Item 'Env:ProgramFiles(x86)').Value 'Microsoft Visual Studio\Installer\vswhere.exe'
-            $vs=@(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
-            if($vs.Count -ne 1){throw 'MSVC_REQUIRED'}
-            $vc=Join-Path $vs[0] 'VC\Auxiliary\Build\vcvars64.bat'
-            $source=(Resolve-Path 'test/fixtures/windows-installer-supervisor-binding-native.c').Path
-            $obj=Join-Path $work 'custody.obj'
+            $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+            $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+            $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+            $worker=Join-Path $work 'worker.exe'
+            $inspect=Join-Path $work 'inspect.exe'
             $batch=Join-Path $work 'build.cmd'
-            [IO.File]::WriteAllLines($batch,@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
-              ('cl.exe /nologo /std:c11 /O2 /MT /W4 /WX /wd4505 /utf-8 /Fo:"'+$obj+'" /Fe:"'+$fixture+'" "'+$source+'" bcrypt.lib advapi32.lib'),'exit /b %errorlevel%'),[Text.Encoding]::ASCII)
+            $commands=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
+              ('cl.exe /nologo /W4 /WX /wd4505 /O2 /utf-8 /Fo:"'+(Join-Path $work 'worker.obj')+'" /Fe:"'+$worker+'" "'+(Join-Path $candidate 'native/windows-protected-supervisor-worker.c')+'" bcrypt.lib advapi32.lib'),
+              'if errorlevel 1 exit /b 1',
+              ('cl.exe /nologo /W4 /WX /O2 /utf-8 /Fo:"'+(Join-Path $work 'inspect.obj')+'" /Fe:"'+$inspect+'" "'+(Join-Path $repo 'test/fixtures/windows-ordinary-writer-r5-boundary-native.c')+'" bcrypt.lib'),
+              'exit /b %errorlevel%')
+            [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
             & cmd.exe /d /c $batch
-            if($LASTEXITCODE -ne 0){throw 'CUSTODY_BUILD_FAILED'}
-            $env:NX_INSTALLER_LIFECYCLE_EXE=$exe
-            $env:NX_INSTALLER_SUPERVISOR_FIXTURE=$fixture
-            node --test --test-name-pattern='^P0 new ' test/ai05/native-installer-lifecycle-review.test.mjs
-            if($LASTEXITCODE -ne 0){throw 'NEW_AUTHORITY_BINDING_FIXTURE_FAILED'}
-          }finally{Remove-Item -LiteralPath $work -Recurse -Force}
+            if($LASTEXITCODE -ne 0){throw 'BUILD_FAILED'}
+            Write-Host "NX_WORKER_SHA256 $((Get-FileHash $worker -Algorithm SHA256).Hash)"
+            & python (Join-Path $repo 'test/ai01/r9-exact-provider.py') $ai02 $work
+            if($LASTEXITCODE -ne 0){throw 'EXACT_PROVIDER_FAILED'}
+            # Use only the proposed single AI01 transport delta in this isolated
+            # checkout; exact provider source overlay and old tests untouched.
+            Copy-Item -LiteralPath (Join-Path $candidate 'src/security/protected-supervisor-transport.py') -Destination (Join-Path $repo 'src/security/protected-supervisor-transport.py')
+            $installer=Join-Path $work 'Nexowire-Native-Installer.exe'
+            & (Join-Path $candidate 'scripts/build-windows-native-installer.ps1') -OutputPath $installer
+            $env:NX_INSTALLER_LIFECYCLE_EXE=$installer
+            $env:NX_INSTALLER_REPO=$candidate
+            $env:NX_AI02=$ai02
+            $env:NX_REPO=$repo
+            $env:NX_WORKER=$worker
+            $env:NX_INSPECT=$inspect
+            $env:PYTHONPATH=$work
+            $env:TEMP=$work
+            $env:TMP=$work
+            $env:TMPDIR=$work
+            $env:PATH='C:\Program Files\Git\usr\bin;'+$env:PATH
+            & python -u (Join-Path $candidate 'test/ai05/protected-installer-r9-transport.py')
+            if($LASTEXITCODE -ne 0){throw 'SUPERVISOR_TRANSPORT_FAILED'}
+          }finally{
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+          }
