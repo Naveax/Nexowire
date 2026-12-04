@@ -106,6 +106,9 @@ class NativeWorker:
             need(self.lines.get(timeout=4)=='HELD_STATUS_ONLY')
             need(sha(e.worker.read_bytes())==e.worker_sha256)
         except BaseException:self.abort();raise
+    @property
+    def pid(self):return self.p.pid
+    def wait(self,timeout):return self.p.wait(timeout=timeout)
     def _read(self):
         try:
             for line in self.p.stdout:
@@ -122,6 +125,78 @@ class NativeWorker:
         self.reader.join(2)
         if not self.p.stdout.closed:self.p.stdout.close()
 
+
+@dataclass(frozen=True)
+class NativeHostChannel:
+    """Already inherited private relay ends, provisioned by native host.
+    Ownership transfers once to HostNativeWorker. No path/env discovery.
+    This does not authenticate the loaded Python image or host by itself.
+    """
+    read_fd:int
+    write_fd:int
+
+class HostNativeWorker:
+    """Connect to the same worker held by the protected native launcher.
+    Unlike the LAB/review NativeWorker, never starts/reopens a process or
+    acquires a second descriptor lock. The native owner verifies its image,
+    actual Job/process, and attached artifact handles on every command.
+    """
+    def __init__(self,e,scope,history,channel:NativeHostChannel):
+        need(type(channel) is NativeHostChannel and channel.read_fd!=channel.write_fd and
+             all(type(fd) is int and stat.S_ISFIFO(os.fstat(fd).st_mode) and
+                 not os.get_inheritable(fd) for fd in (channel.read_fd,channel.write_fd)))
+        self.read_fd=channel.read_fd;self.write_fd=channel.write_fd
+        self.lines=queue.Queue(maxsize=2);self.eof=threading.Event();self.closed=False
+        self.aborted=False
+        if os.name=='nt':
+            import msvcrt
+            msvcrt.setmode(self.read_fd,os.O_BINARY);msvcrt.setmode(self.write_fd,os.O_BINARY)
+        self.reader=threading.Thread(target=self._read,daemon=True);self.reader.start()
+        try:
+            line=self.lines.get(timeout=4).split(' ')
+            current=scope['registrationSha256'] if history is None else history[0]['payload']['currentRegistrationSha256']
+            need(line[:-1]==['HELD_STATUS_ONLY',str(ROLES.index(scope['writer'])+1),digest(scope),
+                 scope['operationNonce'],scope['intentSha256'],current,e.descriptor_sha256,e.worker_sha256] and
+                 re.fullmatch('[1-9][0-9]{0,9}',line[-1]) and int(line[-1])<=0xffffffff)
+            self.pid=int(line[-1])
+        except BaseException:self.abort();raise
+    def _read(self):
+        try:
+            with os.fdopen(self.read_fd,'rb',buffering=0) as source:
+                buf=bytearray()
+                while True:
+                    chunk=source.read(1)
+                    if not chunk:break
+                    buf.extend(chunk)
+                    need(len(buf)<=512)
+                    if chunk==b'\n':
+                        line=bytes(buf[:-1])
+                        if line.endswith(b'\r'):line=line[:-1]
+                        need(line and all(32<=b<=126 for b in line))
+                        self.lines.put(line.decode('ascii'),timeout=1);buf.clear()
+        except BaseException:pass
+        finally:self.eof.set()
+    def command(self,cmd,expected='MATCHED_STATUS_ONLY'):
+        need(not self.aborted and not self.closed and not self.eof.is_set() and
+             type(cmd) is str and 0<len(cmd)<=350 and all(32<=ord(c)<=126 for c in cmd))
+        try:
+            data=memoryview((cmd+'\n').encode('ascii'))
+            while data:
+                n=os.write(self.write_fd,data);need(n>0);data=data[n:]
+            need(self.lines.get(timeout=2.5)==expected)
+            if cmd=='CLOSE':self.closed=True
+            else:need(not self.eof.is_set())
+        except BaseException:self.abort();raise
+    def wait(self,timeout):
+        need(self.closed and self.eof.wait(timeout))
+        return 0
+    def abort(self):
+        if self.aborted:return
+        self.aborted=True
+        # EOF on the native owner closes its actual Job/worker. The reader
+        # owns the read fd until EOF; never close/reuse it under a blocked read.
+        os.close(self.write_fd);self.reader.join(2)
+
 class Supervisor:
     stages=STAGES
     observer_path=PATH
@@ -130,7 +205,7 @@ class Supervisor:
     Authenticated malformed, replayed or interrupted active requests poison
     the session; no reopen. A new session still requires durable admission.
     """
-    def __init__(self,e:Enrollment,scope,history=None):
+    def __init__(self,e:Enrollment,scope,history=None,*,native_host:NativeHostChannel|None=None):
         self.e=e
         need(exact(scope,SCOPE_FIELDS) and scope['writer'] in ROLES)
         stable=parse(e.stable_scope_bytes)
@@ -143,7 +218,7 @@ class Supervisor:
         need(isinstance(self.witness,Ed25519PublicKey) and
              sha(self.witness.public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo))==e.witness_spki_sha256)
         self.scope=parse(canonical(scope));self.scope_sha=digest(self.scope);self.lock=threading.RLock()
-        self.native=NativeWorker(e,self.scope,history)
+        self.native=NativeWorker(e,self.scope,history) if native_host is None else HostNativeWorker(e,self.scope,history,native_host)
         self.state='HELD';self.active=None;self.stage=0;self.binding=None;self.rpc_ended=False
         self.sent_nonces=set();self.expected=None
     def _abort(self):
@@ -198,7 +273,7 @@ class Supervisor:
                     self._begin(q,request_sha,principal)
                     self.sent_nonces.add(q['nonce']);self.active=canonical(q);self.stage=0
                     self.binding=digest(['nexowire.native-supervisor.custody.v1',request_sha,principal,
-                        self.scope['fileIdentitySha256'],str(self.native.p.pid),self.e.worker_sha256,self.e.descriptor_sha256])
+                        self.scope['fileIdentitySha256'],str(self.native.pid),self.e.worker_sha256,self.e.descriptor_sha256])
                 else:
                     need(self.active==canonical(q) and not self.rpc_ended and self.binding is not None)
                     if cmd=='STAGE':
@@ -281,7 +356,7 @@ class Supervisor:
             need(self.state!='CLOSED')
             try:
                 self.native.command('CLOSE','CLOSED_SETTLED_STATUS_ONLY' if self.state=='SETTLED' else 'CLOSED_UNKNOWN')
-                need(self.native.p.wait(timeout=3)==0)
+                need(self.native.wait(timeout=3)==0)
             finally:
                 self.native.abort();self.state='CLOSED'
 
@@ -301,7 +376,7 @@ class HistoricalSupervisor(Supervisor):
     Only protected composition may supply these enrollment inputs.
     """
     stages=HISTORY_STAGES
-    def __init__(self,e,raw,archive:ArchiveEnrollment):
+    def __init__(self,e,raw,archive:ArchiveEnrollment,*,native_host:NativeHostChannel|None=None):
         q=parse(raw);scope=q['payload']['scope']
         self.history_request=raw;self.archive=archive
         need(archive.path.is_absolute() and archive.path.resolve()==archive.path and
@@ -311,14 +386,14 @@ class HistoricalSupervisor(Supervisor):
         # registration is separate and must originate from authenticated registry.
         self.e=e;self.scope=scope;self.scope_sha=digest(scope)
         self._validate(q,e.device_principal)
-        super().__init__(e,scope,(q,archive))
+        super().__init__(e,scope,(q,archive),native_host=native_host)
     @classmethod
-    def from_r8(cls,e,raw,archive,cfg,tls,record_raw,enrollment_raw=None,enrollment_record_raw=None):
+    def from_r8(cls,e,raw,archive,cfg,tls,record_raw,enrollment_raw=None,enrollment_record_raw=None,*,native_host:NativeHostChannel|None=None):
         q=parse(raw)
         current=parse(read_recovery_registration(cfg,tls,q['payload']['scope'],record_raw,e.device_principal,
                                                enrollment_raw,enrollment_record_raw))
         need(current['registrationSha256']==q['payload']['currentRegistrationSha256'])
-        return cls(e,raw,replace(archive,current_registration_sha256=current['registrationSha256']))
+        return cls(e,raw,replace(archive,current_registration_sha256=current['registrationSha256']),native_host=native_host)
     def _validate(self,q,principal):
         need(principal==self.e.device_principal and canonical(q)==self.history_request and
              exact(q,'domain action authorityId storeId nonce payload'.split()) and q['domain']==DOMAIN and
@@ -483,16 +558,16 @@ class EffectSupervisor(Supervisor):
     Only an independently protected composition may instantiate this class.
     """
     observer_path=EFFECT_PATH
-    def __init__(self,e,scope,consent:SignerPin,signer:SignerPin):
+    def __init__(self,e,scope,consent:SignerPin,signer:SignerPin,*,native_host:NativeHostChannel|None=None):
         need(len({consent.spki_sha256,signer.spki_sha256,e.witness_spki_sha256})==3)
         consent.key();signer.key()
         self.consent=consent;self.signer=signer
         self._observer_nonces=set();self._common=None;self._ticket=None;self._ticket_value=None
         self._ticket_deadline=None;self._slot=None;self._submit_started=None
         self._pipe_owner=None;self._pipe_ack=False
-        super().__init__(e,scope)
+        super().__init__(e,scope,native_host=native_host)
         self.session_binding=digest(['nexowire.native-supervisor.session.v1',secrets.token_hex(32),
-            self.scope_sha,e.device_principal,e.worker_sha256,e.descriptor_sha256,str(self.native.p.pid)])
+            self.scope_sha,e.device_principal,e.worker_sha256,e.descriptor_sha256,str(self.native.pid)])
     def _abort(self):
         self._slot=None;self._ticket=None;self._pipe_ack=False
         super()._abort()
@@ -601,12 +676,13 @@ class EffectSupervisor(Supervisor):
         with self.lock:
             try:
                 need(self.state=='CONSUMED' and self._slot is not None and
-                     (self._pipe_owner is None or self._pipe_ack))
+                     (self._pipe_owner is None or (self._pipe_ack and not self._pipe_owner._stopped.is_set())))
                 expected,consumed,expires,deadline=self._slot
                 self._slot=None;self._ticket=None
                 need(raw==expected and utc()<expires and time.monotonic()<deadline)
                 self.native.command('EFFECT_TAKE '+sha(raw)+' '+self.e.device_principal)
-                need(utc()<expires and time.monotonic()<deadline)
+                need(utc()<expires and time.monotonic()<deadline and
+                     (self._pipe_owner is None or not self._pipe_owner._stopped.is_set()))
                 self.state='CONSUMED_TAKEN'
                 return consumed
             except BaseException:
