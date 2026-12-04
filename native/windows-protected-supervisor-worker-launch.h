@@ -125,7 +125,7 @@ static BOOL nx_worker_await_ready(NX_WORKER_LAUNCH *s){
   char reply[64];
   if(!s||!s->started||s->ready||!nx_worker_process_live(s)||
      !nx_worker_read_frame(s,reply,sizeof(reply),FALSE)||!nx_worker_line_equal(reply,"HELD_STATUS_ONLY")||
-     !nx_worker_process_live(s))return nx_worker_launch_fail(s);
+     !nx_worker_process_live(s))return FALSE;
   s->ready=TRUE;return TRUE;
 }
 /* Private fixed worker launch; both command builders are closed schemas.

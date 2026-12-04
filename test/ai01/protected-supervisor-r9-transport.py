@@ -19,13 +19,9 @@ class Cases(base.Cases):
     def setUp(self):
         super().setUp()
         self.effect_key=Ed25519PrivateKey.generate();self.consent_key=Ed25519PrivateKey.generate()
-        self.target=self.p/'fixed-disposable-r9-effect.bin';self.before=b'ORIGINAL';self.after=b'AUTHORIZED LAB EFFECT\\n'
-        self.target.write_bytes(self.before);base.acl(self.target);vol,fid=base.identity(self.target)
-        self.fd=os.open(self.target,os.O_RDWR|os.O_BINARY);st=os.fstat(self.fd);self.target_id=(st.st_dev,st.st_ino)
-        self.intent=dh({'domain':'nexowire.lab.fixed-file-write.v1','volume':vol,'fileId':fid,
-            'beforeSha256':sha(self.before),'afterSha256':sha(self.after)})
+        self.prepare_lab_target()
         self.approved=b'Independent LAB fixed disposable file write approval'
-        self.scope={**self.ws(),'intentSha256':self.intent}
+        self.scope=self.make_scope()
         self.c['ordinaryEffect']={'consentKey':keypin(self.consent_key),'signerKey':keypin(self.effect_key)}
         self.c['principals'][0]['actions'] += [ISSUE_EFFECT,CONSUME_EFFECT]
         stable={k:z for k,z in self.scope.items() if k not in ('writer','operationId','operationNonce','intentSha256','head')}
@@ -33,7 +29,7 @@ class Cases(base.Cases):
             self.fp,self.observerfp,base.WORKER,sha(base.WORKER.read_bytes()),kp['publicKeyPem'].encode(),kp['spkiSha256'])
         def pin(key):
             p=keypin(key);return mod.SignerPin(p['publicKeyPem'].encode(),p['spkiSha256'])
-        self.sup=mod.EffectSupervisor(self.e,self.scope,pin(self.consent_key),pin(self.effect_key))
+        self.sup=self.make_supervisor(self.e,self.scope,pin(self.consent_key),pin(self.effect_key))
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.minimum_version=ctx.maximum_version=ssl.TLSVersion.TLSv1_3
         ctx.verify_mode=ssl.CERT_REQUIRED;ctx.load_cert_chain(self.p/'supervisor.pem',self.p/'supervisor.key');ctx.load_verify_locations(self.p/'ca.pem')
         self.custody=mod.CustodyServer(('127.0.0.1',0),ctx,self.sup);self.ct=threading.Thread(target=self.custody.serve_forever,daemon=True);self.ct.start()
@@ -79,6 +75,14 @@ class Cases(base.Cases):
             return outer.effect_key.sign(raw)
         policy.sign_ordinary_effect=sign
         self.app0=Application(self.c,self.witnesskey.public_key(),None,self.g);self.server.app=self.app0
+    def prepare_lab_target(self):
+        self.target=self.p/'fixed-disposable-r9-effect.bin';self.before=b'ORIGINAL';self.after=b'AUTHORIZED LAB EFFECT\\n'
+        self.target.write_bytes(self.before);base.acl(self.target);vol,fid=base.identity(self.target)
+        self.fd=os.open(self.target,os.O_RDWR|os.O_BINARY);st=os.fstat(self.fd);self.target_id=(st.st_dev,st.st_ino)
+        self.intent=dh({'domain':'nexowire.lab.fixed-file-write.v1','volume':vol,'fileId':fid,
+            'beforeSha256':sha(self.before),'afterSha256':sha(self.after)})
+    def make_scope(self):return {**self.ws(),'intentSha256':self.intent}
+    def make_supervisor(self,e,scope,consent,signer):return mod.EffectSupervisor(e,scope,consent,signer)
     def tearDown(self):
         if getattr(self,'fd',None) is not None:os.close(self.fd);self.fd=None
         super().tearDown()
