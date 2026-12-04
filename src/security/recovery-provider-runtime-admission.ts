@@ -205,7 +205,8 @@ export class ProtectedRecoveryRuntimeAdmission {
         const f=d.ordinaryEffect,pipe=d.supervisorStatusPipe,consent=publicKey(f.consentKey),signer=publicKey(f.signerKey);
         const forbidden=[...pins,...[c.directory,c.ack,d.writer,d.issuance,...writers.map(w=>c.participants[w])].map(x=>x.serverSpkiSha256)];
         const principal=sha(new X509Certificate(d.writer.clientCertificatePem).raw);
-        if(!pipe||f.consentKey.spkiSha256===f.signerKey.spkiSha256||[f.consentKey.spkiSha256,f.signerKey.spkiSha256].some(p=>forbidden.includes(p)))deny('EFFECT_SIGNER_SEPARATION_DENIED');
+        if(!pipe)throw Error('RECOVERY_RUNTIME_EFFECT_SUPERVISOR_REQUIRED');
+        if(f.consentKey.spkiSha256===f.signerKey.spkiSha256||[f.consentKey.spkiSha256,f.signerKey.spkiSha256].some(p=>forbidden.includes(p)))deny('EFFECT_SIGNER_SEPARATION_DENIED');
         void consent; // provider and native supervisor verify actual independent consent; only its digest is returned on this wire.
         this.#effect=Object.freeze({pipe,signer,signerPin:f.signerKey.spkiSha256,consentPin:f.consentKey.spkiSha256,principal});
       }
@@ -283,7 +284,7 @@ export class ProtectedRecoveryRuntimeAdmission {
     const current=await this.#w.current();if(current.authorityId!==r.authorityId||current.storeId!==r.storeId||current.state!=='FROZEN'||!same(current.head,history.head)||current.transitionSha256!==digest(['nexowire.lifecycle.pending.v1',history.transition])||current.ownerAccountId!==r.ownerAccountId||current.ownerEpoch!==r.ownerEpoch||current.directoryHead!==r.directoryHead||current.expiresMs<=this.#clock.checked(operationStart).expiryNow||signal?.aborted)deny('HISTORY_CURRENT_OWNER_DIVERGED');
     return Object.freeze({status:'FROZEN_HISTORY_MATCHED_NO_MUTATION' as const,history,effectAuthorized:false as const});
   }
-  #ordinaryScope(input:OrdinaryWriterOperation){
+  #ordinaryScope(input:OrdinaryWriterOperation):Readonly<Record<string,unknown>>{
     if(!this.#durable)return deny('DURABLE_PROVIDER_REQUIRED');
     const op=object(parse(json(input)));fields(op,['writer','operationId','operationNonce','intentSha256','head']);
     const head=object(op.head);fields(head,['sequence','hash']);
