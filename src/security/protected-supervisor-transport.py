@@ -10,6 +10,8 @@ import contextlib
 import hashlib
 import http.client
 import json
+import os
+import stat
 import queue
 import re
 import ssl
@@ -487,11 +489,12 @@ class EffectSupervisor(Supervisor):
         self.consent=consent;self.signer=signer
         self._observer_nonces=set();self._common=None;self._ticket=None;self._ticket_value=None
         self._ticket_deadline=None;self._slot=None;self._submit_started=None
+        self._pipe_owner=None;self._pipe_ack=False
         super().__init__(e,scope)
         self.session_binding=digest(['nexowire.native-supervisor.session.v1',secrets.token_hex(32),
             self.scope_sha,e.device_principal,e.worker_sha256,e.descriptor_sha256,str(self.native.p.pid)])
     def _abort(self):
-        self._slot=None;self._ticket=None
+        self._slot=None;self._ticket=None;self._pipe_ack=False
         super()._abort()
     def _validate(self,q,principal):
         if q.get('action')==RESERVE:return super()._validate(q,principal)
@@ -597,7 +600,8 @@ class EffectSupervisor(Supervisor):
         must be bound and performed by the protected host; no generic callback."""
         with self.lock:
             try:
-                need(self.state=='CONSUMED' and self._slot is not None)
+                need(self.state=='CONSUMED' and self._slot is not None and
+                     (self._pipe_owner is None or self._pipe_ack))
                 expected,consumed,expires,deadline=self._slot
                 self._slot=None;self._ticket=None
                 need(raw==expected and utc()<expires and time.monotonic()<deadline)
@@ -607,6 +611,120 @@ class EffectSupervisor(Supervisor):
                 return consumed
             except BaseException:
                 self._abort();raise
+
+
+PIPE_DOMAIN='nexowire.native-supervisor.effect-pipe.v1'
+class PrivateEffectExchange:
+    """Private inherited anonymous pipes for the exact AI02 client.
+    Requests and original signed replies are canonical JSON + LF, <= MAX.
+    RESERVE -> ISSUE -> CONSUME; no public endpoint, no TAKE command.
+    After verifying the final reply, child sends one exact delivery ACK.
+    ACK is not authorization: it only unlocks the already verified private
+    slot for the same protected host's fixed product action.
+    Process/image provenance and action binding remain the host's duty.
+    """
+    def __init__(self,supervisor:EffectSupervisor,endpoint,tls,server_pin,read_fd,write_fd):
+        need(type(supervisor) is EffectSupervisor and type(read_fd) is int and
+             type(write_fd) is int and read_fd!=write_fd and
+             stat.S_ISFIFO(os.fstat(read_fd).st_mode) and stat.S_ISFIFO(os.fstat(write_fd).st_mode) and
+             not os.get_inheritable(read_fd) and not os.get_inheritable(write_fd))
+        if os.name=='nt':
+            import msvcrt
+            msvcrt.setmode(read_fd,os.O_BINARY);msvcrt.setmode(write_fd,os.O_BINARY)
+        self.supervisor=supervisor;self.endpoint=endpoint;self.tls=tls;self.server_pin=server_pin
+        self.read_fd=read_fd;self.write_fd=write_fd
+        self._lock=threading.Lock();self._stopped=threading.Event()
+        self._messages=queue.Queue(maxsize=1);self._state='IDLE';self._started=False
+        with supervisor.lock:
+            need(supervisor._pipe_owner is None and supervisor.state=='HELD')
+            supervisor._pipe_owner=self
+    def cancel(self):
+        self._stopped.set()
+        with self._lock:self._state='UNKNOWN'
+        self.supervisor.cancel()
+    def _read_frames(self):
+        buf=bytearray()
+        try:
+            while not self._stopped.is_set():
+                chunk=os.read(self.read_fd,4096)
+                if not chunk:raise CustodyDenied('PRIVATE_EFFECT_PIPE_LOST')
+                buf.extend(chunk)
+                need(len(buf)<=MAX+1 and buf.count(b'\n')<=1)
+                if b'\n' not in buf:continue
+                need(buf[-1]==10 and len(buf)>1)
+                raw=bytes(buf[:-1]);buf.clear();q=parse(raw)
+                with self._lock:
+                    need(not self._stopped.is_set())
+                    if self._state=='ACK_WAIT':
+                        need(exact(q,['domain','command','requestSha256','receiptSha256']) and
+                             q['domain']==PIPE_DOMAIN and q['command']=='ACK_CONSUMPTION' and
+                             is_digest(q['requestSha256']) and is_digest(q['receiptSha256']))
+                        self._state='ACK_IN_FLIGHT'
+                    else:
+                        need(self._state=='IDLE' and q.get('action') in (RESERVE,ISSUE_EFFECT,CONSUME_EFFECT))
+                        self._state='IN_FLIGHT'
+                    self._messages.put_nowait(raw)
+        except BaseException:self.cancel()
+    def _write_frame(self,raw):
+        # Duplicate the descriptor for the bounded writer, preventing reuse
+        # of a closed fd if the child stops reading. Host closes peer ends.
+        done=queue.Queue(maxsize=1);fd=os.dup(self.write_fd)
+        def send():
+            try:
+                data=memoryview(raw+b'\n')
+                while data:
+                    n=os.write(fd,data);need(n>0);data=data[n:]
+                done.put_nowait(True)
+            except BaseException:done.put_nowait(False)
+            finally:os.close(fd)
+        threading.Thread(target=send,daemon=True).start()
+        need(done.get(timeout=2.5) and not self._stopped.is_set())
+    def _accept_delivery(self,raw,receipt):
+        # Exact ACK, only after the original response frame was written.
+        remaining=self.supervisor._slot
+        need(remaining is not None)
+        deadline=remaining[3]
+        wait=min(2.5,deadline-time.monotonic());need(wait>0)
+        ack=parse(self._messages.get(timeout=wait))
+        need(ack=={'domain':PIPE_DOMAIN,'command':'ACK_CONSUMPTION',
+                    'requestSha256':sha(raw),'receiptSha256':sha(receipt)})
+        with self.supervisor.lock:
+            need(not self._stopped.is_set() and self.supervisor.state=='CONSUMED' and
+                 self.supervisor._slot==remaining and self.supervisor._pipe_owner is self and
+                 utc()<remaining[2] and time.monotonic()<deadline)
+            self.supervisor.native.command('CHECK')
+            need(not self._stopped.is_set() and utc()<remaining[2] and time.monotonic()<deadline)
+            self.supervisor._pipe_ack=True
+        with self._lock:
+            need(self._state=='ACK_IN_FLIGHT' and not self._stopped.is_set())
+            self._state='FINAL'
+    def serve(self):
+        """No effect execution. EOF, cancellation, malformed/replayed input
+        or undelivered receipt invalidates the slot and underlying worker.
+        A final ACK never returns a transferable permit to the child.
+        """
+        with self._lock:
+            need(not self._started and not self._stopped.is_set());self._started=True
+        threading.Thread(target=self._read_frames,daemon=True).start()
+        try:
+            while not self._stopped.is_set():
+                try:raw=self._messages.get(timeout=.1)
+                except queue.Empty:continue
+                need(not self._stopped.is_set())
+                receipt=self.supervisor.submit_exact(self.endpoint,self.tls,self.server_pin,raw)
+                final=parse(raw)['action']==CONSUME_EFFECT
+                with self._lock:
+                    need(self._state=='IN_FLIGHT' and not self._stopped.is_set())
+                    # Accept the next frame only after a signed response is
+                    # available, dispatch only after the frame was delivered.
+                    self._state='ACK_WAIT' if final else 'IDLE'
+                self._write_frame(receipt)
+                if final:
+                    self._accept_delivery(raw,receipt)
+                    self._stopped.wait()
+        except BaseException:self.cancel()
+        finally:self.cancel()
+
 
 class CustodyServer(ThreadingHTTPServer):
     daemon_threads=True

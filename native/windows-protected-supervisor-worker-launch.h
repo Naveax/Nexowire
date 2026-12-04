@@ -17,6 +17,9 @@ typedef struct NX_WORKER_LAUNCH {
   DWORD pid;
   ULONGLONG creation;
   BOOL started,unknown,signature_verified;
+  NX_INSTALLER_RELEASE_CUSTODY *installer;
+  NX_INSTALLER_ORIGINAL_INTENT installer_intent;
+  NX_ORDINARY_BINDING installer_binding;
 } NX_WORKER_LAUNCH;
 static void nx_worker_launch_close(NX_WORKER_LAUNCH *s){
   if(!s)return;
@@ -25,6 +28,7 @@ static void nx_worker_launch_close(NX_WORKER_LAUNCH *s){
   nx_v6_close_channel(&s->input);nx_v6_close_channel(&s->output);nx_v6_close_channel(&s->errors);
   if(s->parent_acl&&s->parent_acl!=INVALID_HANDLE_VALUE)CloseHandle(s->parent_acl);
   s->parent_acl=NULL;nx_v6_close_file(&s->image);s->unknown=TRUE;s->signature_verified=FALSE;
+  if(s->installer)nx_installer_release_fail(s->installer);
 }
 static BOOL nx_worker_launch_fail(NX_WORKER_LAUNCH *s){nx_worker_launch_close(s);return FALSE;}
 static void nx_worker_hex(const BYTE *b,size_t n,wchar_t *out){
@@ -62,10 +66,31 @@ static BOOL nx_worker_hold_signed_image(NX_WORKER_LAUNCH *s,const wchar_t *path,
     return nx_worker_launch_fail(s);
   s->signature_verified=TRUE;return TRUE;
 }
+/* Retain the already-held release context, not a path or review receipt.
+ * It remains owned by the installer composition; the launcher must not
+ * close or reopen its thirteen handles. No second writer fence. */
+static BOOL nx_worker_installer_live(NX_WORKER_LAUNCH *s){
+  if(!s||s->unknown)return FALSE;
+  if(!s->installer)return TRUE;
+  return nx_installer_release_live(s->installer,!active())&&
+    nx_installer_original_match(s->installer,&s->installer_intent,
+      s->installer_binding.operation_nonce,s->installer_binding.intent);
+}
+static BOOL nx_worker_attach_installer(NX_WORKER_LAUNCH *s,
+    NX_INSTALLER_RELEASE_CUSTODY *c,const NX_INSTALLER_ORIGINAL_INTENT *intent,
+    const NX_ORDINARY_BINDING *binding){
+  if(!s||s->started||s->unknown||s->installer||!c||!intent||!binding||
+     !nx_installer_release_live(c,!active())||
+     !nx_ordinary_nonzero(binding->scope)||
+     !nx_installer_original_match(c,intent,binding->operation_nonce,binding->intent))
+    return nx_worker_launch_fail(s);
+  s->installer=c;s->installer_intent=*intent;s->installer_binding=*binding;
+  return TRUE;
+}
 static BOOL nx_worker_process_live(NX_WORKER_LAUNCH *s){
   wchar_t image[PATH_CAP];DWORD length=PATH_CAP;FILETIME c={0},e={0},k={0},u={0};
   BOOL inside=FALSE;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
-  if(!s||!s->signature_verified||!s->process||!s->job||!nx_worker_image_live(s)||GetProcessId(s->process)!=s->pid||
+  if(!s||!s->signature_verified||!s->process||!s->job||!nx_worker_image_live(s)||!nx_worker_installer_live(s)||GetProcessId(s->process)!=s->pid||
      !nx_noninheritable(s->process)||!nx_noninheritable(s->job)||WaitForSingleObject(s->process,0)!=WAIT_TIMEOUT||
      !QueryFullProcessImageNameW(s->process,0,image,&length)||_wcsicmp(image,s->path)||
      !GetProcessTimes(s->process,&c,&e,&k,&u)||(((ULONGLONG)c.dwHighDateTime<<32)|c.dwLowDateTime)!=s->creation||
@@ -124,7 +149,9 @@ static BOOL nx_worker_start_ordinary(NX_WORKER_LAUNCH *s,NX_SUPERVISOR_WRITER ro
     const wchar_t *descriptor,const NX_SUPERVISOR_ENROLLED_FILE *e,const NX_ORDINARY_BINDING *b){
   if(!s||!s->signature_verified||s->started||!nx_worker_image_live(s)||!nx_supervisor_role_valid(role)||
      !nx_canonical_path(descriptor)||!nx_supervisor_enrollment_valid(e)||!b||
-     !nx_ordinary_nonzero(b->scope)||!nx_ordinary_nonzero(b->operation_nonce)||!nx_ordinary_nonzero(b->intent))return nx_worker_launch_fail(s);
+     !nx_ordinary_nonzero(b->scope)||!nx_ordinary_nonzero(b->operation_nonce)||!nx_ordinary_nonzero(b->intent)||
+     (s->installer&&(role!=NX_SUPERVISOR_MANUAL||!nx_worker_installer_live(s)||
+       memcmp(b,&s->installer_binding,sizeof(*b))||memcmp(e->registration_sha256,s->installer_intent.registration,32))))return nx_worker_launch_fail(s);
   wchar_t sha[65],fid[33],reg[65],scope[65],nonce[65],intent[65],command[PATH_CAP*3];
   nx_worker_hex(e->descriptor_sha256,32,sha);nx_worker_hex(e->id.FileId.Identifier,16,fid);
   nx_worker_hex(e->registration_sha256,32,reg);nx_worker_hex(b->scope,32,scope);
@@ -137,7 +164,7 @@ static BOOL nx_worker_start_ordinary(NX_WORKER_LAUNCH *s,NX_SUPERVISOR_WRITER ro
 static BOOL nx_worker_start_history(NX_WORKER_LAUNCH *s,NX_SUPERVISOR_WRITER role,
     const wchar_t *descriptor,const NX_SUPERVISOR_ENROLLED_FILE *e,
     const wchar_t *archive,const FILE_ID_INFO *archive_id,const NX_R6_HISTORY_BINDING *h){
-  if(!s||!s->signature_verified||s->started||!nx_worker_image_live(s)||
+  if(!s||!s->signature_verified||s->started||s->installer||!nx_worker_image_live(s)||
      !nx_supervisor_role_valid(role)||!nx_canonical_path(descriptor)||!nx_canonical_path(archive)||
      !nx_supervisor_enrollment_valid(e)||!archive_id||nx_r6_archive_same_id(&e->id,archive_id)||
      !nx_r6_history_valid(h)||memcmp(e->registration_sha256,h->registration,32))
@@ -156,5 +183,38 @@ static BOOL nx_worker_start_history(NX_WORKER_LAUNCH *s,NX_SUPERVISOR_WRITER rol
     reservation,file_id,terminal,request,principal,archive,(unsigned long long)archive_id->VolumeSerialNumber,
     archive_fid,h->outcome==1?L"NO_EFFECT":L"APPLIED")<0)return nx_worker_launch_fail(s);
   return nx_worker_start_fixed(s,command);
+}
+/* A protected host can relay a single worker observation over the actual
+ * inherited pipes. Every command and reply is bracketed by the original
+ * image/Job/installer custody checks. No public IPC or effect execution.
+ * The caller is serialized and must authenticate external receipts first.
+ */
+static BOOL nx_worker_relay_observation(NX_WORKER_LAUNCH *s,const char *command){
+  if(!s||!command||!s->started||!nx_worker_process_live(s))return nx_worker_launch_fail(s);
+  size_t n=strlen(command);
+  if(!n||n>350||strchr(command,'\n')||strchr(command,'\r')||!strcmp(command,"CLOSE"))
+    return nx_worker_launch_fail(s);
+  char frame[352],reply[64];DWORD sent=0,got=0,available=0;
+  memcpy(frame,command,n);frame[n++]='\n';
+  if(!nx_noninheritable(s->input.write_end)||!nx_noninheritable(s->output.read_end)||
+     !WriteFile(s->input.write_end,frame,(DWORD)n,&sent,NULL)||sent!=(DWORD)n)
+    return nx_worker_launch_fail(s);
+  ULONGLONG until=GetTickCount64()+2000;
+  size_t used=0;
+  while(GetTickCount64()<until&&active()){
+    if(!nx_worker_process_live(s)||!PeekNamedPipe(s->output.read_end,NULL,0,NULL,&available,NULL))
+      return nx_worker_launch_fail(s);
+    if(!available){Sleep(1);continue;}
+    if(used>=sizeof(reply)-1||!ReadFile(s->output.read_end,reply+used,1,&got,NULL)||got!=1)
+      return nx_worker_launch_fail(s);
+    if(reply[used++]=='\n'){
+      reply[used]=0;
+      if(strcmp(reply,"MATCHED_STATUS_ONLY\n")&&strcmp(reply,"MATCHED_STATUS_ONLY\r\n"))
+        return nx_worker_launch_fail(s);
+      if(!nx_worker_process_live(s))return nx_worker_launch_fail(s);
+      return TRUE;
+    }
+  }
+  return nx_worker_launch_fail(s);
 }
 #endif
