@@ -15,7 +15,7 @@ base=importlib.util.module_from_spec(spec);sys.modules[spec.name]=base;spec.load
 mod=base.mod
 class NewCases(base.Cases):
     def node_config(self,v):
-        origin=f'https://127.0.0.1:{self.provider.server_port}'
+        origin=f'https://127.0.0.1:{self.server.server_port}'
         def ep(k,path):
             return {**keypin(k),'endpoint':origin+path,'caPem':(self.p/'ca.pem').read_text(),'clientCertificatePem':(self.p/'client.pem').read_text(),'clientKeyPem':(self.p/'client.key').read_text(),'serverSpkiSha256':self.pin,'timeoutMs':2500}
         w=ep(self.witnesskey,'/v1/lifecycle/readback')
