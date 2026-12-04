@@ -17,7 +17,7 @@ import secrets
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass,replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -27,9 +27,18 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import base64
 
 PATH='/v1/supervisor/writer-custody'
+EFFECT_PATH='/v1/supervisor/effect-custody'
+EFFECT_DOMAIN='nexowire.native-supervisor.effect-custody.v1'
+ISSUE_EFFECT='ISSUE_ORDINARY_EFFECT'
+CONSUME_EFFECT='CONSUME_ORDINARY_EFFECT'
+EFFECT_STAGES=('BEFORE_JOURNAL','BEFORE_LOCAL_LOCK','AFTER_ACQUIRE','BEFORE_RESERVATION','BEFORE_PREPARE',
+    'BEFORE_COMMIT','BEFORE_CONFIRM','AFTER_CONFIRM','BEFORE_EFFECT_SIGN','AFTER_EFFECT_SIGN','AFTER_RESPONSE_SIGN','AFTER_RELEASE')
 DOMAIN='nexowire.lifecycle.ordinary-writer.provider.v1'
 RESERVE='RESERVE_ORDINARY_WRITER'
 SETTLE='SETTLE_ORDINARY_WRITER'
+HISTORICAL='SETTLE_HISTORICAL_ORDINARY_WRITER'
+HISTORY_STAGES=('BEFORE_JOURNAL','BEFORE_LOCAL_LOCK','AFTER_ACQUIRE','BEFORE_HISTORICAL_SETTLEMENT',
+    'BEFORE_PREPARE','BEFORE_COMMIT','BEFORE_CONFIRM','AFTER_CONFIRM','AFTER_RESPONSE_SIGN','AFTER_RELEASE')
 ROLES=('PRELOGIN_AGENT','SYSTEM_HUB','NATIVE_AGENT','SCHEDULER_FORWARD','SCHEDULER_RELEASE','MANUAL')
 STAGES=('BEFORE_JOURNAL','BEFORE_LOCAL_LOCK','BEFORE_RESERVATION','BEFORE_PREPARE','BEFORE_COMMIT',
         'BEFORE_CONFIRM','AFTER_CONFIRM','AFTER_RESPONSE_SIGN','AFTER_RELEASE')
@@ -75,13 +84,19 @@ class Enrollment:
     witness_spki_sha256:str
 
 class NativeWorker:
-    def __init__(self,e,scope):
+    def __init__(self,e,scope,history=None):
         need(e.worker.is_absolute() and e.descriptor.is_absolute() and e.worker.is_file() and
              e.worker.resolve()==e.worker and e.descriptor.resolve()==e.descriptor and
              sha(e.worker.read_bytes())==e.worker_sha256)
-        self.p=subprocess.Popen([str(e.worker),'--ordinary',str(ROLES.index(scope['writer'])+1),str(e.descriptor),
+        args=[str(e.worker),'--ordinary',str(ROLES.index(scope['writer'])+1),str(e.descriptor),
             e.descriptor_sha256,e.volume_serial,e.file_id,scope['registrationSha256'],digest(scope),
-            scope['operationNonce'],scope['intentSha256']],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+            scope['operationNonce'],scope['intentSha256']]
+        if history is not None:
+            q,archive=history;p=q['payload']
+            args[1]='--historical';args[7]=p['currentRegistrationSha256']
+            args.extend([p['reservationSha256'],scope['fileIdentitySha256'],p['terminalEvidenceSha256'],
+                digest(q),e.device_principal,str(archive.path),archive.volume_serial,archive.file_id,p['outcome']])
+        self.p=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,encoding='ascii',text=True,close_fds=True,bufsize=1)
         self.lines=queue.Queue(maxsize=4)
         self.reader=threading.Thread(target=self._read,daemon=True);self.reader.start()
@@ -106,12 +121,14 @@ class NativeWorker:
         if not self.p.stdout.closed:self.p.stdout.close()
 
 class Supervisor:
+    stages=STAGES
+    observer_path=PATH
     """Single enrolled session. One local trusted owner, one exact provider
     request at a time. A foreign transport principal cannot mutate state.
     Authenticated malformed, replayed or interrupted active requests poison
     the session; no reopen. A new session still requires durable admission.
     """
-    def __init__(self,e:Enrollment,scope):
+    def __init__(self,e:Enrollment,scope,history=None):
         self.e=e
         need(exact(scope,SCOPE_FIELDS) and scope['writer'] in ROLES)
         stable=parse(e.stable_scope_bytes)
@@ -124,7 +141,7 @@ class Supervisor:
         need(isinstance(self.witness,Ed25519PublicKey) and
              sha(self.witness.public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo))==e.witness_spki_sha256)
         self.scope=parse(canonical(scope));self.scope_sha=digest(self.scope);self.lock=threading.RLock()
-        self.native=NativeWorker(e,self.scope)
+        self.native=NativeWorker(e,self.scope,history)
         self.state='HELD';self.active=None;self.stage=0;self.binding=None;self.rpc_ended=False
         self.sent_nonces=set();self.expected=None
     def _abort(self):
@@ -149,6 +166,20 @@ class Supervisor:
         need(canonical(p['scope'])==canonical(self.scope))
         if q['action']==SETTLE:
             need(p['reservationSha256']==self.scope_sha and p['outcome'] in ('APPLIED','NO_EFFECT') and is_digest(p['terminalEvidenceSha256']))
+    def _expected_state(self,q):return 'HELD' if q['action']==RESERVE else 'PENDING'
+    def _begin(self,q,request_sha,principal):
+        p=q['payload'];suffix='' if q['action']==RESERVE else ' '+p['outcome']+' '+p['terminalEvidenceSha256']
+        self.native.command('BEGIN '+request_sha+' '+principal+suffix)
+    def _result(self,q,result):
+        wanted='PENDING' if q['action']==RESERVE else 'SETTLED'
+        need(result=={'status':wanted,'reservationSha256':self.scope_sha,'effectAuthorized':False})
+        return wanted
+    def _stage_rpc(self,request_sha,principal):
+        self.native.command('STAGE '+str(self.stage)+' '+request_sha+' '+principal)
+    def _end_rpc(self,request_sha,principal):
+        self.native.command('END '+request_sha+' '+principal)
+    def _observed_rpc(self,q,expires):
+        self.native.command('OBSERVED')
     def observe(self,message,peer):
         # Authenticate before touching the session, including on errors.
         need(peer==self.e.observer_principal)
@@ -161,20 +192,19 @@ class Supervisor:
                 request_sha=digest(q)
                 if cmd=='BEGIN':
                     need(stage is None and self.active is None and not self.rpc_ended and q['nonce'] not in self.sent_nonces and self.expected==canonical(q))
-                    need(self.state==('HELD' if q['action']==RESERVE else 'PENDING'))
-                    p=q['payload'];suffix='' if q['action']==RESERVE else ' '+p['outcome']+' '+p['terminalEvidenceSha256']
-                    self.native.command('BEGIN '+request_sha+' '+principal+suffix)
+                    need(self.state==self._expected_state(q))
+                    self._begin(q,request_sha,principal)
                     self.sent_nonces.add(q['nonce']);self.active=canonical(q);self.stage=0
                     self.binding=digest(['nexowire.native-supervisor.custody.v1',request_sha,principal,
                         self.scope['fileIdentitySha256'],str(self.native.p.pid),self.e.worker_sha256,self.e.descriptor_sha256])
                 else:
                     need(self.active==canonical(q) and not self.rpc_ended and self.binding is not None)
                     if cmd=='STAGE':
-                        need(type(stage) is str and self.stage<len(STAGES) and stage==STAGES[self.stage])
-                        self.native.command('STAGE '+str(self.stage)+' '+request_sha+' '+principal);self.stage+=1
+                        need(type(stage) is str and self.stage<len(self.stages) and stage==self.stages[self.stage])
+                        self._stage_rpc(request_sha,principal);self.stage+=1
                     elif cmd=='END':
-                        need(stage is None and self.stage==len(STAGES))
-                        self.native.command('END '+request_sha+' '+principal);self.rpc_ended=True
+                        need(stage is None and self.stage==len(self.stages))
+                        self._end_rpc(request_sha,principal);self.rpc_ended=True
                     else:need(False)
                 return {'binding':self.binding,'fileIdentitySha256':self.scope['fileIdentitySha256'],
                         'requestSha256':request_sha,'principal':principal,'command':cmd,'stage':stage,'effectAuthorized':False}
@@ -205,7 +235,7 @@ class Supervisor:
             with self.lock:
                 self._validate(q,self.e.device_principal)
                 need(self.expected is None and self.active is None and not self.rpc_ended and
-                     q['nonce'] not in self.sent_nonces and self.state==('HELD' if q['action']==RESERVE else 'PENDING'))
+                     q['nonce'] not in self.sent_nonces and self.state==self._expected_state(q))
                 self.expected=raw
         except BaseException:
             self.cancel();raise
@@ -236,9 +266,8 @@ class Supervisor:
                 need(all(v[k]==q[k] for k in ('domain','action','authorityId','storeId','nonce')) and v['requestSha256']==digest(q))
                 issued,expires=v['issuedMs'],v['expiresMs']
                 need(type(issued) is int and type(expires) is int and issued<=utc()<expires and 0<expires-issued<=2000)
-                wanted='PENDING' if q['action']==RESERVE else 'SETTLED'
-                need(v['result']=={'status':wanted,'reservationSha256':self.scope_sha,'effectAuthorized':False})
-                self.native.command('OBSERVED')
+                wanted=self._result(q,v['result'])
+                self._observed_rpc(q,expires)
                 need(utc()<expires)
                 self.state=wanted;self.active=None;self.binding=None;self.rpc_ended=False;self.expected=None
                 return v['result'].copy()
@@ -253,6 +282,331 @@ class Supervisor:
                 need(self.native.p.wait(timeout=3)==0)
             finally:
                 self.native.abort();self.state='CLOSED'
+
+@dataclass(frozen=True)
+class ArchiveEnrollment:
+    path:Path
+    volume_serial:str
+    file_id:str
+    terminal_sha256:str
+    current_registration_sha256:str
+    effect_state:str|None=None
+    effect_consumption_sha256:str|None=None
+
+class HistoricalSupervisor(Supervisor):
+    """Exact original scope and independently enrolled archive plus CURRENT
+    registration. No issuance, old operation replay or inferred outcome.
+    Only protected composition may supply these enrollment inputs.
+    """
+    stages=HISTORY_STAGES
+    def __init__(self,e,raw,archive:ArchiveEnrollment):
+        q=parse(raw);scope=q['payload']['scope']
+        self.history_request=raw;self.archive=archive
+        need(archive.path.is_absolute() and archive.path.resolve()==archive.path and
+             re.fullmatch('[0-9a-f]{16}',archive.volume_serial) and re.fullmatch('[0-9a-f]{32}',archive.file_id) and
+             is_digest(archive.terminal_sha256) and is_digest(archive.current_registration_sha256))
+        # Original stable enrollment remains immutable. R8-derived current
+        # registration is separate and must originate from authenticated registry.
+        self.e=e;self.scope=scope;self.scope_sha=digest(scope)
+        self._validate(q,e.device_principal)
+        super().__init__(e,scope,(q,archive))
+    @classmethod
+    def from_r8(cls,e,raw,archive,cfg,tls,record_raw,enrollment_raw=None,enrollment_record_raw=None):
+        q=parse(raw)
+        current=parse(read_recovery_registration(cfg,tls,q['payload']['scope'],record_raw,e.device_principal,
+                                               enrollment_raw,enrollment_record_raw))
+        need(current['registrationSha256']==q['payload']['currentRegistrationSha256'])
+        return cls(e,raw,replace(archive,current_registration_sha256=current['registrationSha256']))
+    def _validate(self,q,principal):
+        need(principal==self.e.device_principal and canonical(q)==self.history_request and
+             exact(q,'domain action authorityId storeId nonce payload'.split()) and q['domain']==DOMAIN and
+             q['action']==HISTORICAL and is_digest(q['nonce']) and
+             all(q[k]==self.scope[k] for k in ('authorityId','storeId')))
+        p=q['payload']
+        need(exact(p,'scope reservationSha256 outcome terminalEvidenceSha256 currentRegistrationSha256 operatorEvidence'.split()) and
+             canonical(p['scope'])==canonical(self.scope) and p['reservationSha256']==self.scope_sha and
+             p['outcome'] in ('APPLIED','NO_EFFECT') and p['terminalEvidenceSha256']==self.archive.terminal_sha256 and
+             p['currentRegistrationSha256']==self.archive.current_registration_sha256 and
+             32<=len(unb64(p['operatorEvidence']))<=8192)
+    def _expected_state(self,q):return 'HELD'
+    def _begin(self,q,request_sha,principal):
+        self.native.command('CHECK') # native history context already bound to exact request
+    def _result(self,q,result):
+        p=q['payload'];fields='originalScope status reservationSha256 outcome terminalEvidenceSha256 currentRegistrationSha256 checkpoint effectAuthorized'.split()
+        if self.archive.effect_state is not None:
+            fields+=['effectState','effectConsumptionSha256']
+            need(self.archive.effect_state in ('RESERVED','ISSUED','CONSUMED') and
+                 result.get('effectState')==self.archive.effect_state and
+                 result.get('effectConsumptionSha256')==self.archive.effect_consumption_sha256 and
+                 (is_digest(self.archive.effect_consumption_sha256) if self.archive.effect_state=='CONSUMED' else
+                  self.archive.effect_consumption_sha256 is None) and
+                 (p['outcome']!='APPLIED' or self.archive.effect_state=='CONSUMED'))
+        need(exact(result,fields))
+        need(result['originalScope']==self.scope and result['status']=='SETTLED' and result['effectAuthorized'] is False and
+             all(result[k]==p[k] for k in ('reservationSha256','outcome','terminalEvidenceSha256','currentRegistrationSha256')))
+        cp=result['checkpoint'];need(exact(cp,['sequence','hash']) and type(cp['sequence']) is str and
+             re.fullmatch(r'0|[1-9][0-9]*',cp['sequence']) and is_digest(cp['hash']))
+        return 'SETTLED'
+    def submit(self,*args,**kwargs):
+        raise CustodyDenied('HISTORICAL_EXACT_REQUEST_REQUIRED')
+
+
+REBOOT_ADMIN_DOMAIN='nexowire.owner-directory.device-set.v1'
+REBOOT_RECORD_DOMAIN='nexowire.owner-directory.reboot-recovery.v1'
+ENROLLMENT_DOMAIN='nexowire.owner-directory.recovery-enrollment.v1'
+REGISTRATION_FIELDS=frozenset('authorityId storeId ownerAccountId ownerEpoch directoryHead directoryId directoryGeneration restoreEpoch registrationSha256 deviceId installationLineageId resourceId bootId sessionEpoch generation installationId enrollmentId grantOwnerId deviceEpoch'.split())
+RECORD_FIELDS=frozenset('domain tenantId authorityId storeId deviceSetSha256 baseRuntimeRegistrationSha256 previousRecoverySha256 reservationSha256 operationNonce originalScopeSha256 runtimeRegistration issuedMs expiresMs'.split())
+RECOVERY_CHANGING={'bootId','sessionEpoch','deviceEpoch','generation','registrationSha256'}
+
+@dataclass(frozen=True)
+class SignerPin:
+    pem:bytes
+    spki_sha256:str
+    def key(self):
+        k=serialization.load_pem_public_key(self.pem)
+        need(isinstance(k,Ed25519PublicKey) and is_digest(self.spki_sha256) and
+             sha(k.public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo))==self.spki_sha256)
+        return k
+
+def signed_value(raw,pin,domain=None):
+    env=parse(raw);need(exact(env,['payload','signature']))
+    body=unb64(env['payload']);sig=unb64(env['signature']);need(len(sig)==64)
+    pin.key().verify(sig,body if domain is None else domain.encode('ascii')+b'\0'+body)
+    return parse(body)
+
+@dataclass(frozen=True)
+class RecoveryRegistryEnrollment:
+    """Independent local configuration, not supplied by a product writer.
+    The existing AI02 admin client performs registrations. This connector
+    reads only the exact committed R8 record from the original directory.
+    """
+    base_registration:bytes
+    device_set_sha256:str
+    base_principals:tuple[str,...]
+    operator:SignerPin
+    directory:SignerPin
+    enrollment:SignerPin|None
+    admin_certificate_sha256:str
+    server_spki_sha256:str
+    endpoint:str
+
+def read_recovery_registration(cfg:RecoveryRegistryEnrollment,tls,scope,record_raw,device_principal,
+                               enrollment_raw=None,enrollment_record_raw=None):
+    """Recovery-only status binding for native historical custody.
+    An independently signed operator record is insufficient without a fresh,
+    exact directory readback. Certificate replacement additionally requires
+    its original independent enrollment proof. The readback is not consent,
+    permanent fence, terminal evidence, or a mutation grant.
+    """
+    base=parse(cfg.base_registration);need(exact(base,REGISTRATION_FIELDS))
+    need(exact(scope,SCOPE_FIELDS) and all(scope[k]==base[k] for k in REGISTRATION_FIELDS if k in scope))
+    need(is_digest(cfg.device_set_sha256) and is_digest(device_principal) and is_digest(cfg.admin_certificate_sha256) and
+         cfg.admin_certificate_sha256!=device_principal and cfg.base_principals and
+         len(set(cfg.base_principals))==len(cfg.base_principals) and
+         all(is_digest(x) and x!=cfg.admin_certificate_sha256 for x in cfg.base_principals))
+    pins=[cfg.operator.spki_sha256,cfg.directory.spki_sha256,cfg.server_spki_sha256]
+    if cfg.enrollment is not None:pins.append(cfg.enrollment.spki_sha256)
+    need(all(is_digest(x) for x in pins) and len(set(pins))==len(pins))
+    original=digest(scope)
+    def record(raw):
+        v=signed_value(raw,cfg.operator,REBOOT_RECORD_DOMAIN)
+        need(exact(v,RECORD_FIELDS|({'recoveryPrincipalSha256','promotionRootSha256'}&set(v))) and
+             v['domain']==REBOOT_RECORD_DOMAIN and v['deviceSetSha256']==cfg.device_set_sha256 and
+             v['baseRuntimeRegistrationSha256']==digest(base) and
+             v['reservationSha256']==v['originalScopeSha256']==original and v['operationNonce']==scope['operationNonce'] and
+             all(v[k]==scope[k] for k in ('tenantId','authorityId','storeId')))
+        need(all(is_digest(v[k]) for k in ('recoveryPrincipalSha256','promotionRootSha256') if k in v) and
+             type(v['previousRecoverySha256']) is str and HEX.fullmatch(v['previousRecoverySha256']))
+        rr=v['runtimeRegistration']
+        need(exact(rr,REGISTRATION_FIELDS-{'registrationSha256'}) and
+             all(rr[k]==base[k] for k in rr if k not in RECOVERY_CHANGING) and
+             all(rr[k]!=base[k] for k in ('bootId','sessionEpoch','deviceEpoch')) and
+             type(rr['generation']) is str and re.fullmatch('[1-9][0-9]*',rr['generation']) and
+             int(rr['generation'])>int(base['generation']))
+        issued,expires=v['issuedMs'],v['expiresMs']
+        need(type(issued) is int and type(expires) is int and issued<=utc() and 0<expires-issued<=30000)
+        return v,{**rr,'registrationSha256':digest(v)}
+    v,current=record(record_raw)
+    if 'recoveryPrincipalSha256' not in v:
+        need(device_principal in cfg.base_principals and enrollment_raw is None and enrollment_record_raw is None)
+    else:
+        need(cfg.enrollment is not None and device_principal==v['recoveryPrincipalSha256'] and
+             device_principal not in cfg.base_principals and enrollment_raw is not None)
+        ev=signed_value(enrollment_raw,cfg.enrollment,ENROLLMENT_DOMAIN)
+        source,source_rr=record(enrollment_record_raw if enrollment_record_raw is not None else record_raw)
+        need(source.get('recoveryPrincipalSha256')==device_principal and
+             int(source_rr['generation'])<=int(current['generation']))
+        expected={'domain':ENROLLMENT_DOMAIN,'decision':'RECOVERY_CERTIFICATE_REPLACEMENT_ONLY',
+             'tenantId':scope['tenantId'],'authorityId':scope['authorityId'],'storeId':scope['storeId'],
+             'deviceId':scope['deviceId'],'installationLineageId':scope['installationLineageId'],
+             'reservationSha256':original,'originalScopeSha256':original,'fileIdentitySha256':scope['fileIdentitySha256'],
+             'recordSha256':digest(source),'newPrincipalSha256':device_principal,'oldPrincipalsRevoked':True,'possessionVerified':True}
+        need(exact(ev,set(expected)|{'nonce','previousPrincipals','issuedMs','expiresMs'}) and
+             all(ev[k]==z for k,z in expected.items()) and is_digest(ev['nonce']))
+        old=ev['previousPrincipals'];i,e=ev['issuedMs'],ev['expiresMs']
+        need(type(old) is list and old and len(set(old))==len(old) and all(is_digest(x) and x!=device_principal and
+             x!=cfg.admin_certificate_sha256 for x in old) and type(i) is int and type(e) is int and
+             i<=utc() and 0<e-i<=5000 and i<=source['expiresMs'])
+    # Never use the recovery record for an ordinary reservation or promotion.
+    u=urlsplit(cfg.endpoint)
+    need(u.scheme=='https' and u.hostname and u.port and u.path=='/v1/directory/devices' and not(u.username or u.password or u.query or u.fragment))
+    need(tls.verify_mode==ssl.CERT_REQUIRED and tls.check_hostname and tls.minimum_version==ssl.TLSVersion.TLSv1_3 and
+         tls.maximum_version==ssl.TLSVersion.TLSv1_3)
+    q={'domain':REBOOT_ADMIN_DOMAIN,'action':'READ_REBOOT_RECOVERY','authorityId':scope['authorityId'],
+       'storeId':scope['storeId'],'nonce':secrets.token_hex(32),'deviceId':scope['deviceId'],'reservationSha256':original}
+    raw=canonical(q);started=time.monotonic()
+    with contextlib.closing(http.client.HTTPSConnection(u.hostname,u.port,context=tls,timeout=2.5)) as con:
+        con.connect();need(con.sock.version()=='TLSv1.3' and spki(con.sock.getpeercert(binary_form=True))==cfg.server_spki_sha256)
+        con.request('POST',u.path,body=raw,headers={'Content-Type':'application/json','Connection':'close'})
+        res=con.getresponse();need(res.status==200 and res.getheader('Content-Type')=='application/json' and
+             not res.getheader('Transfer-Encoding') and not res.getheader('Content-Encoding'))
+        n=int(res.getheader('Content-Length'));need(0<n<=MAX);body=res.read(MAX+1);need(len(body)==n)
+    reply=signed_value(body,cfg.directory)
+    need(exact(reply,'domain action authorityId storeId nonce requestSha256 issuedMs expiresMs result'.split()) and
+         all(reply[k]==q[k] for k in ('domain','action','authorityId','storeId','nonce')) and
+         reply['requestSha256']==sha(raw))
+    i,e=reply['issuedMs'],reply['expiresMs']
+    need(type(i) is int and type(e) is int and i<=utc()<e and 0<e-i<=2000 and time.monotonic()-started<2.5)
+    need(reply['result']=={'currentRegistration':current,'registrationSha256':current['registrationSha256'],
+         'reservationSha256':original,'authorityGranted':False,'effectAuthorized':False,'settlementAuthorized':False})
+    return canonical(current)
+
+
+class EffectSupervisor(Supervisor):
+    """R9 observer and private verified response slot. Not a product effect hook.
+
+    One live native session owns reserve/issue/consume. Both signed envelopes
+    are verified here before the native response slot can be taken once.
+    No effect executor, caller-supplied grant, persistent permit, or replay.
+    Only an independently protected composition may instantiate this class.
+    """
+    observer_path=EFFECT_PATH
+    def __init__(self,e,scope,consent:SignerPin,signer:SignerPin):
+        need(len({consent.spki_sha256,signer.spki_sha256,e.witness_spki_sha256})==3)
+        consent.key();signer.key()
+        self.consent=consent;self.signer=signer
+        self._observer_nonces=set();self._common=None;self._ticket=None;self._ticket_value=None
+        self._ticket_deadline=None;self._slot=None;self._submit_started=None
+        super().__init__(e,scope)
+        self.session_binding=digest(['nexowire.native-supervisor.session.v1',secrets.token_hex(32),
+            self.scope_sha,e.device_principal,e.worker_sha256,e.descriptor_sha256,str(self.native.p.pid)])
+    def _abort(self):
+        self._slot=None;self._ticket=None
+        super()._abort()
+    def _validate(self,q,principal):
+        if q.get('action')==RESERVE:return super()._validate(q,principal)
+        need(exact(q,'domain action authorityId storeId nonce payload'.split()) and
+             principal==self.e.device_principal and q['domain']==DOMAIN and
+             q['action'] in (ISSUE_EFFECT,CONSUME_EFFECT) and is_digest(q['nonce']) and
+             all(q[k]==self.scope[k] for k in ('authorityId','storeId')))
+        p=q['payload'];issuing=q['action']==ISSUE_EFFECT
+        need(exact(p,['scope','reservationSha256','operatorEvidence']+([] if issuing else ['ticket'])) and
+             canonical(p['scope'])==canonical(self.scope) and p['reservationSha256']==self.scope_sha and
+             32<=len(unb64(p['operatorEvidence']))<=8192)
+        if not issuing:
+            need(self._ticket is not None and canonical(p['ticket'])==self._ticket and
+                 utc()<self._ticket_value['expiresMs'] and time.monotonic()<self._ticket_deadline)
+    def _expected_state(self,q):
+        return {RESERVE:'HELD',ISSUE_EFFECT:'PENDING',CONSUME_EFFECT:'ISSUED'}[q['action']]
+    def _begin(self,q,request_sha,principal):
+        self.stages=STAGES if q['action']==RESERVE else EFFECT_STAGES
+        if q['action']==RESERVE:return super()._begin(q,request_sha,principal)
+        self.native.command('EFFECT_BEGIN '+('ISSUE' if q['action']==ISSUE_EFFECT else 'CONSUME')+' '+request_sha+' '+principal)
+    def _stage_rpc(self,request_sha,principal):
+        if self.stages==STAGES:return super()._stage_rpc(request_sha,principal)
+        self.native.command('EFFECT_STAGE '+str(self.stage)+' '+request_sha+' '+principal)
+    def _end_rpc(self,request_sha,principal):
+        if self.stages==STAGES:return super()._end_rpc(request_sha,principal)
+        self.native.command('EFFECT_END '+request_sha+' '+principal)
+    def observe(self,message,peer):
+        need(peer==self.e.observer_principal)
+        with self.lock:
+            try:
+                need(exact(message,'domain command request principal stage observerNonce'.split()) and
+                     message['domain']==EFFECT_DOMAIN and is_digest(message['observerNonce']) and
+                     message['observerNonce'] not in self._observer_nonces and len(self._observer_nonces)<40)
+                self._observer_nonces.add(message['observerNonce'])
+                result=super().observe({k:message[k] for k in ('command','request','principal','stage')},peer)
+                return {**result,'domain':EFFECT_DOMAIN,'observerNonce':message['observerNonce'],
+                        'sessionBinding':self.session_binding}
+            except BaseException:
+                if self.state!='UNKNOWN':self._abort()
+                raise
+    def submit_exact(self,endpoint,tls,server_pin,raw):
+        with self.lock:
+            need(self._submit_started is None and server_pin not in
+                 (self.signer.spki_sha256,self.consent.spki_sha256,self.e.witness_spki_sha256))
+            self._submit_started=time.monotonic()
+        try:return super().submit_exact(endpoint,tls,server_pin,raw)
+        finally:
+            with self.lock:self._submit_started=None
+    def _result(self,q,result):
+        if q['action']==RESERVE:
+            wanted=super()._result(q,result)
+            need(result['effectAuthorized'] is False)
+            self._common={'scopeSha256':self.scope_sha,'reservationSha256':self.scope_sha,
+                'operationNonce':self.scope['operationNonce'],'intentSha256':self.scope['intentSha256'],
+                'principal':self.e.device_principal,'fileIdentitySha256':self.scope['fileIdentitySha256'],
+                'registrationSha256':self.scope['registrationSha256'],'sessionBinding':self.session_binding,
+                'reservationBinding':self.binding,'reservationNonce':q['nonce'],
+                'consentSpkiSha256':self.consent.spki_sha256,'signerSpkiSha256':self.signer.spki_sha256}
+            return wanted
+        issuing=q['action']==ISSUE_EFFECT;key='ticket' if issuing else 'grant'
+        need(exact(result,['status','reservationSha256','effectAuthorized',key]) and
+             result['status']==('ISSUED_INTENT_ONLY' if issuing else 'CONSUMED_ONCE_UNKNOWN') and
+             result['reservationSha256']==self.scope_sha and result['effectAuthorized'] is (not issuing))
+        v=signed_value(canonical(result[key]),self.signer);common=self._common
+        need(common is not None and all(v.get(k)==z for k,z in common.items()))
+        i,e=v['issuedMs'],v['expiresMs'];now=utc();mono=time.monotonic()
+        need(type(i) is int and type(e) is int and i<=now<e and 0<e-i<=2000 and
+             self._submit_started is not None and mono-self._submit_started<2.2 and is_digest(v.get('consentSha256')))
+        if issuing:
+            need(exact(v,set(common)|{'domain','issuanceNonce','consentSha256','issuedMs','expiresMs'}) and
+                 v['domain']=='nexowire.provider.ordinary-effect-ticket.v1' and v['issuanceNonce']==q['nonce'])
+            self._ticket=canonical(result[key]);self._ticket_value=v
+            self._ticket_deadline=mono+(e-now)/1000
+            return 'ISSUED'
+        t=self._ticket_value;cp=v.get('checkpoint')
+        need(exact(v,set(common)|set('domain liveBinding ticketSha256 consumptionSha256 consumptionNonce requestSha256 consentSha256 checkpoint issuedMs expiresMs'.split())) and
+             v['domain']=='nexowire.provider.ordinary-effect-consumed.v1' and
+             v['liveBinding']==self.binding and v['ticketSha256']==digest(t) and
+             v['consumptionNonce']==q['nonce'] and v['requestSha256']==digest(q) and
+             e<=t['expiresMs'] and mono<self._ticket_deadline and
+             exact(cp,['sequence','hash']) and type(cp['sequence']) is str and
+             re.fullmatch(r'0|[1-9][0-9]*',cp['sequence']) and is_digest(cp['hash']))
+        record={k:common[k] for k in ('principal','sessionBinding','reservationBinding','reservationNonce',
+            'consentSpkiSha256','signerSpkiSha256')}
+        record.update(state='CONSUMED',ticketSha256=digest(t),issuanceNonce=t['issuanceNonce'],
+            issuanceConsentSha256=t['consentSha256'],expiresMs=t['expiresMs'],consumptionNonce=q['nonce'],
+            consumptionConsentSha256=v['consentSha256'],consumptionBinding=self.binding)
+        need(v['consumptionSha256']==digest(record))
+        self._slot=(canonical(q),v['consumptionSha256'],e,min(self._ticket_deadline,mono+(e-now)/1000))
+        return 'CONSUMED'
+    def _observed_rpc(self,q,expires):
+        if q['action']==RESERVE:return super()._observed_rpc(q,expires)
+        self.native.command('EFFECT_OBSERVED '+digest(q)+' '+self.e.device_principal)
+        if q['action']==CONSUME_EFFECT:
+            raw,consumed,e,deadline=self._slot
+            now=utc();mono=time.monotonic();need(now<min(e,expires) and mono<deadline)
+            self._slot=(raw,consumed,min(e,expires),min(deadline,mono+(expires-now)/1000))
+        else:
+            now=utc();mono=time.monotonic();need(now<min(expires,self._ticket_value['expiresMs']) and mono<self._ticket_deadline)
+            self._ticket_deadline=min(self._ticket_deadline,mono+(expires-now)/1000)
+    def _take_verified_consumption(self,raw):
+        """Private live slot, not an exported permit. Product-specific action
+        must be bound and performed by the protected host; no generic callback."""
+        with self.lock:
+            try:
+                need(self.state=='CONSUMED' and self._slot is not None)
+                expected,consumed,expires,deadline=self._slot
+                self._slot=None;self._ticket=None
+                need(raw==expected and utc()<expires and time.monotonic()<deadline)
+                self.native.command('EFFECT_TAKE '+sha(raw)+' '+self.e.device_principal)
+                need(utc()<expires and time.monotonic()<deadline)
+                self.state='CONSUMED_TAKEN'
+                return consumed
+            except BaseException:
+                self._abort();raise
 
 class CustodyServer(ThreadingHTTPServer):
     daemon_threads=True
@@ -277,7 +631,7 @@ class CustodyHandler(BaseHTTPRequestHandler):
             need(self.connection.version()=='TLSv1.3')
             peer=sha(self.connection.getpeercert(binary_form=True))
             need(peer==self.server.supervisor.e.observer_principal)
-            need(self.path==PATH and self.headers.get('Content-Type')=='application/json' and
+            need(self.path==self.server.supervisor.observer_path and self.headers.get('Content-Type')=='application/json' and
                  not self.headers.get('Transfer-Encoding') and not self.headers.get('Content-Encoding') and
                  len(self.headers.get_all('Content-Length',[]))==1)
             length=int(self.headers['Content-Length']);need(0<length<=MAX)
@@ -322,13 +676,24 @@ class RemoteWriterBoundary:
         return v['binding']
     @contextlib.contextmanager
     def writer_boundary(self,q,principal):
+        need(q['action'] in (RESERVE,SETTLE))
+        with self._boundary(q,principal) as guard:yield guard
+    @contextlib.contextmanager
+    def historical_writer_boundary(self,q,principal):
+        need(q['action']==HISTORICAL)
+        with self._boundary(q,principal) as guard:yield guard
+    @contextlib.contextmanager
+    def _boundary(self,q,principal):
+        historical=q['action']==HISTORICAL
+        stages=HISTORY_STAGES if historical else STAGES
         raw=canonical(q);binding=self._call(q,principal,'BEGIN',None);owner=self
         class Guard:
             file_identity_sha256=owner.file_identity
+            current_registration_sha256=q['payload'].get('currentRegistrationSha256') if historical else None
             def __init__(self):self.binding=binding;self.stage=0
             def assert_held(self,stage,request):
-                need(canonical(request)==raw and self.stage<len(STAGES) and stage==STAGES[self.stage])
+                need(canonical(request)==raw and self.stage<len(stages) and stage==stages[self.stage])
                 need(owner._call(request,principal,'STAGE',stage)==binding);self.stage+=1
         guard=Guard()
         yield guard
-        need(guard.stage==len(STAGES) and self._call(q,principal,'END',None)==binding)
+        need(guard.stage==len(stages) and self._call(q,principal,'END',None)==binding)

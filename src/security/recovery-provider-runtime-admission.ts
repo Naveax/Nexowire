@@ -52,7 +52,7 @@ export interface RecoveryRuntimeProviderConfig {
   ack:RecoveryProviderEndpoint;
   ackRegistration:Readonly<{serviceIdentity:string;registrationReceiptSha256:string;custodyReceiptSha256:string}>;
   // Explicit independently enrolled configuration; never inferred from owner/device IDs.
-  durableOperations?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:RecoveryProviderEndpoint;issuance:RecoveryProviderEndpoint;supervisorStatusPipe?:ProtectedSupervisorStatusPipe}>;
+  durableOperations?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:RecoveryProviderEndpoint;issuance:RecoveryProviderEndpoint;supervisorStatusPipe?:ProtectedSupervisorStatusPipe;historicalSupervisorStatusPipe?:ProtectedSupervisorStatusPipe;ordinaryEffect?:Readonly<{consentKey:PublicSigner;signerKey:PublicSigner}>}>;
 }
 function publicKey(p:PublicSigner):KeyObject{
   if(!p||!hex(p.spkiSha256)||typeof p.publicKeyPem!=='string'||!/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/.test(p.publicKeyPem))return deny('PUBLIC_PIN_DENIED');
@@ -68,8 +68,8 @@ function verifiedEnvelope(raw:unknown,key:KeyObject){
 }
 
 /** Private inherited process streams supplied only by the protected
- * composition. This is a bounded status transport, NOT process attestation,
- * effect admission, or a public IPC listener. The parent owns the exact
+ * composition. This is a bounded exact RPC transport, NOT process attestation,
+ * an effect executor, or a public IPC listener. The parent owns the exact
  * enrolled supervisor, device TLS principal and fixed provider endpoint. */
 export class ProtectedSupervisorStatusPipe{
   #used=false;#failed=false;
@@ -85,7 +85,7 @@ export class ProtectedSupervisorStatusPipe{
     signal?.throwIfAborted();
     const q=object(parse(raw.toString('utf8')));
     if(!raw.equals(Buffer.from(json(q)))||q.domain!=='nexowire.lifecycle.ordinary-writer.provider.v1'||
-      !['RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER'].includes(String(q.action)))return deny('SUPERVISOR_PIPE_DENIED');
+      !['RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER','ISSUE_ORDINARY_EFFECT','CONSUME_ORDINARY_EFFECT','SETTLE_HISTORICAL_ORDINARY_WRITER'].includes(String(q.action)))return deny('SUPERVISOR_PIPE_DENIED');
     fields(q,['domain','action','authorityId','storeId','nonce','payload']);
     this.#used=true;
     try{return await new Promise<Buffer>((resolve,reject)=>{
@@ -152,7 +152,7 @@ function channel(config:RecoveryProviderEndpoint,path:string,domain:string,r:Pic
     if(p.domain!==domain||p.action!==action||p.authorityId!==r.authorityId||p.storeId!==r.storeId||p.nonce!==req.nonce||p.requestSha256!==sha(raw)||late())deny('BINDING_DENIED');
     const time=clock.checked(clockStart);const expiresMs=validateRecoveryRuntimeFreshness(p,time.now,undefined,time.expiryNow);
     const assertFresh=()=>{try{signal?.throwIfAborted();if(late())deny('LATE');const current=clock.checked(clockStart);validateRecoveryRuntimeFreshness(p,current.now,undefined,current.expiryNow);}catch(e){supervisor?.invalidate();throw e;}};
-    return {value:object(p.result),expiresMs,receipt,assertFresh};
+    return {value:object(p.result),expiresMs,receipt,assertFresh,requestNonce:req.nonce,requestSha256:sha(raw)};
     }catch(e){supervisor?.invalidate();throw e;}
   };
 }
@@ -179,7 +179,9 @@ export class ProtectedRecoveryRuntimeAdmission {
   readonly #writerKeys:Readonly<Record<Writer,KeyObject>>;
   readonly #directoryKey:KeyObject;
   readonly #ackPublic:PublicSigner;
-  readonly #durable?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:ReturnType<typeof channel>;issuance:ReturnType<typeof channel>}>;
+  readonly #durable?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:ReturnType<typeof channel>;history:ReturnType<typeof channel>;status:ReturnType<typeof channel>;issuance:ReturnType<typeof channel>}>;
+  readonly #effect?:Readonly<{pipe:ProtectedSupervisorStatusPipe;signer:KeyObject;signerPin:string;consentPin:string;principal:string}>;
+  #effectAttempted=false;
   constructor(c:RecoveryRuntimeProviderConfig){
     this.#clock=resolveRecoveryRuntimeClock(c.preciseClock,c.sharedClock);
     const r=Object.freeze({...c.registration}),e=c.evidence,ack=Object.freeze({...c.ackRegistration});
@@ -197,10 +199,20 @@ export class ProtectedRecoveryRuntimeAdmission {
     this.#ackPublic=Object.freeze({publicKeyPem:c.ack.publicKeyPem,spkiSha256:c.ack.spkiSha256});
     if(c.durableOperations!==undefined){
       const d=c.durableOperations;
-      if((d.supervisorStatusPipe!==undefined&&!(d.supervisorStatusPipe instanceof ProtectedSupervisorStatusPipe))||!uuid(d.tenantId)||!hex(d.fileIdentitySha256)||d.fileIdentitySha256==='0'.repeat(64)||
+      if((d.supervisorStatusPipe!==undefined&&!(d.supervisorStatusPipe instanceof ProtectedSupervisorStatusPipe))||(d.historicalSupervisorStatusPipe!==undefined&&!(d.historicalSupervisorStatusPipe instanceof ProtectedSupervisorStatusPipe))||(d.supervisorStatusPipe!==undefined&&d.supervisorStatusPipe===d.historicalSupervisorStatusPipe)||!uuid(d.tenantId)||!hex(d.fileIdentitySha256)||d.fileIdentitySha256==='0'.repeat(64)||
         [d.writer,d.issuance].some(x=>x.spkiSha256!==e.restoreWitnessSpkiSha256||pins.includes(x.serverSpkiSha256)))deny('DURABLE_CONFIG_DENIED');
+      if(d.ordinaryEffect!==undefined){
+        const f=d.ordinaryEffect,pipe=d.supervisorStatusPipe,consent=publicKey(f.consentKey),signer=publicKey(f.signerKey);
+        const forbidden=[...pins,...[c.directory,c.ack,d.writer,d.issuance,...writers.map(w=>c.participants[w])].map(x=>x.serverSpkiSha256)];
+        const principal=sha(new X509Certificate(d.writer.clientCertificatePem).raw);
+        if(!pipe||f.consentKey.spkiSha256===f.signerKey.spkiSha256||[f.consentKey.spkiSha256,f.signerKey.spkiSha256].some(p=>forbidden.includes(p)))deny('EFFECT_SIGNER_SEPARATION_DENIED');
+        void consent; // provider and native supervisor verify actual independent consent; only its digest is returned on this wire.
+        this.#effect=Object.freeze({pipe,signer,signerPin:f.signerKey.spkiSha256,consentPin:f.consentKey.spkiSha256,principal});
+      }
       this.#durable=Object.freeze({tenantId:d.tenantId,fileIdentitySha256:d.fileIdentitySha256,
         writer:channel(d.writer,'/v1/lifecycle/ordinary-writer','nexowire.lifecycle.ordinary-writer.provider.v1',r,this.#clock,'payload',d.supervisorStatusPipe),
+        status:channel(d.writer,'/v1/lifecycle/ordinary-writer','nexowire.lifecycle.ordinary-writer.provider.v1',r,this.#clock),
+        history:channel(d.writer,'/v1/lifecycle/ordinary-writer','nexowire.lifecycle.ordinary-writer.provider.v1',r,this.#clock,'payload',d.historicalSupervisorStatusPipe),
         issuance:channel(d.issuance,'/v1/lifecycle/ack-issuance','nexowire.lifecycle.consume-ack-issuance.provider.v1',r,this.#clock)});
     }
     this.#directory=channel(c.directory,'/v1/lifecycle/owner-directory',admissionDomain,r,this.#clock);this.#directoryProof=channel(c.directory,'/v1/lifecycle/owner-directory',proofDomain,r,this.#clock);this.#ack=channel(c.ack,'/v1/lifecycle/ack',admissionDomain,r,this.#clock);
@@ -283,7 +295,7 @@ export class ProtectedRecoveryRuntimeAdmission {
   /** R4 durable receipts only. Native effect/release remains independently gated.
    * Lost response is UNKNOWN; never retry automatically or synthesize settlement. */
   async reserveOrdinaryWriter(input:OrdinaryWriterOperation,signal?:AbortSignal){
-    assertOutsideLegacyObserver();signal?.throwIfAborted();const scope=this.#ordinaryScope(input);
+    assertOutsideLegacyObserver();signal?.throwIfAborted();if(this.#effect)return deny('EFFECT_CHAIN_REQUIRED');const scope=this.#ordinaryScope(input);
     const {value:v,assertFresh}=await this.#durable!.writer('RESERVE_ORDINARY_WRITER',{scope},signal);
     fields(v,['status','reservationSha256','effectAuthorized']);
     if(v.status!=='PENDING'||v.reservationSha256!==digest(scope)||v.effectAuthorized!==false)deny('ORDINARY_RESERVATION_DENIED');
@@ -291,7 +303,7 @@ export class ProtectedRecoveryRuntimeAdmission {
     return Object.freeze({status:'PENDING' as const,reservationSha256:digest(scope),effectAuthorized:false as const});
   }
   async settleOrdinaryWriter(input:OrdinaryWriterOperation,settlement:OrdinaryWriterSettlement,signal?:AbortSignal){
-    assertOutsideLegacyObserver();signal?.throwIfAborted();const scope=this.#ordinaryScope(input),v=object(parse(json(settlement)));
+    assertOutsideLegacyObserver();signal?.throwIfAborted();if(this.#effect)return deny('EFFECT_HISTORICAL_SETTLEMENT_REQUIRED');const scope=this.#ordinaryScope(input),v=object(parse(json(settlement)));
     fields(v,['reservationSha256','outcome','terminalEvidenceSha256']);
     if(v.reservationSha256!==digest(scope)||!['APPLIED','NO_EFFECT'].includes(String(v.outcome))||!hex(v.terminalEvidenceSha256)||v.terminalEvidenceSha256==='0'.repeat(64))deny('ORDINARY_SETTLEMENT_DENIED');
     const {value:x,assertFresh}=await this.#durable!.writer('SETTLE_ORDINARY_WRITER',{scope,...v},signal);
@@ -299,6 +311,66 @@ export class ProtectedRecoveryRuntimeAdmission {
     if(x.status!=='SETTLED'||x.reservationSha256!==v.reservationSha256||x.effectAuthorized!==false)deny('ORDINARY_SETTLEMENT_DENIED');
     signal?.throwIfAborted();assertFresh();
     return Object.freeze({status:'SETTLED' as const,reservationSha256:digest(scope),effectAuthorized:false as const});
+  }
+
+  /** R9 reserve -> ISSUE intent ticket -> CONSUME on one existing private
+   * supervisor pipe. Ticket bytes never leave this invocation, and neither
+   * signed grant nor local execution capability is returned. The native host
+   * independently authenticates both signatures and owns the active response
+   * slot; only it can take that exact RPC once before its bound action.
+   * Any error invalidates the pipe and burns this attempt. No retry.
+   */
+  async consumeOrdinaryEffectForProtectedHost(input:OrdinaryWriterOperation,issueEvidence:Uint8Array,consumeEvidence:Uint8Array,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();
+    const f=this.#effect,d=this.#durable;if(!f||!d||this.#effectAttempted)return deny('EFFECT_CHAIN_DENIED');
+    const evidence=(v:Uint8Array)=>{if(!(v instanceof Uint8Array)||v.byteLength<32||v.byteLength>8192)return deny('EFFECT_EVIDENCE_DENIED');return Buffer.from(v).toString('base64url');};
+    const scope=this.#ordinaryScope(input),reservationSha256=digest(scope),issue=evidence(issueEvidence),consume=evidence(consumeEvidence);
+    this.#effectAttempted=true;
+    const start=this.#clock.sample(),nonzero=(v:unknown):v is string=>hex(v)&&v!=='0'.repeat(64);
+    try{
+      const reserve=await d.writer('RESERVE_ORDINARY_WRITER',{scope},signal);
+      fields(reserve.value,['status','reservationSha256','effectAuthorized']);
+      if(reserve.value.status!=='PENDING'||reserve.value.reservationSha256!==reservationSha256||reserve.value.effectAuthorized!==false)return deny('ORDINARY_RESERVATION_DENIED');
+      reserve.assertFresh();
+      const issued=await d.writer('ISSUE_ORDINARY_EFFECT',{scope,reservationSha256,operatorEvidence:issue},signal);
+      const v=issued.value;fields(v,['status','reservationSha256','effectAuthorized','ticket']);
+      if(v.status!=='ISSUED_INTENT_ONLY'||v.reservationSha256!==reservationSha256||v.effectAuthorized!==false)return deny('EFFECT_TICKET_DENIED');
+      const signed=verifiedEnvelope(v.ticket,f.signer),t=signed.value;
+      const common={scopeSha256:reservationSha256,reservationSha256,operationNonce:scope.operationNonce,intentSha256:scope.intentSha256,
+        principal:f.principal,fileIdentitySha256:d.fileIdentitySha256,registrationSha256:this.#r.registrationSha256,
+        sessionBinding:t.sessionBinding,reservationBinding:t.reservationBinding,reservationNonce:reserve.requestNonce,
+        consentSpkiSha256:f.consentPin,signerSpkiSha256:f.signerPin};
+      fields(t,['domain',...Object.keys(common),'issuanceNonce','consentSha256','issuedMs','expiresMs']);
+      if(t.domain!=='nexowire.provider.ordinary-effect-ticket.v1'||!Object.entries(common).every(([k,z])=>nonzero(z)&&t[k]===z)||
+        t.issuanceNonce!==issued.requestNonce||issued.requestNonce===reserve.requestNonce||!nonzero(t.consentSha256))return deny('EFFECT_TICKET_DENIED');
+      const innerFresh=(p:Record<string,unknown>,max:number)=>{
+        const time=this.#clock.checked(start),expiry=validateRecoveryRuntimeFreshness(p,time.now,max,time.expiryNow);
+        if(expiry-(p.issuedMs as number)>2000)return deny('EFFECT_DURATION_DENIED');return expiry;
+      };
+      const ticketExpiry=innerFresh(t,Number.MAX_SAFE_INTEGER),ticketBound=Math.min(ticketExpiry,issued.expiresMs);
+      issued.assertFresh();signal?.throwIfAborted();
+      if(ticketBound<=this.#clock.checked(start).expiryNow)return deny('EFFECT_TICKET_EXPIRED');
+      const reply=await d.writer('CONSUME_ORDINARY_EFFECT',{scope,reservationSha256,operatorEvidence:consume,ticket:signed.envelope},signal);
+      const x=reply.value;fields(x,['status','reservationSha256','effectAuthorized','grant']);
+      if(x.status!=='CONSUMED_ONCE_UNKNOWN'||x.reservationSha256!==reservationSha256||x.effectAuthorized!==true)return deny('EFFECT_CONSUMPTION_DENIED');
+      const g=verifiedEnvelope(x.grant,f.signer).value,cp=object(g.checkpoint);fields(cp,['sequence','hash']);
+      fields(g,['domain',...Object.keys(common),'liveBinding','ticketSha256','consumptionSha256','consumptionNonce','requestSha256','consentSha256','checkpoint','issuedMs','expiresMs']);
+      if(g.domain!=='nexowire.provider.ordinary-effect-consumed.v1'||!Object.entries(common).every(([k,z])=>g[k]===z)||
+        g.consumptionNonce!==reply.requestNonce||new Set([reserve.requestNonce,issued.requestNonce,reply.requestNonce]).size!==3||
+        g.requestSha256!==reply.requestSha256||g.ticketSha256!==digest(t)||!nonzero(g.liveBinding)||!nonzero(g.consentSha256)||
+        !sequence(cp.sequence)||!nonzero(cp.hash)||!nonzero(g.consumptionSha256))return deny('EFFECT_CONSUMPTION_DENIED');
+      const record={state:'CONSUMED',principal:common.principal,sessionBinding:common.sessionBinding,reservationBinding:common.reservationBinding,
+        reservationNonce:common.reservationNonce,consentSpkiSha256:common.consentSpkiSha256,signerSpkiSha256:common.signerSpkiSha256,
+        ticketSha256:digest(t),issuanceNonce:t.issuanceNonce,issuanceConsentSha256:t.consentSha256,expiresMs:t.expiresMs,
+        consumptionNonce:reply.requestNonce,consumptionConsentSha256:g.consentSha256,consumptionBinding:g.liveBinding};
+      if(g.consumptionSha256!==digest(record))return deny('EFFECT_CONSUMPTION_DIGEST_DENIED');
+      const expiry=Math.min(innerFresh(g,ticketExpiry),reply.expiresMs,ticketBound);
+      reply.assertFresh();signal?.throwIfAborted();
+      if(expiry<=this.#clock.checked(start).expiryNow)return deny('EFFECT_CONSUMPTION_EXPIRED');
+      // Status only. Never expose the signed grant, a slot handle, callback,
+      // or an effectAuthorized:true boolean to an unprotected caller.
+      return Object.freeze({status:'CONSUMPTION_OBSERVED_UNKNOWN' as const,reservationSha256,consumptionSha256:g.consumptionSha256 as string,effectAuthorized:false as const});
+    }catch(error){f.pipe.invalidate();throw error;}
   }
 
   /** R6 historical readback validates the immutable original scope against
@@ -320,7 +392,9 @@ export class ProtectedRecoveryRuntimeAdmission {
     return Object.freeze({...v,head:Object.freeze({...head})});
   }
   #historicalResult(v:Record<string,unknown>,reservation:string,nonce:string,expiresMs:number,signal?:AbortSignal){
-    fields(v,['originalScope','status','reservationSha256','outcome','terminalEvidenceSha256','currentRegistrationSha256','checkpoint','effectAuthorized']);
+    const managed=Object.hasOwn(v,'effectState')||Object.hasOwn(v,'effectConsumptionSha256');
+    fields(v,['originalScope','status','reservationSha256','outcome','terminalEvidenceSha256','currentRegistrationSha256','checkpoint','effectAuthorized',...(managed?['effectState','effectConsumptionSha256']:[])]);
+    if(managed&&(!['RESERVED','ISSUED','CONSUMED'].includes(String(v.effectState))||(v.effectState==='CONSUMED'?(!hex(v.effectConsumptionSha256)||v.effectConsumptionSha256==='0'.repeat(64)):v.effectConsumptionSha256!==null)||(v.status==='UNKNOWN'&&v.effectState!=='CONSUMED')||(v.status==='PENDING'&&v.effectState==='CONSUMED')||(v.outcome==='APPLIED'&&v.effectState!=='CONSUMED')))return deny('HISTORICAL_EFFECT_STATE_DENIED');
     const scope=this.#historicalScope(v.originalScope),checkpoint=object(v.checkpoint);fields(checkpoint,['sequence','hash']);
     if(v.reservationSha256!==reservation||digest(scope)!==reservation||scope.operationNonce!==nonce||
       v.currentRegistrationSha256!==this.#r.registrationSha256||v.effectAuthorized!==false||!sequence(checkpoint.sequence)||!hex(checkpoint.hash)||
@@ -330,13 +404,13 @@ export class ProtectedRecoveryRuntimeAdmission {
     signal?.throwIfAborted();if(expiresMs<=this.#clock.now())return deny('HISTORICAL_RECEIPT_EXPIRED');
     return Object.freeze({originalScope:scope,status:v.status,reservationSha256:reservation,outcome:v.outcome,
       terminalEvidenceSha256:v.terminalEvidenceSha256,currentRegistrationSha256:this.#r.registrationSha256,
-      checkpoint:Object.freeze({...checkpoint}),effectAuthorized:false as const});
+      checkpoint:Object.freeze({...checkpoint}),...(managed?{effectState:v.effectState,effectConsumptionSha256:v.effectConsumptionSha256}:{}),effectAuthorized:false as const});
   }
   /** Explicit status-only lookup; not a release, retry or admission permit. */
   async readOrdinaryWriterStatus(reservationSha256:string,operationNonce:string,signal?:AbortSignal){
     assertOutsideLegacyObserver();signal?.throwIfAborted();if(!this.#durable)return deny('DURABLE_PROVIDER_REQUIRED');
     if(!hex(reservationSha256)||!hex(operationNonce)||operationNonce==='0'.repeat(64))return deny('HISTORICAL_SCOPE_DENIED');
-    const {value,expiresMs,assertFresh}=await this.#durable.writer('READ_ORDINARY_WRITER_STATUS',
+    const {value,expiresMs,assertFresh}=await this.#durable.status('READ_ORDINARY_WRITER_STATUS',
       {reservationSha256,operationNonce,currentRegistrationSha256:this.#r.registrationSha256},signal);
     const result=this.#historicalResult(value,reservationSha256,operationNonce,expiresMs,signal);assertFresh();return result;
   }
@@ -351,7 +425,7 @@ export class ProtectedRecoveryRuntimeAdmission {
       !hex(v.terminalEvidenceSha256)||v.terminalEvidenceSha256==='0'.repeat(64)||
       !(operatorEvidence instanceof Uint8Array)||operatorEvidence.byteLength<32||operatorEvidence.byteLength>8192)
       return deny('HISTORICAL_SETTLEMENT_DENIED');
-    const {value,expiresMs,assertFresh}=await this.#durable.writer('SETTLE_HISTORICAL_ORDINARY_WRITER',
+    const {value,expiresMs,assertFresh}=await this.#durable.history('SETTLE_HISTORICAL_ORDINARY_WRITER',
       {scope,...v,currentRegistrationSha256:this.#r.registrationSha256,operatorEvidence:Buffer.from(operatorEvidence).toString('base64url')},signal);
     const result=this.#historicalResult(value,String(v.reservationSha256),String(scope.operationNonce),expiresMs,signal);
     if(result.status!=='SETTLED'||!same(result.originalScope,scope)||result.outcome!==v.outcome||result.terminalEvidenceSha256!==v.terminalEvidenceSha256)
@@ -549,7 +623,7 @@ export class ProtectedRecoveryRebootAdmin{
    * The provider still checks current boot, original archive, current consent,
    * permanent old-operation fence and live custody on each invocation. */
   async historicalClient(c:RecoveryRuntimeProviderConfig,decision:RecoveryRebootDecision,original:RecoveryRebootOriginal,signal?:AbortSignal){
-    if(!c.durableOperations||c.durableOperations.supervisorStatusPipe!==undefined||c.durableOperations.tenantId!==this.#tenant||
+    if(!c.durableOperations||c.durableOperations.supervisorStatusPipe!==undefined||c.durableOperations.ordinaryEffect!==undefined||c.durableOperations.tenantId!==this.#tenant||
       sha(new X509Certificate(c.durableOperations.writer.clientCertificatePem).raw)===this.#adminPrincipal)return deny('REBOOT_DEVICE_CREDENTIAL_REQUIRED');
     const expected=Object.freeze({...original});
     const live=await this.readRebootRecovery(decision,expected,signal);
