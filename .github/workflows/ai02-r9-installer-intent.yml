@@ -1,0 +1,24 @@
+name: AI02 R9 enrolled installer effect intent
+on:
+  push:
+    branches: [agent/nx-02-r9-installer-intent-20261204]
+    paths:
+      - 'src/security/recovery-provider-runtime-admission.ts'
+      - 'test/ai02/r9-installer-intent.test.cjs'
+      - '.github/workflows/ai02-r9-installer-intent.yml'
+permissions:
+  contents: read
+jobs:
+  intent:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: node --test test/ai02/r9-installer-intent.test.cjs
