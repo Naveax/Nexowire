@@ -35,21 +35,21 @@ class Cases(delivery.Cases):
         intent=sha(b'nexowire.installer.original-intent.v1\0'+bytes([2])+v['operationId'].encode('ascii')+
             b''.join(bytes.fromhex(vv) for vv in (v['operationNonce'],v['registrationSha256'],v['fileIdentitySha256'],self.ledger,self.policy,release)))
         return {**v,'intentSha256':intent}
-    def sc(self,*args,ok=True):
+    def scm_command(self,*args,ok=True):
         result=subprocess.run([str(Path(os.environ['SystemRoot'])/'System32/sc.exe'),*args],capture_output=True,text=True,timeout=5)
         if ok:self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         return result
     def service_absent(self):
-        r=self.sc('query',self.service,ok=False)
+        r=self.scm_command('query',self.service,ok=False)
         self.assertEqual(r.returncode,1060,r.stdout+r.stderr)
     def service_present(self):
-        r=self.sc('qc',self.service);self.assertIn('DISABLED',r.stdout);self.assertIn(str(self.lab_worker),r.stdout)
+        r=self.scm_command('qc',self.service);self.assertIn('DISABLED',r.stdout);self.assertIn(str(self.lab_worker),r.stdout)
         return r.stdout
     def teardown_client(self):
         super().teardown_client()
     def tearDown(self):
         try:
-            if getattr(self,'service',None):self.sc('delete',self.service,ok=False)
+            if getattr(self,'service',None):self.scm_command('delete',self.service,ok=False)
         finally:super().tearDown()
     def start_client(self,rollback=False):
         v=self.scope;c=delivery.client.NewCases._nx_node_config(self,v)
@@ -168,7 +168,7 @@ class Cases(delivery.Cases):
         self.assertEqual(result['consumptionSha256'],dh(self.forward_record))
         with self.sup.lock:
             raw=self.sup._slot[0];self.assertEqual(self.sup._take_verified_consumption(raw),dh(self.forward_record))
-            self.sc('create',self.service,'binPath=',str(self.lab_worker),'start=','disabled','type=','own')
+            self.scm_command('create',self.service,'binPath=','"'+str(self.lab_worker)+'"','start=','disabled','type=','own')
             observed=self.service_present();self.sup.check(self.scope)
         self.ledger_path.write_bytes(canonical({'state':'FORWARD_APPLIED','attempt':self.scope['operationId'],'service':self.service,'serviceConfigSha256':sha(observed.encode())}))
         self.forward_archive_path=self.p/'forward-applied.json'
@@ -183,7 +183,7 @@ class Cases(delivery.Cases):
         consumed=dh(row['rollback']['consumption']);self.assertEqual(result['rollbackConsumptionSha256'],consumed)
         with self.sup.lock:
             raw=self.sup._slot[0];self.assertEqual(self.sup._take_verified_rollback(raw),consumed)
-            self.sc('delete',self.service);self.service_absent();self.sup.check(self.scope)
+            self.scm_command('delete',self.service);self.service_absent();self.sup.check(self.scope)
         self.rollback_observation=self.retire()
         self.assertEqual(read(self.j)[2]['ordinaryWriter'],row);self.check_target(self.before)
         print('NX_R9_ROLLBACK_WINDOWS actual_scm_create_delete_distinct_native_delivery_old_job_observation PASS',flush=True)
