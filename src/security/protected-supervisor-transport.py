@@ -792,7 +792,7 @@ class InstallerRollbackSupervisor(EffectSupervisor):
              len({scope['operationNonce'],f['reservationNonce'],f['issuanceNonce'],f['consumptionNonce']})==4 and
              len({rollback.writer.spki_sha256,e.witness_spki_sha256,consent.spki_sha256,signer.spki_sha256})==4)
         av=signed_value(rollback.forward_archive,rollback.writer)
-        want={'domain':'nexowire.provider.ordinary-writer-terminal.v1','decision':'ORIGINAL_TERMINAL_EVIDENCE',
+        want={'domain':'nexowire.provider.original-ordinary-terminal.v1','decision':'ORIGINAL_TERMINAL_EVIDENCE',
             'tenantId':scope['tenantId'],'authorityId':scope['authorityId'],'storeId':scope['storeId'],
             'scopeSha256':digest(scope),'reservationSha256':digest(scope),'operationNonce':scope['operationNonce'],
             'intentSha256':scope['intentSha256'],'originalBootId':scope['bootId'],'fileIdentitySha256':scope['fileIdentitySha256'],

@@ -41,6 +41,7 @@ export type PublicSigner=Readonly<{publicKeyPem:string;spkiSha256:string}>;
 export type RecoveryProviderEndpoint=Readonly<PublicSigner&{endpoint:string;caPem:string;clientCertificatePem:string;clientKeyPem:string;serverSpkiSha256:string;timeoutMs?:number}>;
 export type OrdinaryWriterOperation=Readonly<{writer:Writer;operationId:string;operationNonce:string;intentSha256:string;head:Head}>;
 export type OrdinaryWriterSettlement=Readonly<{reservationSha256:string;outcome:'APPLIED'|'NO_EFFECT';terminalEvidenceSha256:string}>;
+type InstallerRollbackOriginal=Readonly<{forwardRecord:Readonly<Record<string,unknown>>;forwardTerminalEvidenceSha256:string;currentLedgerEvidenceSha256:string;heldArtifactsSha256:string}>;
 export interface RecoveryRuntimeProviderConfig {
   registration:RecoveryRuntimeRegistration;
   /** Protected, pinned native UTC source required on Windows. */
@@ -53,7 +54,7 @@ export interface RecoveryRuntimeProviderConfig {
   ack:RecoveryProviderEndpoint;
   ackRegistration:Readonly<{serviceIdentity:string;registrationReceiptSha256:string;custodyReceiptSha256:string}>;
   // Explicit independently enrolled configuration; never inferred from owner/device IDs.
-  durableOperations?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:RecoveryProviderEndpoint;issuance:RecoveryProviderEndpoint;supervisorStatusPipe?:ProtectedSupervisorStatusPipe;historicalSupervisorStatusPipe?:ProtectedSupervisorStatusPipe;ordinaryEffect?:Readonly<{consentKey:PublicSigner;signerKey:PublicSigner;installerIntent?:Readonly<{binding:InstallerOriginalBinding;original:InstallerEnrolledOriginal}>}>}>;
+  durableOperations?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:RecoveryProviderEndpoint;issuance:RecoveryProviderEndpoint;supervisorStatusPipe?:ProtectedSupervisorStatusPipe;historicalSupervisorStatusPipe?:ProtectedSupervisorStatusPipe;ordinaryEffect?:Readonly<{consentKey:PublicSigner;signerKey:PublicSigner;installerIntent?:Readonly<{binding:InstallerOriginalBinding;original:InstallerEnrolledOriginal}>;installerRollback?:InstallerRollbackOriginal}>}>;
 }
 function publicKey(p:PublicSigner):KeyObject{
   if(!p||!hex(p.spkiSha256)||typeof p.publicKeyPem!=='string'||!/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/.test(p.publicKeyPem))return deny('PUBLIC_PIN_DENIED');
@@ -97,7 +98,7 @@ export class ProtectedSupervisorStatusPipe{
     signal?.throwIfAborted();
     const q=object(parse(raw.toString('utf8')));
     if(!raw.equals(Buffer.from(json(q)))||q.domain!=='nexowire.lifecycle.ordinary-writer.provider.v1'||
-      !['RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER','ISSUE_ORDINARY_EFFECT','CONSUME_ORDINARY_EFFECT','SETTLE_HISTORICAL_ORDINARY_WRITER'].includes(String(q.action)))return deny('SUPERVISOR_PIPE_DENIED');
+      !['RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER','ISSUE_ORDINARY_EFFECT','CONSUME_ORDINARY_EFFECT','CONSUME_INSTALLER_ROLLBACK','SETTLE_HISTORICAL_ORDINARY_WRITER'].includes(String(q.action)))return deny('SUPERVISOR_PIPE_DENIED');
     fields(q,['domain','action','authorityId','storeId','nonce','payload']);
     this.#used=true;
     try{const reply=await new Promise<Buffer>((resolve,reject)=>{
@@ -124,7 +125,7 @@ export class ProtectedSupervisorStatusPipe{
       try{this.#output.write(Buffer.concat([raw,Buffer.from([10])]),e=>{if(e)lost();});}catch{lost();}
     });
     if(!this.#live())return deny('SUPERVISOR_PIPE_UNKNOWN');
-    if(q.action==='CONSUME_ORDINARY_EFFECT')this.#pendingDelivery=Object.freeze({requestSha256:sha(raw),receiptSha256:sha(reply)});
+    if(q.action==='CONSUME_ORDINARY_EFFECT'||q.action==='CONSUME_INSTALLER_ROLLBACK')this.#pendingDelivery=Object.freeze({requestSha256:sha(raw),receiptSha256:sha(reply)});
     return reply;
     }catch(error){this.invalidate();throw error;}finally{this.#used=false;}
   }
@@ -225,7 +226,7 @@ export class ProtectedRecoveryRuntimeAdmission {
   readonly #directoryKey:KeyObject;
   readonly #ackPublic:PublicSigner;
   readonly #durable?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:ReturnType<typeof channel>;history:ReturnType<typeof channel>;status:ReturnType<typeof channel>;issuance:ReturnType<typeof channel>}>;
-  readonly #effect?:Readonly<{pipe:ProtectedSupervisorStatusPipe;signer:KeyObject;signerPin:string;consentPin:string;principal:string;installerIntent?:Readonly<{binding:InstallerOriginalBinding;original:InstallerEnrolledOriginal}>}>;
+  readonly #effect?:Readonly<{pipe:ProtectedSupervisorStatusPipe;signer:KeyObject;signerPin:string;consentPin:string;principal:string;installerIntent?:Readonly<{binding:InstallerOriginalBinding;original:InstallerEnrolledOriginal}>;installerRollback?:InstallerRollbackOriginal}>;
   #effectAttempted=false;
   constructor(c:RecoveryRuntimeProviderConfig){
     this.#clock=resolveRecoveryRuntimeClock(c.preciseClock,c.sharedClock);
@@ -262,7 +263,24 @@ export class ProtectedRecoveryRuntimeAdmission {
              !Array.isArray(original.releaseFileSha256)||original.releaseFileSha256.length!==13||!original.head)deny('INSTALLER_EFFECT_ENROLLMENT_DENIED');
           installerIntent=Object.freeze({binding:Object.freeze({...binding}),original:Object.freeze({...original,head:Object.freeze({...original.head}),releaseFileSha256:Object.freeze([...original.releaseFileSha256])})});
         }
-        this.#effect=Object.freeze({pipe,signer,signerPin:f.signerKey.spkiSha256,consentPin:f.consentKey.spkiSha256,principal,installerIntent});
+        let installerRollback:InstallerRollbackOriginal|undefined;
+        if(f.installerRollback!==undefined){
+          const q=object(parse(json(f.installerRollback))),record=object(q.forwardRecord);
+          const nz=(v:unknown):v is string=>hex(v)&&v!=='0'.repeat(64);
+          fields(q,['forwardRecord','forwardTerminalEvidenceSha256','currentLedgerEvidenceSha256','heldArtifactsSha256']);
+          fields(record,['state','ticketSha256','principal','sessionBinding','reservationBinding','reservationNonce','consentSpkiSha256','signerSpkiSha256','issuanceNonce','issuanceConsentSha256','expiresMs','consumptionNonce','consumptionConsentSha256','consumptionBinding']);
+          if(!installerIntent||!['install','update'].includes(installerIntent.original.action)||
+             !nz(q.forwardTerminalEvidenceSha256)||!nz(q.currentLedgerEvidenceSha256)||!nz(q.heldArtifactsSha256)||
+             record.state!=='CONSUMED'||record.principal!==principal||record.consentSpkiSha256!==f.consentKey.spkiSha256||
+             record.signerSpkiSha256!==f.signerKey.spkiSha256||
+             !Object.entries(record).every(([k,v])=>k==='state'||k==='expiresMs'||nz(v))||
+             typeof record.expiresMs!=='number'||!Number.isSafeInteger(record.expiresMs)||record.expiresMs<=0||
+             new Set([installerIntent.original.operationNonce,record.reservationNonce,record.issuanceNonce,record.consumptionNonce]).size!==4)
+             return deny('INSTALLER_ROLLBACK_ENROLLMENT_DENIED');
+          installerRollback=Object.freeze({forwardRecord:Object.freeze({...record}),forwardTerminalEvidenceSha256:q.forwardTerminalEvidenceSha256,
+             currentLedgerEvidenceSha256:q.currentLedgerEvidenceSha256,heldArtifactsSha256:q.heldArtifactsSha256});
+        }
+        this.#effect=Object.freeze({pipe,signer,signerPin:f.signerKey.spkiSha256,consentPin:f.consentKey.spkiSha256,principal,installerIntent,installerRollback});
       }
       this.#durable=Object.freeze({tenantId:d.tenantId,fileIdentitySha256:d.fileIdentitySha256,
         writer:channel(d.writer,'/v1/lifecycle/ordinary-writer','nexowire.lifecycle.ordinary-writer.provider.v1',r,this.#clock,'payload',d.supervisorStatusPipe),
@@ -389,7 +407,7 @@ export class ProtectedRecoveryRuntimeAdmission {
    */
   async consumeOrdinaryEffectForProtectedHost(input:OrdinaryWriterOperation,issueEvidence:Uint8Array,consumeEvidence:Uint8Array,signal?:AbortSignal){
     assertOutsideLegacyObserver();signal?.throwIfAborted();
-    const f=this.#effect,d=this.#durable;if(!f||!d||this.#effectAttempted)return deny('EFFECT_CHAIN_DENIED');
+    const f=this.#effect,d=this.#durable;if(!f||!d||f.installerRollback||this.#effectAttempted)return deny('EFFECT_CHAIN_DENIED');
     const evidence=(v:Uint8Array)=>{if(!(v instanceof Uint8Array)||v.byteLength<32||v.byteLength>8192)return deny('EFFECT_EVIDENCE_DENIED');return Buffer.from(v).toString('base64url');};
     const operation=Object.freeze({...input,head:Object.freeze({...input.head})});
     if(f.installerIntent)this.verifyEnrolledInstallerIntent(operation);
@@ -443,6 +461,59 @@ export class ProtectedRecoveryRuntimeAdmission {
       // Status only. Never expose the signed grant, a slot handle, callback,
       // or an effectAuthorized:true boolean to an unprotected caller.
       return Object.freeze({status:'CONSUMPTION_OBSERVED_UNKNOWN' as const,reservationSha256,consumptionSha256:g.consumptionSha256 as string,effectAuthorized:false as const});
+    }catch(error){f.pipe.invalidate();throw error;}
+  }
+
+
+  /** Separate same-attempt rollback purpose. All original fields come from
+   * protected enrollment; no caller-selected inventory, ledger or forward
+   * record. The native host checks the actual held handles and signed archive.
+   * Delivery is status only, and cannot consume the ordinary forward slot. */
+  async consumeInstallerRollbackForProtectedHost(input:OrdinaryWriterOperation,operatorEvidence:Uint8Array,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();
+    const f=this.#effect,d=this.#durable,i=f?.installerIntent,r=f?.installerRollback;
+    if(!f||!d||!i||!r||this.#effectAttempted)return deny('INSTALLER_ROLLBACK_CHAIN_DENIED');
+    const operation=Object.freeze({...input,head:Object.freeze({...input.head})});
+    this.verifyEnrolledInstallerIntent(operation);
+    if(!(operatorEvidence instanceof Uint8Array)||operatorEvidence.byteLength<32||operatorEvidence.byteLength>8192)return deny('EFFECT_EVIDENCE_DENIED');
+    const scope=this.#ordinaryScope(operation),reservationSha256=digest(scope),purpose='INSTALLER_SAME_ATTEMPT_ROLLBACK';
+    const payload={scope,reservationSha256,purpose,originalBinding:i.binding,releaseFileSha256:i.original.releaseFileSha256,
+      forwardConsumptionSha256:digest(r.forwardRecord),forwardTerminalEvidenceSha256:r.forwardTerminalEvidenceSha256,
+      currentLedgerEvidenceSha256:r.currentLedgerEvidenceSha256,operatorEvidence:Buffer.from(operatorEvidence).toString('base64url')};
+    const start=this.#clock.sample(),nz=(v:unknown):v is string=>hex(v)&&v!=='0'.repeat(64);
+    this.#effectAttempted=true;
+    try{
+      const reply=await d.writer('CONSUME_INSTALLER_ROLLBACK',payload,signal),x=reply.value;
+      fields(x,['status','reservationSha256','purpose','effectAuthorized','grant']);
+      if(x.status!=='ROLLBACK_CONSUMED_ONCE_UNKNOWN'||x.reservationSha256!==reservationSha256||x.purpose!==purpose||x.effectAuthorized!==true)
+        return deny('INSTALLER_ROLLBACK_RESULT_DENIED');
+      const g=verifiedEnvelope(x.grant,f.signer).value,c=object(g.consumption),cp=object(g.checkpoint);
+      const common={purpose,reservationSha256,principal:f.principal,sessionBinding:g.sessionBinding,liveBinding:g.liveBinding,
+        consumptionNonce:reply.requestNonce,requestSha256:reply.requestSha256};
+      const want={...common,domain:'nexowire.provider.installer-rollback-consumed.v1',scopeSha256:reservationSha256,
+        attemptId:operation.operationId,operationNonce:operation.operationNonce,intentSha256:operation.intentSha256,
+        fileIdentitySha256:d.fileIdentitySha256,registrationSha256:this.#r.registrationSha256,
+        rollbackInventorySha256:i.original.releaseFileSha256[11],rollbackArchiveSha256:i.original.releaseFileSha256[8]};
+      fields(g,[...Object.keys(want),'rollbackConsumptionSha256','consumption','checkpoint','issuedMs','expiresMs']);
+      if(!Object.entries(want).every(([k,v])=>g[k]===v)||!nz(g.sessionBinding)||g.sessionBinding===r.forwardRecord.sessionBinding||
+         !nz(g.liveBinding)||!nz(reply.requestNonce)||[operation.operationNonce,r.forwardRecord.reservationNonce,r.forwardRecord.issuanceNonce,r.forwardRecord.consumptionNonce].includes(reply.requestNonce))
+         return deny('INSTALLER_ROLLBACK_GRANT_DENIED');
+      const record={...common,originalBinding:payload.originalBinding,releaseFileSha256:payload.releaseFileSha256,
+        forwardConsumptionSha256:payload.forwardConsumptionSha256,forwardTerminalEvidenceSha256:payload.forwardTerminalEvidenceSha256,
+        currentLedgerEvidenceSha256:payload.currentLedgerEvidenceSha256,heldArtifactsSha256:r.heldArtifactsSha256,
+        consentSpkiSha256:f.consentPin,signerSpkiSha256:f.signerPin};
+      fields(c,[...Object.keys(record),'consentSha256','nativeEvidenceSha256','fenceSha256']);
+      fields(cp,['sequence','hash']);
+      if(!Object.entries(record).every(([k,v])=>json(c[k])===json(v))||
+         ![c.consentSha256,c.nativeEvidenceSha256,c.fenceSha256,g.rollbackConsumptionSha256,cp.hash].every(nz)||
+         !sequence(cp.sequence)||g.rollbackConsumptionSha256!==digest(c))return deny('INSTALLER_ROLLBACK_DIGEST_DENIED');
+      const time=this.#clock.checked(start),inner=validateRecoveryRuntimeFreshness(g,time.now,undefined,time.expiryNow);
+      if(inner-(g.issuedMs as number)>2000)return deny('EFFECT_DURATION_DENIED');
+      const expiry=Math.min(inner,reply.expiresMs);
+      const deliveryFresh=()=>{reply.assertFresh();signal?.throwIfAborted();if(expiry<=this.#clock.checked(start).expiryNow)deny('INSTALLER_ROLLBACK_EXPIRED');};
+      deliveryFresh();
+      await verifiedDelivery.get(f.pipe)!(reply.requestSha256,reply.receiptSha256,deliveryFresh,expiry-this.#clock.checked(start).expiryNow,signal);
+      return Object.freeze({status:'ROLLBACK_CONSUMPTION_OBSERVED_UNKNOWN' as const,reservationSha256,rollbackConsumptionSha256:g.rollbackConsumptionSha256 as string,effectAuthorized:false as const});
     }catch(error){f.pipe.invalidate();throw error;}
   }
 
