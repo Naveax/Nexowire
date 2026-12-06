@@ -89,7 +89,7 @@ jobs:
             & cmd.exe /d /c $batch
             if($LASTEXITCODE -ne 0){throw 'BUILD_FAILED'}
             Write-Host "NX_WORKER_SHA256 $((Get-FileHash $worker -Algorithm SHA256).Hash)"
-            & python (Join-Path $repo 'test/ai01/r9-exact-provider.py') $ai02 $work
+            & python (Join-Path $repo 'test/ai01/r9-rollback-exact-provider.py') $ai02 $work
             if($LASTEXITCODE -ne 0){throw 'EXACT_PROVIDER_FAILED'}
             $env:NX_REPO=$repo
             $env:NX_WORKER=$worker
