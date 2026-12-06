@@ -189,13 +189,55 @@ static BOOL installer_files_open(NX_R9_INSTALLER_FILES *i,NX_PROTECTED_SUPERVISO
   i->descriptor=s->ordinary.fence.held.file;
   return nx_installer_release_attach(&i->custody,i->refs)&&installer_files_live(i,s);
 }
+/* Fresh rollback-only session. The same descriptor stays held, but no
+ * ordinary reservation/ticket can initialize or consume this slot. The
+ * protected parent authenticates the separate provider response and exact
+ * delivery. The durable rollback tombstone remains the provider's authority. */
+typedef struct NX_R9_ROLLBACK_SLOT {
+  DWORD phase,next;
+  HANDLE descriptor;
+  BYTE principal[32],request[32],receipt[32];
+} NX_R9_ROLLBACK_SLOT;
+static BOOL rollback_observe(NX_PROTECTED_SUPERVISOR *s,NX_R9_ROLLBACK_SLOT *g,const wchar_t *line){
+  wchar_t op[32],a[65],b[65],c[65],extra[2];
+  int n=swscanf_s(line,L"%31ls %64ls %64ls %64ls %1ls",op,(unsigned)32,
+    a,(unsigned)65,b,(unsigned)65,c,(unsigned)65,extra,(unsigned)2);
+  BYTE request[32],principal[32],receipt[32];
+  if(!wcschr(line,L'\n')||!live(s)||s->role!=NX_SUPERVISOR_MANUAL||
+     s->ordinary.phase!=NX_ORDINARY_HELD||g->descriptor!=s->ordinary.fence.held.file)return FALSE;
+  if(n==1&&!wcscmp(op,L"CHECK"))return TRUE;
+  if(n==3&&!wcscmp(op,L"ROLLBACK_BEGIN")&&g->phase==0){
+    if(!decode(a,request,32)||!decode(b,principal,32)||!nx_ordinary_nonzero(request)||
+       !nx_ordinary_nonzero(principal))return FALSE;
+    memcpy(g->request,request,32);memcpy(g->principal,principal,32);g->phase=1;return TRUE;
+  }
+  if(n==4&&!wcscmp(op,L"ROLLBACK_STAGE")&&g->phase==1){
+    wchar_t *end=NULL;unsigned long stage=wcstoul(a,&end,10);
+    if(!a[0]||!end||*end||stage!=g->next||stage>=12||
+       !decode(b,request,32)||!decode(c,principal,32)||
+       memcmp(request,g->request,32)||memcmp(principal,g->principal,32))return FALSE;
+    ++g->next;return TRUE;
+  }
+  if((n!=3&&n!=4)||!decode(a,request,32)||!decode(b,principal,32)||
+     memcmp(request,g->request,32)||memcmp(principal,g->principal,32))return FALSE;
+  if(n==3&&!wcscmp(op,L"ROLLBACK_END")&&g->phase==1&&g->next==12){g->phase=2;return TRUE;}
+  if(n!=4||!decode(c,receipt,32)||!nx_ordinary_nonzero(receipt))return FALSE;
+  if(!wcscmp(op,L"ROLLBACK_OBSERVED")&&g->phase==2){memcpy(g->receipt,receipt,32);g->phase=3;return TRUE;}
+  if(memcmp(receipt,g->receipt,32))return FALSE;
+  if(!wcscmp(op,L"ROLLBACK_DELIVERY")&&g->phase==3){g->phase=4;return TRUE;}
+  if(!wcscmp(op,L"ROLLBACK_TAKE_DELIVERED")&&g->phase==4){g->phase=5;return TRUE;}
+  return FALSE;
+}
+
 int wmain(int argc,wchar_t **argv){
   if(!pipe_io()||argc<2)return 64;
   BOOL history=argc==20&&!wcscmp(argv[1],L"--historical");
   BOOL installer=argc==43&&!wcscmp(argv[1],L"--ordinary-installer");
-  if(!history&&!installer&&(argc!=11||wcscmp(argv[1],L"--ordinary")))return 64;
+  BOOL rollback=argc==11&&!wcscmp(argv[1],L"--installer-rollback");
+  if(!history&&!installer&&!rollback&&(argc!=11||wcscmp(argv[1],L"--ordinary")))return 64;
   wchar_t *end=NULL;unsigned long role=wcstoul(argv[2],&end,10);
   if(!argv[2][0]||!end||*end||role<1||role>6)return 64;
+  if(rollback&&role!=NX_SUPERVISOR_MANUAL)return 64;
   NX_SUPERVISOR_ENROLLED_FILE e={0};NX_ORDINARY_BINDING b={0};
   if(!decode(argv[4],e.descriptor_sha256,32)||!volume(argv[5],&e.id.VolumeSerialNumber)||
      !decode(argv[6],e.id.FileId.Identifier,16)||!decode(argv[7],e.registration_sha256,32)||
@@ -218,7 +260,8 @@ int wmain(int argc,wchar_t **argv){
   if(installer&&!installer_files_open(&installer_files,&s,argv)){
     nx_supervisor_fail(&s);nx_supervisor_close(&s);installer_files_close(&installer_files);return 65;
   }
-  BOOL observed=FALSE;NX_R9_SLOT effect={0};
+  BOOL observed=FALSE;NX_R9_SLOT effect={0};NX_R9_ROLLBACK_SLOT rb={0};
+  if(rollback)rb.descriptor=s.ordinary.fence.held.file;
   reply("HELD_STATUS_ONLY");
   wchar_t line[384];
   while(fgetws(line,384,stdin)){
@@ -228,7 +271,7 @@ int wmain(int argc,wchar_t **argv){
       nx_supervisor_close(&s);installer_files_close(&installer_files);reply(settled?"CLOSED_SETTLED_STATUS_ONLY":"CLOSED_UNKNOWN");return 0;
     }
     if((installer&&!installer_files_live(&installer_files,&s))||
-       !(history?historical(&s,line,&observed):ordinary(&s,&effect,line))||
+       !(history?historical(&s,line,&observed):rollback?rollback_observe(&s,&rb,line):ordinary(&s,&effect,line))||
        (installer&&!installer_files_live(&installer_files,&s))){
       nx_supervisor_fail(&s);nx_supervisor_close(&s);installer_files_close(&installer_files);reply("DENIED_UNKNOWN");return 66;
     }
