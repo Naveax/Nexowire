@@ -72,16 +72,26 @@ function verifiedEnvelope(raw:unknown,key:KeyObject){
  * composition. This is a bounded exact RPC transport, NOT process attestation,
  * an effect executor, or a public IPC listener. The parent owns the exact
  * enrolled supervisor, device TLS principal and fixed provider endpoint. */
+// Module-private delivery capability: callers cannot supply ACK digests or
+// use a public ACK endpoint. Only the strict R9 verifier invokes this symbol.
+const acknowledgeVerifiedConsumption=Symbol('verified-consumption-delivery');
 export class ProtectedSupervisorStatusPipe{
-  #used=false;#failed=false;
+  #used=false;#failed=false;#final=false;
+  #pendingDelivery?:Readonly<{requestSha256:string;receiptSha256:string}>;
+  #abortCleanup?:()=>void;
+  #lost=()=>this.invalidate();
   readonly #input:Readable;readonly #output:Writable;
   constructor(input:Readable,output:Writable){
     if(!(input instanceof Readable)||!(output instanceof Writable)||input.destroyed||output.destroyed)throw Error('RECOVERY_RUNTIME_SUPERVISOR_PIPE_REQUIRED');
     this.#input=input;this.#output=output;input.pause();
+    // Monitor the whole session, including the gap between RPCs and after ACK.
+    input.on('error',this.#lost);input.once('end',this.#lost);input.once('close',this.#lost);
+    output.on('error',this.#lost);output.once('finish',this.#lost);output.once('close',this.#lost);
   }
-  invalidate(){this.#failed=true;this.#input.destroy();this.#output.destroy();}
+  invalidate(){if(this.#failed)return;this.#failed=true;this.#pendingDelivery=undefined;this.#abortCleanup?.();this.#input.destroy();this.#output.destroy();}
+  #live(){return !this.#failed&&!this.#input.destroyed&&!this.#input.readableEnded&&!this.#output.destroyed&&!this.#output.writableEnded;}
   async exchange(raw:Buffer,timeout:number,signal?:AbortSignal):Promise<Buffer>{
-    if(this.#used||this.#failed||this.#input.destroyed||this.#output.destroyed||raw.length<1||raw.length>32768||
+    if(this.#used||this.#final||this.#pendingDelivery||!this.#live()||raw.length<1||raw.length>32768||
       raw.includes(10)||!Number.isSafeInteger(timeout)||timeout<100||timeout>2500)return deny('SUPERVISOR_PIPE_DENIED');
     signal?.throwIfAborted();
     const q=object(parse(raw.toString('utf8')));
@@ -89,7 +99,7 @@ export class ProtectedSupervisorStatusPipe{
       !['RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER','ISSUE_ORDINARY_EFFECT','CONSUME_ORDINARY_EFFECT','SETTLE_HISTORICAL_ORDINARY_WRITER'].includes(String(q.action)))return deny('SUPERVISOR_PIPE_DENIED');
     fields(q,['domain','action','authorityId','storeId','nonce','payload']);
     this.#used=true;
-    try{return await new Promise<Buffer>((resolve,reject)=>{
+    try{const reply=await new Promise<Buffer>((resolve,reject)=>{
       let done=false,buf=Buffer.alloc(0),timer:ReturnType<typeof setTimeout>|undefined;
       const finish=(error?:string,result?:Buffer)=>{
         if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);
@@ -111,7 +121,40 @@ export class ProtectedSupervisorStatusPipe{
       timer=setTimeout(()=>finish('TIMEOUT'),timeout);
       this.#input.resume();
       try{this.#output.write(Buffer.concat([raw,Buffer.from([10])]),e=>{if(e)lost();});}catch{lost();}
-    });}finally{this.#used=false;}
+    });
+    if(!this.#live())return deny('SUPERVISOR_PIPE_UNKNOWN');
+    if(q.action==='CONSUME_ORDINARY_EFFECT')this.#pendingDelivery=Object.freeze({requestSha256:sha(raw),receiptSha256:sha(reply)});
+    return reply;
+    }catch(error){this.invalidate();throw error;}finally{this.#used=false;}
+  }
+  /** ACK is delivery only; no response, no TAKE, no cached grant. Exact
+   * byte digests are captured inside the live exchange, never caller input. */
+  async [acknowledgeVerifiedConsumption](requestSha256:string,receiptSha256:string,assertFresh:()=>void,remainingMs:number,signal?:AbortSignal):Promise<void>{
+    const pending=this.#pendingDelivery;
+    if(!pending||this.#used||this.#final||!this.#live()||pending.requestSha256!==requestSha256||pending.receiptSha256!==receiptSha256){this.invalidate();return deny('SUPERVISOR_DELIVERY_DENIED');}
+    this.#pendingDelivery=undefined;this.#final=true;this.#used=true;
+    try{
+      signal?.throwIfAborted();assertFresh();
+      if(!Number.isFinite(remainingMs)||remainingMs<=0)return deny('SUPERVISOR_DELIVERY_EXPIRED');
+      // Keep cancellation active for the rest of this session, including
+      // after the write completes. Host independently checks live custody.
+      const cancel=()=>this.invalidate();signal?.addEventListener('abort',cancel,{once:true});
+      this.#abortCleanup=()=>signal?.removeEventListener('abort',cancel);
+      const raw=Buffer.from(json({domain:'nexowire.native-supervisor.effect-pipe.v1',command:'ACK_CONSUMPTION',...pending})+'\n');
+      await new Promise<void>((resolve,reject)=>{
+        let done=false;let timer:ReturnType<typeof setTimeout>|undefined;
+        const finish=(error?:string)=>{if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',aborted);this.#input.off('end',lost);this.#input.off('close',lost);this.#output.off('close',lost);this.#output.off('error',lost);if(error)reject(Error('RECOVERY_RUNTIME_SUPERVISOR_'+error));else resolve();};
+        const lost=()=>finish('DELIVERY_UNKNOWN'),aborted=()=>finish('CANCELLED');
+        signal?.addEventListener('abort',aborted,{once:true});this.#input.once('end',lost);this.#input.once('close',lost);this.#output.once('close',lost);this.#output.once('error',lost);
+        timer=setTimeout(()=>finish('DELIVERY_TIMEOUT'),Math.min(2500,Math.ceil(remainingMs)));
+        if(signal?.aborted||!this.#live()){lost();return;}
+        try{this.#output.write(raw,e=>{if(e)lost();else finish();});}catch{lost();}
+      });
+      assertFresh();signal?.throwIfAborted();if(!this.#live())return deny('SUPERVISOR_DELIVERY_UNKNOWN');
+      // The host sends no ACK-of-ACK. This means bytes written, not host
+      // acceptance. Keep the input flowing to detect EOF/unsolicited frames.
+      this.#input.on('data',this.#lost);this.#input.resume();
+    }catch(error){this.invalidate();throw error;}finally{this.#used=false;}
   }
 }
 
@@ -153,7 +196,7 @@ function channel(config:RecoveryProviderEndpoint,path:string,domain:string,r:Pic
     if(p.domain!==domain||p.action!==action||p.authorityId!==r.authorityId||p.storeId!==r.storeId||p.nonce!==req.nonce||p.requestSha256!==sha(raw)||late())deny('BINDING_DENIED');
     const time=clock.checked(clockStart);const expiresMs=validateRecoveryRuntimeFreshness(p,time.now,undefined,time.expiryNow);
     const assertFresh=()=>{try{signal?.throwIfAborted();if(late())deny('LATE');const current=clock.checked(clockStart);validateRecoveryRuntimeFreshness(p,current.now,undefined,current.expiryNow);}catch(e){supervisor?.invalidate();throw e;}};
-    return {value:object(p.result),expiresMs,receipt,assertFresh,requestNonce:req.nonce,requestSha256:sha(raw)};
+    return {value:object(p.result),expiresMs,receipt,assertFresh,requestNonce:req.nonce,requestSha256:sha(raw),receiptSha256:sha(body)};
     }catch(e){supervisor?.invalidate();throw e;}
   };
 }
@@ -392,6 +435,10 @@ export class ProtectedRecoveryRuntimeAdmission {
       const expiry=Math.min(innerFresh(g,ticketExpiry),reply.expiresMs,ticketBound);
       reply.assertFresh();signal?.throwIfAborted();
       if(expiry<=this.#clock.checked(start).expiryNow)return deny('EFFECT_CONSUMPTION_EXPIRED');
+      const deliveryFresh=()=>{reply.assertFresh();signal?.throwIfAborted();if(expiry<=this.#clock.checked(start).expiryNow)deny('EFFECT_CONSUMPTION_EXPIRED');};
+      await f.pipe[acknowledgeVerifiedConsumption](reply.requestSha256,reply.receiptSha256,deliveryFresh,expiry-this.#clock.checked(start).expiryNow,signal);
+      // Status only. A successful local ACK write does not prove the host
+      // accepted delivery or took its native slot.
       // Status only. Never expose the signed grant, a slot handle, callback,
       // or an effectAuthorized:true boolean to an unprotected caller.
       return Object.freeze({status:'CONSUMPTION_OBSERVED_UNKNOWN' as const,reservationSha256,consumptionSha256:g.consumptionSha256 as string,effectAuthorized:false as const});
