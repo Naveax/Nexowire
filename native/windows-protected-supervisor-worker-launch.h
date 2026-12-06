@@ -298,6 +298,7 @@ static BOOL nx_worker_relay_observation(NX_WORKER_LAUNCH *s,const char *command)
      (s&&!s->rollback_only&&!strncmp(command,"ROLLBACK_",9))||!strcmp(command,"CLOSE")||!strncmp(command,"EFFECT_TAKE ",12)||!strcmp(command,"EFFECT_TAKE")||!nx_worker_write_command(s,command)||
      !nx_worker_read_frame(s,reply,sizeof(reply),FALSE)||!nx_worker_line_equal(reply,"MATCHED_STATUS_ONLY")||
      !nx_worker_process_live(s))return nx_worker_launch_fail(s);
+  if(!strncmp(command,"EFFECT_TAKE_DELIVERED ",22)||!strncmp(command,"ROLLBACK_TAKE_DELIVERED ",24))s->slot_taken=TRUE;
   return TRUE;
 }
 static BOOL nx_worker_relay_close(NX_WORKER_LAUNCH *s,char reply[64]){
