@@ -74,7 +74,7 @@ function verifiedEnvelope(raw:unknown,key:KeyObject){
  * enrolled supervisor, device TLS principal and fixed provider endpoint. */
 // Module-private delivery capability: callers cannot supply ACK digests or
 // use a public ACK endpoint. Only the strict R9 verifier invokes this symbol.
-const acknowledgeVerifiedConsumption=Symbol('verified-consumption-delivery');
+const verifiedDelivery=new WeakMap<ProtectedSupervisorStatusPipe,(requestSha256:string,receiptSha256:string,assertFresh:()=>void,remainingMs:number,signal?:AbortSignal)=>Promise<void>>();
 export class ProtectedSupervisorStatusPipe{
   #used=false;#failed=false;#final=false;
   #pendingDelivery?:Readonly<{requestSha256:string;receiptSha256:string}>;
@@ -87,6 +87,7 @@ export class ProtectedSupervisorStatusPipe{
     // Monitor the whole session, including the gap between RPCs and after ACK.
     input.on('error',this.#lost);input.once('end',this.#lost);input.once('close',this.#lost);
     output.on('error',this.#lost);output.once('finish',this.#lost);output.once('close',this.#lost);
+    verifiedDelivery.set(this,(...args)=>this.#acknowledge(...args));
   }
   invalidate(){if(this.#failed)return;this.#failed=true;this.#pendingDelivery=undefined;this.#abortCleanup?.();this.#input.destroy();this.#output.destroy();}
   #live(){return !this.#failed&&!this.#input.destroyed&&!this.#input.readableEnded&&!this.#output.destroyed&&!this.#output.writableEnded;}
@@ -104,7 +105,7 @@ export class ProtectedSupervisorStatusPipe{
       const finish=(error?:string,result?:Buffer)=>{
         if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);
         this.#input.pause();this.#input.off('data',data);this.#input.off('error',lost);this.#input.off('end',lost);this.#input.off('close',lost);this.#output.off('error',lost);this.#output.off('close',lost);
-        if(error){this.#failed=true;this.#input.destroy();this.#output.destroy();reject(Error('RECOVERY_RUNTIME_SUPERVISOR_'+error));}
+        if(error){this.invalidate();reject(Error('RECOVERY_RUNTIME_SUPERVISOR_'+error));}
         else resolve(result!);
       };
       const abort=()=>finish('CANCELLED'),lost=()=>finish('UNKNOWN');
@@ -129,7 +130,7 @@ export class ProtectedSupervisorStatusPipe{
   }
   /** ACK is delivery only; no response, no TAKE, no cached grant. Exact
    * byte digests are captured inside the live exchange, never caller input. */
-  async [acknowledgeVerifiedConsumption](requestSha256:string,receiptSha256:string,assertFresh:()=>void,remainingMs:number,signal?:AbortSignal):Promise<void>{
+  async #acknowledge(requestSha256:string,receiptSha256:string,assertFresh:()=>void,remainingMs:number,signal?:AbortSignal):Promise<void>{
     const pending=this.#pendingDelivery;
     if(!pending||this.#used||this.#final||!this.#live()||pending.requestSha256!==requestSha256||pending.receiptSha256!==receiptSha256){this.invalidate();return deny('SUPERVISOR_DELIVERY_DENIED');}
     this.#pendingDelivery=undefined;this.#final=true;this.#used=true;
@@ -436,7 +437,7 @@ export class ProtectedRecoveryRuntimeAdmission {
       reply.assertFresh();signal?.throwIfAborted();
       if(expiry<=this.#clock.checked(start).expiryNow)return deny('EFFECT_CONSUMPTION_EXPIRED');
       const deliveryFresh=()=>{reply.assertFresh();signal?.throwIfAborted();if(expiry<=this.#clock.checked(start).expiryNow)deny('EFFECT_CONSUMPTION_EXPIRED');};
-      await f.pipe[acknowledgeVerifiedConsumption](reply.requestSha256,reply.receiptSha256,deliveryFresh,expiry-this.#clock.checked(start).expiryNow,signal);
+      await verifiedDelivery.get(f.pipe)!(reply.requestSha256,reply.receiptSha256,deliveryFresh,expiry-this.#clock.checked(start).expiryNow,signal);
       // Status only. A successful local ACK write does not prove the host
       // accepted delivery or took its native slot.
       // Status only. Never expose the signed grant, a slot handle, callback,
