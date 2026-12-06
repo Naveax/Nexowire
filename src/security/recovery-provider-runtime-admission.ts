@@ -276,7 +276,7 @@ export class ProtectedRecoveryRuntimeAdmission {
              !Object.entries(record).every(([k,v])=>k==='state'||k==='expiresMs'||nz(v))||
              typeof record.expiresMs!=='number'||!Number.isSafeInteger(record.expiresMs)||record.expiresMs<=0||
              new Set([installerIntent.original.operationNonce,record.reservationNonce,record.issuanceNonce,record.consumptionNonce]).size!==4)
-             return deny('INSTALLER_ROLLBACK_ENROLLMENT_DENIED');
+             throw Error('RECOVERY_RUNTIME_INSTALLER_ROLLBACK_ENROLLMENT_DENIED');
           installerRollback=Object.freeze({forwardRecord:Object.freeze({...record}),forwardTerminalEvidenceSha256:q.forwardTerminalEvidenceSha256,
              currentLedgerEvidenceSha256:q.currentLedgerEvidenceSha256,heldArtifactsSha256:q.heldArtifactsSha256});
         }
