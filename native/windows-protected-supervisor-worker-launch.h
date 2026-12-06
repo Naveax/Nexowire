@@ -249,7 +249,7 @@ static BOOL nx_worker_relay_close(NX_WORKER_LAUNCH *s,char reply[64]){
 }
 static BOOL nx_worker_pipe_write(HANDLE pipe,const char *text){
   DWORD n=(DWORD)strlen(text),written=0;
-  return n&&n<=512&&WriteFile(pipe,text,n,&written,NULL)&&written==n;
+  return n&&n<=576&&WriteFile(pipe,text,n,&written,NULL)&&written==n;
 }
 /* Private host-to-Python relay. These handles are retained from the actual
  * protected child launch; no named/public endpoint. The launcher continues
@@ -262,12 +262,13 @@ static BOOL nx_worker_serve_relay(NX_WORKER_LAUNCH *s,HANDLE from_python,HANDLE 
      GetFileType(from_python)!=FILE_TYPE_PIPE||GetFileType(to_python)!=FILE_TYPE_PIPE||
      !python_process||!nx_noninheritable(python_process)||WaitForSingleObject(python_process,0)!=WAIT_TIMEOUT)
     return nx_worker_launch_fail(s);
-  wchar_t scope[65],nonce[65],intent[65],reg[65],descriptor[65],image[65];char hello[512];
+  wchar_t scope[65],nonce[65],intent[65],reg[65],descriptor[65],image[65];wchar_t release[65]=L"NONE";char hello[576];
   nx_worker_hex(s->launch_binding.scope,32,scope);nx_worker_hex(s->launch_binding.operation_nonce,32,nonce);
   nx_worker_hex(s->launch_binding.intent,32,intent);nx_worker_hex(s->launch_registration,32,reg);
   nx_worker_hex(s->launch_descriptor,32,descriptor);nx_worker_hex(s->image.sha256,32,image);
-  if(sprintf_s(hello,sizeof(hello),"HELD_STATUS_ONLY %u %ls %ls %ls %ls %ls %ls %lu\n",
-       (unsigned)s->launch_role,scope,nonce,intent,reg,descriptor,image,(unsigned long)s->pid)<0||
+  if(s->installer)nx_worker_hex(s->installer_intent.release_set,32,release);
+  if(sprintf_s(hello,sizeof(hello),"HELD_STATUS_ONLY %u %ls %ls %ls %ls %ls %ls %ls %lu\n",
+       (unsigned)s->launch_role,scope,nonce,intent,reg,descriptor,image,release,(unsigned long)s->pid)<0||
      !nx_worker_pipe_write(to_python,hello))return nx_worker_launch_fail(s);
   char command[352];size_t used=0;
   while(active()&&WaitForSingleObject(python_process,0)==WAIT_TIMEOUT){

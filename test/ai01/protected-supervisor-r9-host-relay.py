@@ -40,7 +40,12 @@ class Cases(pipe.Cases):
         self.host=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=0,close_fds=True)
         rd=os.dup(self.host.stdout.fileno());wr=os.dup(self.host.stdin.fileno())
         self.host.stdout.close();self.host.stdin.close()
-        return mod.EffectSupervisor(e,scope,consent,signer,native_host=mod.NativeHostChannel(rd,wr))
+        binding={'action':'update','attemptId':scope['operationId'],'operationNonce':scope['operationNonce'],
+            'registrationSha256':scope['registrationSha256'],'fileIdentitySha256':scope['fileIdentitySha256'],
+            'ledgerEvidenceSha256':self.ledger,'policySha256':self.policy,
+            'releaseSetSha256':sha(b'nexowire.installer.release-set.v1\0'+b''.join(bytes.fromhex(z) for _,z in self.artifacts))}
+        self.installer=mod.InstallerEnrollment(canonical(binding),canonical(scope['head']),tuple(self.artifacts))
+        return mod.EffectSupervisor(e,scope,consent,signer,native_host=mod.NativeHostChannel(rd,wr),installer=self.installer)
     def tearDown(self):
         try:super().tearDown()
         finally:

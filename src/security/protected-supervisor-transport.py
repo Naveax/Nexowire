@@ -85,14 +85,59 @@ class Enrollment:
     witness_public_key:bytes
     witness_spki_sha256:str
 
+@dataclass(frozen=True)
+class InstallerEnrollment:
+    """Private protected composition input, never HTTP/request enrollment.
+    The host must independently establish signed release policy, original
+    state/ledger/head and enrolled paths. This object is NOT a grant.
+    """
+    original_binding_bytes:bytes
+    original_head_bytes:bytes
+    release_files:tuple[tuple[Path,str],...]
+    def worker_arguments(self,scope):
+        binding=parse(self.original_binding_bytes);head=parse(self.original_head_bytes)
+        need(exact(binding,'action attemptId operationNonce registrationSha256 fileIdentitySha256 ledgerEvidenceSha256 policySha256 releaseSetSha256'.split()))
+        codes={'install':'1','update':'2','uninstall':'3'}
+        need(type(binding['action']) is str and binding['action'] in codes and
+             type(binding['attemptId']) is str and re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',binding['attemptId']) is not None and
+             binding['attemptId']!='00000000-0000-0000-0000-000000000000')
+        need(exact(head,['sequence','hash']) and type(head['sequence']) is str and
+             re.fullmatch(r'0|[1-9][0-9]{0,18}',head['sequence']) is not None and
+             int(head['sequence'])<=9223372036854775807 and is_digest(head['hash']) and
+             canonical(scope['head'])==self.original_head_bytes)
+        need(scope['writer']=='MANUAL' and scope['operationId']==binding['attemptId'] and
+             all(is_digest(binding[k]) and binding[k]==scope[k] for k in ('operationNonce','registrationSha256','fileIdentitySha256')) and
+             all(is_digest(binding[k]) for k in ('ledgerEvidenceSha256','policySha256','releaseSetSha256')))
+        need(type(self.release_files) is tuple and len(self.release_files)==13)
+        paths=[]
+        for item in self.release_files:
+            need(type(item) is tuple and len(item)==2)
+            path,d=item
+            need(isinstance(path,Path) and path.is_absolute() and 0<len(str(path))<4096 and is_digest(d))
+            paths.append(str(path).casefold())
+        need(len(set(paths))==13)
+        releases=sha(b'nexowire.installer.release-set.v1\0'+b''.join(bytes.fromhex(d) for _,d in self.release_files))
+        need(releases==binding['releaseSetSha256'])
+        intent=sha(b'nexowire.installer.original-intent.v1\0'+bytes([int(codes[binding['action']])])+binding['attemptId'].encode('ascii')+
+            b''.join(bytes.fromhex(binding[k]) for k in ('operationNonce','registrationSha256','fileIdentitySha256','ledgerEvidenceSha256','policySha256','releaseSetSha256')))
+        need(intent==scope['intentSha256'])
+        # Native worker recomputes exact existing AI05 intent and release-set
+        # digest from real held handles BEFORE its HELD_STATUS_ONLY reply.
+        # No third codec, no provider request before both checks pass.
+        return [codes[binding['action']],binding['attemptId'],binding['fileIdentitySha256'],binding['ledgerEvidenceSha256'],
+                binding['policySha256'],binding['releaseSetSha256'],*[v for path,d in self.release_files for v in (str(path),d)]]
+
 class NativeWorker:
-    def __init__(self,e,scope,history=None):
+    def __init__(self,e,scope,history=None,installer=None):
         need(e.worker.is_absolute() and e.descriptor.is_absolute() and e.worker.is_file() and
              e.worker.resolve()==e.worker and e.descriptor.resolve()==e.descriptor and
              sha(e.worker.read_bytes())==e.worker_sha256)
         args=[str(e.worker),'--ordinary',str(ROLES.index(scope['writer'])+1),str(e.descriptor),
             e.descriptor_sha256,e.volume_serial,e.file_id,scope['registrationSha256'],digest(scope),
             scope['operationNonce'],scope['intentSha256']]
+        if installer is not None:
+            need(history is None and type(installer) is InstallerEnrollment)
+            args[1]='--ordinary-installer';args.extend(installer.worker_arguments(scope))
         if history is not None:
             q,archive=history;p=q['payload']
             args[1]='--historical';args[7]=p['currentRegistrationSha256']
@@ -141,7 +186,7 @@ class HostNativeWorker:
     acquires a second descriptor lock. The native owner verifies its image,
     actual Job/process, and attached artifact handles on every command.
     """
-    def __init__(self,e,scope,history,channel:NativeHostChannel):
+    def __init__(self,e,scope,history,channel:NativeHostChannel,installer=None):
         need(type(channel) is NativeHostChannel and channel.read_fd!=channel.write_fd and
              all(type(fd) is int and stat.S_ISFIFO(os.fstat(fd).st_mode) and
                  not os.get_inheritable(fd) for fd in (channel.read_fd,channel.write_fd)))
@@ -155,8 +200,12 @@ class HostNativeWorker:
         try:
             line=self.lines.get(timeout=4).split(' ')
             current=scope['registrationSha256'] if history is None else history[0]['payload']['currentRegistrationSha256']
+            release='NONE'
+            if installer is not None:
+                need(history is None and type(installer) is InstallerEnrollment)
+                installer.worker_arguments(scope);release=parse(installer.original_binding_bytes)['releaseSetSha256']
             need(line[:-1]==['HELD_STATUS_ONLY',str(ROLES.index(scope['writer'])+1),digest(scope),
-                 scope['operationNonce'],scope['intentSha256'],current,e.descriptor_sha256,e.worker_sha256] and
+                 scope['operationNonce'],scope['intentSha256'],current,e.descriptor_sha256,e.worker_sha256,release] and
                  re.fullmatch('[1-9][0-9]{0,9}',line[-1]) and int(line[-1])<=0xffffffff)
             self.pid=int(line[-1])
         except BaseException:self.abort();raise
@@ -168,7 +217,7 @@ class HostNativeWorker:
                     chunk=source.read(1)
                     if not chunk:break
                     buf.extend(chunk)
-                    need(len(buf)<=512)
+                    need(len(buf)<=576)
                     if chunk==b'\n':
                         line=bytes(buf[:-1])
                         if line.endswith(b'\r'):line=line[:-1]
@@ -205,7 +254,7 @@ class Supervisor:
     Authenticated malformed, replayed or interrupted active requests poison
     the session; no reopen. A new session still requires durable admission.
     """
-    def __init__(self,e:Enrollment,scope,history=None,*,native_host:NativeHostChannel|None=None):
+    def __init__(self,e:Enrollment,scope,history=None,*,native_host:NativeHostChannel|None=None,installer:InstallerEnrollment|None=None):
         self.e=e
         need(exact(scope,SCOPE_FIELDS) and scope['writer'] in ROLES)
         stable=parse(e.stable_scope_bytes)
@@ -218,7 +267,7 @@ class Supervisor:
         need(isinstance(self.witness,Ed25519PublicKey) and
              sha(self.witness.public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo))==e.witness_spki_sha256)
         self.scope=parse(canonical(scope));self.scope_sha=digest(self.scope);self.lock=threading.RLock()
-        self.native=NativeWorker(e,self.scope,history) if native_host is None else HostNativeWorker(e,self.scope,history,native_host)
+        self.native=NativeWorker(e,self.scope,history,installer) if native_host is None else HostNativeWorker(e,self.scope,history,native_host,installer)
         self.state='HELD';self.active=None;self.stage=0;self.binding=None;self.rpc_ended=False
         self.sent_nonces=set();self.expected=None
     def _abort(self):
@@ -558,14 +607,14 @@ class EffectSupervisor(Supervisor):
     Only an independently protected composition may instantiate this class.
     """
     observer_path=EFFECT_PATH
-    def __init__(self,e,scope,consent:SignerPin,signer:SignerPin,*,native_host:NativeHostChannel|None=None):
+    def __init__(self,e,scope,consent:SignerPin,signer:SignerPin,*,native_host:NativeHostChannel|None=None,installer:InstallerEnrollment|None=None):
         need(len({consent.spki_sha256,signer.spki_sha256,e.witness_spki_sha256})==3)
         consent.key();signer.key()
         self.consent=consent;self.signer=signer
         self._observer_nonces=set();self._common=None;self._ticket=None;self._ticket_value=None
         self._ticket_deadline=None;self._slot=None;self._submit_started=None
         self._pipe_owner=None;self._pipe_ack=False
-        super().__init__(e,scope,native_host=native_host)
+        super().__init__(e,scope,native_host=native_host,installer=installer)
         self.session_binding=digest(['nexowire.native-supervisor.session.v1',secrets.token_hex(32),
             self.scope_sha,e.device_principal,e.worker_sha256,e.descriptor_sha256,str(self.native.pid)])
     def _abort(self):
