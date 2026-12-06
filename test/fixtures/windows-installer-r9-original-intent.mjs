@@ -83,4 +83,4 @@ const checked=module.verifyInstallerOrdinaryIntent(intent.binding,operation,enro
 assert.equal(checked.intentSha256,intent.intentSha256);assert.equal(checked.reservationStarted,false);assert.equal(checked.effectAuthorized,false);
 assert.throws(()=>module.verifyInstallerOrdinaryIntent(intent.binding,operation,{...enrolled,head:{...scope.head,hash:'9'.repeat(64)}}),/INSTALLER_ORIGINAL_INTENT_DENIED/);
 assert.throws(()=>module.verifyInstallerOrdinaryIntent(intent.binding,operation,{...enrolled,releaseFileSha256:['0'.repeat(64),...releaseFileSha256.slice(1)]}),/INSTALLER_ORIGINAL_INTENT_DENIED/);
-process.stdout.write(JSON.stringify({root:f.root,operation,binding:intent.binding,releaseFiles:paths.map((p,i)=>[p,releaseFileSha256[i]]),ledgers:[[current,ledgerSha],[preserved,ledgerSha]]}));
+process.stdout.write(JSON.stringify({root:f.root,operation,binding:intent.binding,enrolled,releaseFiles:paths.map((p,i)=>[p,releaseFileSha256[i]]),ledgers:[[current,ledgerSha],[preserved,ledgerSha]]}));
