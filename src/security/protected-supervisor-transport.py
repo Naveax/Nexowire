@@ -245,6 +245,20 @@ class HostNativeWorker:
             if cmd=='CLOSE':self.closed=True
             else:need(not self.eof.is_set())
         except BaseException:self.abort();raise
+    def retire_observe(self,scope):
+        """Supporting local evidence only. Owner must independently establish
+        durable old-operation fence; Job death alone is not permanent."""
+        need(not self.aborted and not self.closed and not self.eof.is_set())
+        try:
+            data=b'RETIRE_FOR_OBSERVATION\n';need(os.write(self.write_fd,data)==len(data))
+            parts=self.lines.get(timeout=6).split(' ')
+            need(parts[:-1]==['OLD_JOB_EMPTY_STATUS_ONLY',str(ROLES.index(scope['writer'])+1),digest(scope),
+                 scope['operationNonce'],scope['intentSha256'],str(self.pid)] and
+                 re.fullmatch('[1-9][0-9]{0,19}',parts[-1]) and int(parts[-1])<=0xffffffffffffffff)
+            need(self.eof.wait(3));self.closed=True
+            return {'scopeSha256':digest(scope),'operationNonce':scope['operationNonce'],'intentSha256':scope['intentSha256'],
+                    'pid':str(self.pid),'creation100ns':parts[-1],'observation':'OLD_JOB_EMPTY_STATUS_ONLY'}
+        except BaseException:self.abort();raise
     def wait(self,timeout):
         need(self.closed and self.eof.wait(timeout))
         return 0
@@ -756,6 +770,17 @@ class EffectSupervisor(Supervisor):
                 self._abort();raise
 
 
+
+    def retire_native_observation(self):
+        """After the bound operation, retire its exact original Job. Never
+        returns a permanent fence, signed terminal result or effect grant."""
+        with self.lock:
+            try:
+                need(type(self.native) is HostNativeWorker and self.state in ('CONSUMED_TAKEN','ROLLBACK_TAKEN'))
+                result=self.native.retire_observe(self.scope)
+                self.native.abort();self.state='UNKNOWN'
+                return result
+            except BaseException:self._abort();raise
 
 @dataclass(frozen=True)
 class RollbackEnrollment:

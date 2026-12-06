@@ -16,7 +16,7 @@ typedef struct NX_WORKER_LAUNCH {
   wchar_t path[PATH_CAP];
   DWORD pid;
   ULONGLONG creation;
-  BOOL started,unknown,signature_verified,ready;
+  BOOL started,unknown,signature_verified,ready,slot_taken;
   NX_ORDINARY_BINDING launch_binding;
   BYTE launch_registration[32],launch_descriptor[32];
   NX_SUPERVISOR_WRITER launch_role;
@@ -313,6 +313,28 @@ static BOOL nx_worker_pipe_write(HANDLE pipe,const char *text){
   DWORD n=(DWORD)strlen(text),written=0;
   return n&&n<=1024&&WriteFile(pipe,text,n,&written,NULL)&&written==n;
 }
+/* Actual retained Job/root observation. An explicit retirement command
+ * terminates the original contained root; no reopen by PID, no local
+ * permanent-fence assertion. The independent external authority must
+ * establish durable old-operation fencing before any settlement/rollback. */
+static BOOL nx_worker_retire_observe(NX_WORKER_LAUNCH *s,char reply[512]){
+  if(!s||!s->slot_taken||!nx_worker_process_live(s))return nx_worker_launch_fail(s);
+  if(!TerminateJobObject(s->job,1))return nx_worker_launch_fail(s);
+  ULONGLONG until=GetTickCount64()+5000;
+  while(active()&&GetTickCount64()<until){
+    if(nx_supervisor_observe_old_job_empty(s->job,s->process,s->pid,s->creation)){
+      wchar_t scope[65],nonce[65],intent[65];
+      nx_worker_hex(s->launch_binding.scope,32,scope);nx_worker_hex(s->launch_binding.operation_nonce,32,nonce);
+      nx_worker_hex(s->launch_binding.intent,32,intent);
+      if(sprintf_s(reply,512,"OLD_JOB_EMPTY_STATUS_ONLY %u %ls %ls %ls %lu %llu\n",
+          (unsigned)s->launch_role,scope,nonce,intent,(unsigned long)s->pid,(unsigned long long)s->creation)<0)
+        return nx_worker_launch_fail(s);
+      nx_worker_launch_close(s);return TRUE;
+    }
+    Sleep(10);
+  }
+  return nx_worker_launch_fail(s);
+}
 /* Private host-to-Python relay. These handles are retained from the actual
  * protected child launch; no named/public endpoint. The launcher continues
  * to own the worker, original Job, image and optional installer artifacts.
@@ -348,6 +370,11 @@ static BOOL nx_worker_serve_relay(NX_WORKER_LAUNCH *s,HANDLE from_python,HANDLE 
     if(used>=sizeof(command)-1||!ReadFile(from_python,command+used,1,&got,NULL)||got!=1)break;
     if(command[used]=='\n'){
       command[used]=0;
+      if(!strcmp(command,"RETIRE_FOR_OBSERVATION")){
+        char reply[512];
+        if(nx_worker_retire_observe(s,reply)&&nx_worker_pipe_write(to_python,reply))return TRUE;
+        break;
+      }
       if(!strcmp(command,"CLOSE")){
         char reply[64];
         if(nx_worker_relay_close(s,reply)&&nx_worker_pipe_write(to_python,reply))return TRUE;
