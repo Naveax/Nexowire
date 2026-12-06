@@ -1,6 +1,7 @@
 import {isIP} from 'node:net';
 import {createPublicKey} from 'node:crypto';
 import {ProtectedRecoveryWitnessReadback} from './recovery-provider-readback.js';
+import {ProtectedRecoveryRuntimeAdmission} from './recovery-provider-runtime-admission.js';
 import {withLegacyAdmissionLocked} from './recovery-legacy-admission.js';
 import {createPostgresProtectedTransferService} from './protected-transfer-service.js';
 import {createPostgresHelperSelectionService} from './protected-helper-selection-service.js';
@@ -15,6 +16,10 @@ type SelectionConfig=Parameters<typeof createPostgresHelperSelectionService>[0];
 type Database=TransferConfig['database'];
 type RevokeRequest=Parameters<ProtectedBrokerDispatchServiceOptions['verifyNativeDrain']>[0];
 export interface ProtectedTransferServicesStartup {
+  /** Explicit anchored R6 composition request. Never a legacy startup permit.
+   * Until the actual protected supervisor and all anchored writers are bound,
+   * the real factory must reject this mode before opening a pool/listener. */
+  r6RuntimeAdmission?:ProtectedRecoveryRuntimeAdmission;
   transfer:TransferConfig;
   selection:SelectionConfig;
   /** Required independent AI02 reviewed SQLite rollback authority. */
@@ -71,6 +76,15 @@ export function assertIndependentRecoverySigner(config:{
  * independent authority row. No implicit enrollment, migration, signing,
  * native evidence issuer, or local fallback. */
 export async function startProtectedTransferAndCoreServices(config:ProtectedTransferServicesStartup){
+  if(config.r6RuntimeAdmission!==undefined){
+    if(!(config.r6RuntimeAdmission instanceof ProtectedRecoveryRuntimeAdmission))throw Error('TRANSFER_R6_PROVIDER_REQUIRED');
+    config.r6RuntimeAdmission.bindCompositionClock(config);
+    // The existing factory owns only UNANCHORED legacy writers. R6 admission
+    // evidence is COMMITTED anchored and cannot authorize those writers.
+    // AI01's real native supervisor has deny-only product entrypoints; no
+    // provisioned positive transport. Never fall through or open a listener.
+    throw Error('TRANSFER_R6_ANCHORED_WRITER_SUPERVISOR_REQUIRED');
+  }
   const {core,transfer,selection,transferHost,transferPort,selectionHost,selectionPort,startupScope}=config;
   const scope=selection?.authority?.scope;
   if(!core||!transfer||!selection||!scope||!startupScope||!transfer.database||!core.database||!selection.database||

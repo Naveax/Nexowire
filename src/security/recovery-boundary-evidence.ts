@@ -1,3 +1,4 @@
+import {assertRecoveryRuntimeClock,type RuntimeClock} from './recovery-runtime-clock.js';
 // Verification-only binding for the existing V3 IndependentRecoveryBoundary.
 // No ledger, signer, enrollment creation, OS effect or production factory.
 import {createHash,createPublicKey,randomBytes,verify,type KeyObject} from 'node:crypto';
@@ -42,8 +43,8 @@ function signed(raw:SignedRecoveryProof,key:KeyObject):Record<string,unknown>{
   if(bytes.toString('base64url')!==e.payload||signature.toString('base64url')!==e.signature||!verify(null,bytes,key,signature))return deny('RECOVERY_EVIDENCE_SIGNATURE_DENIED');
   const p=record(JSON.parse(bytes.toString('utf8')));if(!bytes.equals(Buffer.from(json(p))))return deny('RECOVERY_EVIDENCE_CANONICAL_DENIED');return p;
 }
-function freshness(p:Record<string,unknown>,now:number,max:number){
-  if(!Number.isSafeInteger(now)||typeof p.issuedMs!=='number'||typeof p.expiresMs!=='number'||!Number.isSafeInteger(p.issuedMs)||!Number.isSafeInteger(p.expiresMs)||p.issuedMs>now||p.expiresMs<=now||p.expiresMs-p.issuedMs>5000||p.expiresMs>max)deny('RECOVERY_EVIDENCE_EXPIRED');
+function freshness(p:Record<string,unknown>,now:number,max:number,expiryNow=now){
+  if(!Number.isSafeInteger(now)||typeof p.issuedMs!=='number'||typeof p.expiresMs!=='number'||!Number.isSafeInteger(p.issuedMs)||!Number.isSafeInteger(p.expiresMs)||p.issuedMs>now||p.expiresMs<=expiryNow||p.expiresMs-p.issuedMs>5000||p.expiresMs>max)deny('RECOVERY_EVIDENCE_EXPIRED');
   return p.expiresMs;
 }
 export type RecoveryEvidenceChallenge=Readonly<{domain:'nexowire.lifecycle.boundary-evidence.v1';authorityId:string;storeId:string;scopeSha256:string;head:Head;nonce:string}>;
@@ -59,6 +60,7 @@ export interface RecoveryBoundaryEvidenceConfig {
   /** Independently provisioned mapping for this boundary, not caller data. */
   directoryId:string;installationId:string;enrollmentId:string;
   witness:ProtectedRecoveryWitnessReadback;
+  clock?:RuntimeClock;
   /** Native supervisor can cover multiple participants only when explicitly
    * enrolled for each one; never infer a missing writer from another receipt. */
   participants:Readonly<Record<RecoveryWriter,RecoveryPublicPin>>;
@@ -92,7 +94,7 @@ export class ProtectedRecoveryBoundaryEvidence {
     const reserved=[c.directory.spkiSha256,c.originalAuthorizationSignerSpkiSha256,c.restoreWitnessSpkiSha256,c.recoveryAckSpkiSha256];
     if(new Set(reserved).size!==reserved.length||!exact(Object.keys(c.participants).sort(),[...writers].sort()))deny('RECOVERY_EVIDENCE_SIGNER_SEPARATION_DENIED');
     this.directory=publicKey(c.directory);this.originalSigner=c.originalAuthorizationSignerSpkiSha256;
-    this.mapping=Object.freeze({directoryId:c.directoryId,installationId:c.installationId,enrollmentId:c.enrollmentId});this.witness=c.witness;
+    this.mapping=Object.freeze({directoryId:c.directoryId,installationId:c.installationId,enrollmentId:c.enrollmentId});this.witness=c.witness;if(c.clock!==undefined){assertRecoveryRuntimeClock(c.clock);c.witness.bindRuntimeClock(c.clock);}
     const keys={} as Record<RecoveryWriter,KeyObject>;
     for(const name of writers){const pin=c.participants[name];
       // OWNER_DIRECTORY is the only participant permitted to use its own
@@ -110,27 +112,28 @@ export class ProtectedRecoveryBoundaryEvidence {
     readProof:(challenge:RecoveryEvidenceChallenge,signal:AbortSignal)=>Promise<AuthenticatedBoundaryEvidence>):Promise<WriterFence>{
     assertOutsideLegacyObserver();
     scope=Object.freeze({...scope});head=Object.freeze({...head});
-    const challenge=recoveryEvidenceChallenge(scope,head);
-    if(scope.authorityId!==this.authorityId||scope.storeId!==this.storeId||scope.signerSpkiSha256!==this.originalSigner||!Number.isSafeInteger(scope.deadlineMs)||scope.deadlineMs<=Date.now()||scope.deadlineMs-Date.now()>30000)deny('RECOVERY_EVIDENCE_SCOPE_DENIED');
+    const clock=this.witness.runtimeClock(),start=clock.sample();const challenge=recoveryEvidenceChallenge(scope,head);
+    if(scope.authorityId!==this.authorityId||scope.storeId!==this.storeId||scope.signerSpkiSha256!==this.originalSigner||!Number.isSafeInteger(scope.deadlineMs)||scope.deadlineMs<=start.wallMs||scope.deadlineMs-start.wallMs>30000)deny('RECOVERY_EVIDENCE_SCOPE_DENIED');
     const local=(await db.query('SELECT * FROM helper_selection.lock_recovery_anchor($1)',[this.authorityId])).rows;
     if(local.length!==1||local[0]?.lifecycle_store_id!==this.storeId||String(local[0]?.lifecycle_sequence)!==head.sequence||local[0]?.lifecycle_head!==head.hash)deny('RECOVERY_EVIDENCE_LOCAL_HEAD_DENIED');
-    const current=await this.witness.current();this.assertCurrent(scope,head,current,Date.now());
+    const current=await this.witness.current();this.assertCurrent(scope,head,current,clock.checked(start).expiryNow);
     const proof=await runLegacyObserver(signal=>readProof(challenge,signal),3000);
     const after=await this.witness.current();
     if(after.transitionSha256!==current.transitionSha256)deny('RECOVERY_EVIDENCE_WITNESS_DIVERGED');
-    return this.verifyLockedEvidence(scope,head,challenge,after,proof,Date.now());
+    const time=clock.checked(start);const result=this.verifyLockedEvidence(scope,head,challenge,after,proof,time.now,time.expiryNow);
+    if(result.expiresMs<=clock.checked(start).expiryNow)deny('RECOVERY_EVIDENCE_EXPIRED');return result;
   }
   private assertCurrent(scope:Scope,head:Head,current:CurrentRecoverySnapshot,now:number){
     if(current.authorityId!==this.authorityId||current.storeId!==this.storeId||current.state!=='COMMITTED'||!exact(current.head,head)||current.ownerAccountId!==scope.ownerAccountId||current.ownerEpoch!==scope.ownerEpoch||current.directoryHead!==scope.directoryHead||!Number.isSafeInteger(current.expiresMs)||current.expiresMs<=now)deny('RECOVERY_EVIDENCE_WITNESS_DIVERGED');
   }
-  private verifyLockedEvidence(scope:Scope,head:Head,challenge:RecoveryEvidenceChallenge,current:CurrentRecoverySnapshot,proof:AuthenticatedBoundaryEvidence,now:number):WriterFence{
-    if(scope.authorityId!==this.authorityId||scope.storeId!==this.storeId||scope.signerSpkiSha256!==this.originalSigner||challenge.domain!=='nexowire.lifecycle.boundary-evidence.v1'||challenge.authorityId!==this.authorityId||challenge.storeId!==this.storeId||challenge.scopeSha256!==sha(json(scope))||!exact(challenge.head,head)||!digest(challenge.nonce)||!integer(head.sequence,true)||!digest(head.hash)||!Number.isSafeInteger(scope.deadlineMs)||scope.deadlineMs<=now||scope.deadlineMs-now>30000)deny('RECOVERY_EVIDENCE_SCOPE_DENIED');
-    this.assertCurrent(scope,head,current,now);
+  private verifyLockedEvidence(scope:Scope,head:Head,challenge:RecoveryEvidenceChallenge,current:CurrentRecoverySnapshot,proof:AuthenticatedBoundaryEvidence,now:number,expiryNow=now):WriterFence{
+    if(scope.authorityId!==this.authorityId||scope.storeId!==this.storeId||scope.signerSpkiSha256!==this.originalSigner||challenge.domain!=='nexowire.lifecycle.boundary-evidence.v1'||challenge.authorityId!==this.authorityId||challenge.storeId!==this.storeId||challenge.scopeSha256!==sha(json(scope))||!exact(challenge.head,head)||!digest(challenge.nonce)||!integer(head.sequence,true)||!digest(head.hash)||!Number.isSafeInteger(scope.deadlineMs)||scope.deadlineMs<=expiryNow||scope.deadlineMs-now>30000)deny('RECOVERY_EVIDENCE_SCOPE_DENIED');
+    this.assertCurrent(scope,head,current,expiryNow);
     const requestSha256=sha(json(challenge)),d=signed(proof.directory,this.directory);
     fields(d,['domain','requestSha256','nonce','authorityId','storeId','scopeSha256','directoryId','directoryGeneration','restoreEpoch','registrationSha256','ownerAccountId','ownerEpoch','directoryHead','deviceId','installationId','installationLineageId','enrollmentId','resourceId','bootId','sessionEpoch','generation','originalSignerSpkiSha256','state','issuedMs','expiresMs']);
     const same=(p:Record<string,unknown>)=>p.requestSha256===requestSha256&&p.nonce===challenge.nonce&&p.authorityId===this.authorityId&&p.storeId===this.storeId&&p.scopeSha256===challenge.scopeSha256;
     if(d.domain!=='nexowire.lifecycle.owner-directory.v1'||!same(d)||d.state!=='ACTIVE'||d.directoryId!==this.mapping.directoryId||!integer(d.directoryGeneration)||!id(d.restoreEpoch)||!digest(d.registrationSha256)||d.installationId!==this.mapping.installationId||d.enrollmentId!==this.mapping.enrollmentId||d.ownerAccountId!==scope.ownerAccountId||d.ownerEpoch!==scope.ownerEpoch||d.directoryHead!==scope.directoryHead||d.deviceId!==scope.deviceId||d.installationLineageId!==scope.installationLineageId||d.resourceId!==scope.resourceId||d.bootId!==scope.bootId||d.sessionEpoch!==scope.sessionEpoch||d.generation!==scope.generation||d.originalSignerSpkiSha256!==this.originalSigner)deny('RECOVERY_EVIDENCE_DIRECTORY_DENIED');
-    let expires=freshness(d,now,scope.deadlineMs);expires=Math.min(expires,current.expiresMs);
+    let expires=freshness(d,now,scope.deadlineMs,expiryNow);expires=Math.min(expires,current.expiresMs);
     if(!Array.isArray(proof.participants)||proof.participants.length!==writers.length)deny('RECOVERY_EVIDENCE_PARTICIPANTS_INCOMPLETE');
     const seen=new Set<RecoveryWriter>(),participants:WriterFence['participants'][number][]=[];
     let nativeFenceSha256:string|undefined;
@@ -143,7 +146,7 @@ export class ProtectedRecoveryBoundaryEvidence {
       const writer=hint as RecoveryWriter,p=signed(envelope,this.participantKeys[writer]);
       fields(p,['domain','requestSha256','nonce','authorityId','storeId','scopeSha256','writer','state','head','directoryHead','nativeFenceSha256','evidenceSha256','issuedMs','expiresMs']);
       if(p.domain!=='nexowire.lifecycle.writer-fence.v1'||!same(p)||p.writer!==writer||(p.state!=='FENCED'&&p.state!=='DRAINED')||!exact(p.head,head)||p.directoryHead!==scope.directoryHead||!digest(p.nativeFenceSha256)||!digest(p.evidenceSha256)||nativeFenceSha256!==undefined&&nativeFenceSha256!==p.nativeFenceSha256)deny('RECOVERY_EVIDENCE_WRITER_DENIED');
-      nativeFenceSha256=p.nativeFenceSha256 as string;expires=Math.min(expires,freshness(p,now,scope.deadlineMs));seen.add(writer);
+      nativeFenceSha256=p.nativeFenceSha256 as string;expires=Math.min(expires,freshness(p,now,scope.deadlineMs,expiryNow));seen.add(writer);
       participants.push(Object.freeze({writer,state:p.state as 'FENCED'|'DRAINED',evidenceSha256:p.evidenceSha256 as string}));
     }
     if(!nativeFenceSha256||seen.size!==writers.length) return deny('RECOVERY_EVIDENCE_PARTICIPANTS_INCOMPLETE');
@@ -161,8 +164,8 @@ export class ProtectedRecoveryBoundaryEvidence {
     const local=(await db.query('SELECT * FROM helper_selection.lock_recovery_anchor($1)',[this.authorityId])).rows;
     const row=local[0];if(local.length!==1||!row||row.lifecycle_store_id!==this.storeId||!integer(String(row.lifecycle_sequence),true)||!digest(row.lifecycle_head))deny('LEGACY_TERMINAL_ANCHOR_DENIED');
     const head:Head=Object.freeze({sequence:String(row.lifecycle_sequence),hash:row.lifecycle_head as string});
-    const current=await this.witness.current();
-    const frozen=(v:CurrentRecoverySnapshot)=>v.authorityId===this.authorityId&&v.storeId===this.storeId&&v.state==='FROZEN'&&exact(v.head,head)&&id(v.ownerAccountId)&&integer(v.ownerEpoch)&&digest(v.directoryHead)&&Number.isSafeInteger(v.expiresMs)&&v.expiresMs>Date.now();
+    const clock=this.witness.runtimeClock(),start=clock.sample();const current=await this.witness.current();
+    const frozen=(v:CurrentRecoverySnapshot)=>v.authorityId===this.authorityId&&v.storeId===this.storeId&&v.state==='FROZEN'&&exact(v.head,head)&&id(v.ownerAccountId)&&integer(v.ownerEpoch)&&digest(v.directoryHead)&&Number.isSafeInteger(v.expiresMs)&&v.expiresMs>clock.checked(start).expiryNow;
     if(!frozen(current))deny('LEGACY_TERMINAL_FROZEN_WITNESS_REQUIRED');
     const readRow=async()=>{
       // Text representation avoids JSONB driver rounding bigint values.
@@ -188,12 +191,12 @@ export class ProtectedRecoveryBoundaryEvidence {
     if(!exact(original,await readRow()))deny('LEGACY_TERMINAL_ORIGINAL_DIVERGED');
     const after=await this.witness.current();
     if(!frozen(after)||after.ownerAccountId!==current.ownerAccountId||after.ownerEpoch!==current.ownerEpoch||after.directoryHead!==current.directoryHead||after.transitionSha256!==current.transitionSha256)deny('LEGACY_TERMINAL_WITNESS_DIVERGED');
-    const now=Date.now(),requestSha256=sha(json(challenge)),max=after.expiresMs;
+    const {now,expiryNow}=clock.checked(start),requestSha256=sha(json(challenge)),max=after.expiresMs;
     const common=(p:Record<string,unknown>)=>p.requestSha256===requestSha256&&p.nonce===challenge.nonce&&p.authorityId===this.authorityId&&p.storeId===this.storeId&&p.rowSha256===original.rowSha256&&p.ownerAccountId===after.ownerAccountId&&p.ownerEpoch===after.ownerEpoch&&p.directoryHead===after.directoryHead;
     const operator=signed(proof.operator,this.directory);
     fields(operator,['domain','requestSha256','nonce','authorityId','storeId','rowSha256','directoryId','ownerAccountId','ownerEpoch','directoryHead','decision','issuedMs','expiresMs']);
     if(operator.domain!=='nexowire.lifecycle.legacy-terminal.operator.v1'||!common(operator)||operator.directoryId!==this.mapping.directoryId||operator.decision!=='TERMINAL_STATUS_ONLY')deny('LEGACY_TERMINAL_OPERATOR_DENIED');
-    freshness(operator,now,max);
+    freshness(operator,now,max,expiryNow);
     if(!Array.isArray(proof.observations)||proof.observations.length!==original.required.length)deny('LEGACY_TERMINAL_OBSERVERS_INCOMPLETE');
     const seen=new Set<RecoveryWriter>();let outcome:string|undefined;
     for(const envelope of proof.observations){
@@ -203,7 +206,7 @@ export class ProtectedRecoveryBoundaryEvidence {
       const writer=hint as RecoveryWriter,p=signed(envelope,this.participantKeys[writer]);
       fields(p,['domain','requestSha256','nonce','authorityId','storeId','rowSha256','ownerAccountId','ownerEpoch','directoryHead','writer','permanentlyFenced','outcome','evidenceSha256','issuedMs','expiresMs']);
       if(p.domain!=='nexowire.lifecycle.legacy-terminal.observation.v1'||!common(p)||p.writer!==writer||p.permanentlyFenced!==true||(p.outcome!=='APPLIED'&&p.outcome!=='NO_EFFECT')||!digest(p.evidenceSha256)||(outcome!==undefined&&outcome!==p.outcome))deny('LEGACY_TERMINAL_OBSERVATION_DENIED');
-      freshness(p,now,max);outcome=p.outcome;seen.add(writer);
+      freshness(p,now,max,expiryNow);outcome=p.outcome;seen.add(writer);
     }
     if(seen.size!==original.required.length)deny('LEGACY_TERMINAL_OBSERVERS_INCOMPLETE');
     return 'TERMINAL_EVIDENCE_MATCHED_MUTATION_UNAVAILABLE';
