@@ -590,6 +590,7 @@ export class ProtectedRecoveryRuntimeAdmission {
    * fence. A prior status or digest is NEVER a permit. No implicit retry. */
   async settleHistoricalOrdinaryWriter(originalScope:unknown,input:OrdinaryWriterSettlement,operatorEvidence:Uint8Array,signal?:AbortSignal){
     assertOutsideLegacyObserver();signal?.throwIfAborted();if(!this.#durable)return deny('DURABLE_PROVIDER_REQUIRED');
+    if(this.#effect?.installerRollback)return deny('INSTALLER_ROLLBACK_SETTLEMENT_REQUIRED');
     const scope=this.#historicalScope(originalScope),v=object(parse(json(input)));
     fields(v,['reservationSha256','outcome','terminalEvidenceSha256']);
     if(v.reservationSha256!==digest(scope)||!['APPLIED','NO_EFFECT'].includes(String(v.outcome))||

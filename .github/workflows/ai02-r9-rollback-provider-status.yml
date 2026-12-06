@@ -1,0 +1,47 @@
+name: AI02 exact rollback provider status
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - 'src/security/recovery-provider-runtime-admission.ts'
+      - 'test/ai02/r9-rollback-provider-status.*'
+      - 'test/ai02/r9-rollback-exact-overlay.py'
+      - 'test/ai02/fixtures/ai03-r9-rollback-exact-overlay.txt'
+      - '.github/workflows/ai02-r9-rollback-provider-status.yml'
+permissions:
+  contents: read
+jobs:
+  status:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ai02
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 5a1b79efa0c6049e596bc7cb45bf9dd8f28874c7
+          path: ai01
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: npm ci --ignore-scripts
+        working-directory: ai02
+      - run: npm run typecheck
+        working-directory: ai02
+      - run: python -m pip install --disable-pip-version-check cryptography==46.0.4
+      - name: Exact provider and new authenticated status readbacks only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C ai01 rev-parse HEAD)" = '5a1b79efa0c6049e596bc7cb45bf9dd8f28874c7'
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          python ai01/test/ai01/r9-exact-provider.py "$PWD/ai02" "$work"
+          python ai02/test/ai02/r9-rollback-exact-overlay.py "$PWD/ai02" "$work"
+          PYTHONPATH="$work" python -u ai02/test/ai02/r9-rollback-provider-status.py
