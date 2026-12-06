@@ -67,7 +67,7 @@ class Cases(host.Cases):
             self.assertEqual(read(self.j)[2]['ordinaryWriter'],row);self.check_target(self.before)
             with self.assertRaises(Exception):self.sup._take_verified_consumption(raw)
             self.await_state('UNKNOWN')
-            print('NX_INSTALLER_R9 actual_AI02_ACK_native_host_13_signed_inventory_inputs_one_use_UNKNOWN PASS',flush=True)
+            print('NX_INSTALLER_R9 final_owner_AI02_ACK_native_delivery_13_signed_inventory_inputs_one_use_UNKNOWN PASS',flush=True)
         finally:
             if proc.poll() is None:proc.kill()
             proc.wait(timeout=5);proc.stderr.close()
@@ -80,7 +80,7 @@ class Cases(host.Cases):
         self.assertIsNone(self.sup._slot);self.assertFalse(self.sup._pipe_ack)
         self.assertEqual(read(self.j)[2]['ordinaryWriter']['scope'],self.scope)
         self.assertEqual(self.host.wait(timeout=5),0)
-        print('NX_INSTALLER_R9 actual_lost_reply_13_artifacts_original_ledger_UNKNOWN_preserved PASS',flush=True)
+        print('NX_INSTALLER_R9 final_owner_lost_reply_13_artifacts_original_ledger_UNKNOWN_preserved PASS',flush=True)
 if __name__=='__main__':
     suite=unittest.TestSuite(Cases(n) for n in Cases.__dict__ if n.startswith('test_installer_'))
     raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())

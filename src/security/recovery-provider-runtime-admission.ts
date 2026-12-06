@@ -72,17 +72,27 @@ function verifiedEnvelope(raw:unknown,key:KeyObject){
  * composition. This is a bounded exact RPC transport, NOT process attestation,
  * an effect executor, or a public IPC listener. The parent owns the exact
  * enrolled supervisor, device TLS principal and fixed provider endpoint. */
+// Module-private delivery capability: callers cannot supply ACK digests or
+// use a public ACK endpoint. Only the strict R9 verifier invokes this symbol.
+const verifiedDelivery=new WeakMap<ProtectedSupervisorStatusPipe,(requestSha256:string,receiptSha256:string,assertFresh:()=>void,remainingMs:number,signal?:AbortSignal)=>Promise<void>>();
 export class ProtectedSupervisorStatusPipe{
-  #used=false;#failed=false;#ackSent=false;
-  #pendingConsumption:Readonly<{requestSha256:string;receiptSha256:string}>|undefined;
+  #used=false;#failed=false;#final=false;
+  #pendingDelivery?:Readonly<{requestSha256:string;receiptSha256:string}>;
+  #abortCleanup?:()=>void;
+  #lost=()=>this.invalidate();
   readonly #input:Readable;readonly #output:Writable;
   constructor(input:Readable,output:Writable){
     if(!(input instanceof Readable)||!(output instanceof Writable)||input.destroyed||output.destroyed)throw Error('RECOVERY_RUNTIME_SUPERVISOR_PIPE_REQUIRED');
     this.#input=input;this.#output=output;input.pause();
+    // Monitor the whole session, including the gap between RPCs and after ACK.
+    input.on('error',this.#lost);input.once('end',this.#lost);input.once('close',this.#lost);
+    output.on('error',this.#lost);output.once('finish',this.#lost);output.once('close',this.#lost);
+    verifiedDelivery.set(this,(...args)=>this.#acknowledge(...args));
   }
-  invalidate(){this.#failed=true;this.#pendingConsumption=undefined;this.#input.destroy();this.#output.destroy();}
+  invalidate(){if(this.#failed)return;this.#failed=true;this.#pendingDelivery=undefined;this.#abortCleanup?.();this.#input.destroy();this.#output.destroy();}
+  #live(){return !this.#failed&&!this.#input.destroyed&&!this.#input.readableEnded&&!this.#output.destroyed&&!this.#output.writableEnded;}
   async exchange(raw:Buffer,timeout:number,signal?:AbortSignal):Promise<Buffer>{
-    if(this.#used||this.#failed||this.#ackSent||this.#pendingConsumption||this.#input.destroyed||this.#output.destroyed||raw.length<1||raw.length>32768||
+    if(this.#used||this.#final||this.#pendingDelivery||!this.#live()||raw.length<1||raw.length>32768||
       raw.includes(10)||!Number.isSafeInteger(timeout)||timeout<100||timeout>2500)return deny('SUPERVISOR_PIPE_DENIED');
     signal?.throwIfAborted();
     const q=object(parse(raw.toString('utf8')));
@@ -90,12 +100,12 @@ export class ProtectedSupervisorStatusPipe{
       !['RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER','ISSUE_ORDINARY_EFFECT','CONSUME_ORDINARY_EFFECT','SETTLE_HISTORICAL_ORDINARY_WRITER'].includes(String(q.action)))return deny('SUPERVISOR_PIPE_DENIED');
     fields(q,['domain','action','authorityId','storeId','nonce','payload']);
     this.#used=true;
-    try{const receipt=await new Promise<Buffer>((resolve,reject)=>{
+    try{const reply=await new Promise<Buffer>((resolve,reject)=>{
       let done=false,buf=Buffer.alloc(0),timer:ReturnType<typeof setTimeout>|undefined;
       const finish=(error?:string,result?:Buffer)=>{
         if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);
         this.#input.pause();this.#input.off('data',data);this.#input.off('error',lost);this.#input.off('end',lost);this.#input.off('close',lost);this.#output.off('error',lost);this.#output.off('close',lost);
-        if(error){this.#failed=true;this.#input.destroy();this.#output.destroy();reject(Error('RECOVERY_RUNTIME_SUPERVISOR_'+error));}
+        if(error){this.invalidate();reject(Error('RECOVERY_RUNTIME_SUPERVISOR_'+error));}
         else resolve(result!);
       };
       const abort=()=>finish('CANCELLED'),lost=()=>finish('UNKNOWN');
@@ -113,44 +123,38 @@ export class ProtectedSupervisorStatusPipe{
       this.#input.resume();
       try{this.#output.write(Buffer.concat([raw,Buffer.from([10])]),e=>{if(e)lost();});}catch{lost();}
     });
-      if(q.action==='CONSUME_ORDINARY_EFFECT'){
-        if(!receipt.equals(Buffer.from(json(parse(receipt.toString('utf8')))))){this.invalidate();return deny('SUPERVISOR_PIPE_DENIED');}
-        this.#pendingConsumption=Object.freeze({requestSha256:sha(raw),receiptSha256:sha(receipt)});
-      }
-      return receipt;
-    }finally{this.#used=false;}
+    if(!this.#live())return deny('SUPERVISOR_PIPE_UNKNOWN');
+    if(q.action==='CONSUME_ORDINARY_EFFECT')this.#pendingDelivery=Object.freeze({requestSha256:sha(raw),receiptSha256:sha(reply)});
+    return reply;
+    }catch(error){this.invalidate();throw error;}finally{this.#used=false;}
   }
-  /** One-way delivery ACK, not effect permission. The native host must
-   * independently match this exact frame and take its live slot once.
-   * Call only after both signed envelopes and the full consumption record
-   * have been validated. No response, no retry, no deadline extension. */
-  async acknowledgeVerifiedConsumption(requestSha256:string,receiptSha256:string,remainingMs:number,signal?:AbortSignal):Promise<void>{
-    if(this.#used||this.#failed||this.#ackSent||!this.#pendingConsumption||this.#input.destroyed||this.#output.destroyed||
-      this.#input.readableEnded||this.#output.writableEnded||requestSha256!==this.#pendingConsumption.requestSha256||
-      receiptSha256!==this.#pendingConsumption.receiptSha256||!Number.isSafeInteger(remainingMs)||remainingMs<1||remainingMs>2000){
-      this.invalidate();return deny('SUPERVISOR_ACK_DENIED');
-    }
-    this.#used=true;this.#ackSent=true;this.#pendingConsumption=undefined;
-    const raw=Buffer.from(json({domain:'nexowire.native-supervisor.effect-pipe.v1',command:'ACK_CONSUMPTION',requestSha256,receiptSha256})+'\n');
+  /** ACK is delivery only; no response, no TAKE, no cached grant. Exact
+   * byte digests are captured inside the live exchange, never caller input. */
+  async #acknowledge(requestSha256:string,receiptSha256:string,assertFresh:()=>void,remainingMs:number,signal?:AbortSignal):Promise<void>{
+    const pending=this.#pendingDelivery;
+    if(!pending||this.#used||this.#final||!this.#live()||pending.requestSha256!==requestSha256||pending.receiptSha256!==receiptSha256){this.invalidate();return deny('SUPERVISOR_DELIVERY_DENIED');}
+    this.#pendingDelivery=undefined;this.#final=true;this.#used=true;
     try{
-      signal?.throwIfAborted();
-      const started=process.hrtime.bigint();
+      signal?.throwIfAborted();assertFresh();
+      if(!Number.isFinite(remainingMs)||remainingMs<=0)return deny('SUPERVISOR_DELIVERY_EXPIRED');
+      // Keep cancellation active for the rest of this session, including
+      // after the write completes. Host independently checks live custody.
+      const cancel=()=>this.invalidate();signal?.addEventListener('abort',cancel,{once:true});
+      this.#abortCleanup=()=>signal?.removeEventListener('abort',cancel);
+      const raw=Buffer.from(json({domain:'nexowire.native-supervisor.effect-pipe.v1',command:'ACK_CONSUMPTION',...pending})+'\n');
       await new Promise<void>((resolve,reject)=>{
-        let done=false,timer:ReturnType<typeof setTimeout>|undefined;
-        const finish=(error?:string)=>{
-          if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);
-          this.#input.off('error',lost);this.#input.off('end',lost);this.#input.off('close',lost);this.#output.off('error',lost);this.#output.off('close',lost);
-          if(error){this.invalidate();reject(Error('RECOVERY_RUNTIME_SUPERVISOR_'+error));}else resolve();
-        };
-        const abort=()=>finish('CANCELLED'),lost=()=>finish('UNKNOWN');
-        this.#input.once('error',lost);this.#input.once('end',lost);this.#input.once('close',lost);
-        this.#output.once('error',lost);this.#output.once('close',lost);
-        signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted){abort();return;}
-        timer=setTimeout(()=>finish('ACK_TIMEOUT'),remainingMs);
-        try{this.#output.write(raw,e=>e?lost():finish());}catch{lost();}
+        let done=false;let timer:ReturnType<typeof setTimeout>|undefined;
+        const finish=(error?:string)=>{if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',aborted);this.#input.off('end',lost);this.#input.off('close',lost);this.#output.off('close',lost);this.#output.off('error',lost);if(error)reject(Error('RECOVERY_RUNTIME_SUPERVISOR_'+error));else resolve();};
+        const lost=()=>finish('DELIVERY_UNKNOWN'),aborted=()=>finish('CANCELLED');
+        signal?.addEventListener('abort',aborted,{once:true});this.#input.once('end',lost);this.#input.once('close',lost);this.#output.once('close',lost);this.#output.once('error',lost);
+        timer=setTimeout(()=>finish('DELIVERY_TIMEOUT'),Math.min(2500,Math.ceil(remainingMs)));
+        if(signal?.aborted||!this.#live()){lost();return;}
+        try{this.#output.write(raw,e=>{if(e)lost();else finish();});}catch{lost();}
       });
-      signal?.throwIfAborted();
-      if(process.hrtime.bigint()-started>=BigInt(remainingMs)*1000000n||this.#failed||this.#input.destroyed||this.#output.destroyed||this.#input.readableEnded||this.#output.writableEnded)return deny('SUPERVISOR_ACK_DENIED');
+      assertFresh();signal?.throwIfAborted();if(!this.#live())return deny('SUPERVISOR_DELIVERY_UNKNOWN');
+      // The host sends no ACK-of-ACK. This means bytes written, not host
+      // acceptance. Keep the input flowing to detect EOF/unsolicited frames.
+      this.#input.on('data',this.#lost);this.#input.resume();
     }catch(error){this.invalidate();throw error;}finally{this.#used=false;}
   }
 }
@@ -431,12 +435,11 @@ export class ProtectedRecoveryRuntimeAdmission {
       if(g.consumptionSha256!==digest(record))return deny('EFFECT_CONSUMPTION_DIGEST_DENIED');
       const expiry=Math.min(innerFresh(g,ticketExpiry),reply.expiresMs,ticketBound);
       reply.assertFresh();signal?.throwIfAborted();
-      const remaining=Math.min(2000,Math.floor(expiry-this.#clock.checked(start).expiryNow));
-      if(remaining<1)return deny('EFFECT_CONSUMPTION_EXPIRED');
-      await f.pipe.acknowledgeVerifiedConsumption(reply.requestSha256,reply.receiptSha256,remaining,signal);
-      reply.assertFresh();signal?.throwIfAborted();
       if(expiry<=this.#clock.checked(start).expiryNow)return deny('EFFECT_CONSUMPTION_EXPIRED');
-      // ACK is a delivery observation, not host TAKE or effect approval.
+      const deliveryFresh=()=>{reply.assertFresh();signal?.throwIfAborted();if(expiry<=this.#clock.checked(start).expiryNow)deny('EFFECT_CONSUMPTION_EXPIRED');};
+      await verifiedDelivery.get(f.pipe)!(reply.requestSha256,reply.receiptSha256,deliveryFresh,expiry-this.#clock.checked(start).expiryNow,signal);
+      // Status only. A successful local ACK write does not prove the host
+      // accepted delivery or took its native slot.
       // Status only. Never expose the signed grant, a slot handle, callback,
       // or an effectAuthorized:true boolean to an unprotected caller.
       return Object.freeze({status:'CONSUMPTION_OBSERVED_UNKNOWN' as const,reservationSha256,consumptionSha256:g.consumptionSha256 as string,effectAuthorized:false as const});

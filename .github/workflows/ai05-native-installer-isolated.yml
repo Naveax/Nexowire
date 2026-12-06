@@ -1,4 +1,4 @@
-name: AI05 R9 installer native host and verified ACK
+name: AI05 R9 final owner installer composition
 on:
   push:
     branches: ['agent/nx-05-native-installer-20261202']
@@ -19,12 +19,12 @@ jobs:
           path: candidate
       - uses: actions/checkout@v4
         with:
-          ref: 2ca2c111d7afa50f1175572ddc406bfc1ad3d70d
+          ref: 5a1b79efa0c6049e596bc7cb45bf9dd8f28874c7
           persist-credentials: false
           path: ai01
       - uses: actions/checkout@v4
         with:
-          ref: f4b06207214e35180c553ebd99981ca994ceb9af
+          ref: a92166994b20ce439abe4f21f4be69cc1e2ad064
           persist-credentials: false
           path: ai02
       - uses: actions/setup-node@v4
@@ -33,13 +33,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Exact AI02 client ACK integration
+      - name: Exact AI02 owner client
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
           $p=(Resolve-Path ai02).Path
-          if((git -C $p rev-parse HEAD:src/security/recovery-provider-runtime-admission.ts).Trim() -cne '8149a4c725e4e3bfc8b5f0abc4a7ebc08abe7ab9'){throw 'AI02_RUNTIME_PIN'}
-          Copy-Item -LiteralPath 'candidate/src/security/recovery-provider-runtime-admission.ts' -Destination 'ai02/src/security/recovery-provider-runtime-admission.ts'
+          if((git -C $p rev-parse HEAD:src/security/recovery-provider-runtime-admission.ts).Trim() -cne '20289d7c60b9d278aef3b7345483bb6b9b3c4934'){throw 'AI02_RUNTIME_PIN'}
+          $candidate=(Resolve-Path candidate).Path
+          if((git -C $candidate rev-parse HEAD:src/security/recovery-provider-runtime-admission.ts).Trim() -cne '20289d7c60b9d278aef3b7345483bb6b9b3c4934'){throw 'CANDIDATE_AI02_PIN'}
           Copy-Item -LiteralPath 'candidate/test/ai05/r9-installer-ack-client.cjs' -Destination 'ai02/test/ai02/r9-installer-ack-client.cjs'
       - run: npm ci --ignore-scripts
         working-directory: ai02
@@ -62,12 +63,12 @@ jobs:
           $repo=(Resolve-Path ai01).Path
           $ai02=(Resolve-Path ai02).Path
           if((git -C $candidate rev-parse HEAD).Trim() -cne '${{ github.sha }}'){throw 'HEAD_MISMATCH'}
-          if((git -C $repo rev-parse HEAD).Trim() -cne '2ca2c111d7afa50f1175572ddc406bfc1ad3d70d'){throw 'AI01_HEAD_MISMATCH'}
-          if((git -C $ai02 rev-parse HEAD).Trim() -cne 'f4b06207214e35180c553ebd99981ca994ceb9af'){throw 'AI02_HEAD_MISMATCH'}
+          if((git -C $repo rev-parse HEAD).Trim() -cne '5a1b79efa0c6049e596bc7cb45bf9dd8f28874c7'){throw 'AI01_HEAD_MISMATCH'}
+          if((git -C $ai02 rev-parse HEAD).Trim() -cne 'a92166994b20ce439abe4f21f4be69cc1e2ad064'){throw 'AI02_HEAD_MISMATCH'}
           if((git -C $ai02 rev-parse HEAD:src/security/installer-ordinary-intent.ts).Trim() -cne '319f8c1be0ad5f6c1dd6865de7fcb790a7add14c'){throw 'AI02_CODEC_PIN_MISMATCH'}
-          if((git -C $candidate rev-parse HEAD:src/security/protected-supervisor-transport.py).Trim() -cne '7167dbc8775285311756dce9093ca86804292a54'){throw 'AI01_TRANSPORT_PIN'}
-          if((git -C $candidate rev-parse HEAD:native/windows-protected-supervisor-worker.c).Trim() -cne 'fbe89979917794281d976b4d5d01b40e7bc3ba43'){throw 'AI01_WORKER_PIN'}
-          if((git -C $candidate rev-parse HEAD:native/windows-protected-supervisor-worker-launch.h).Trim() -cne '5f2dd3926cad123914142667038f5227f4465e36'){throw 'AI01_LAUNCHER_PIN'}
+          if((git -C $candidate rev-parse HEAD:src/security/protected-supervisor-transport.py).Trim() -cne '94a4862dd59a50a334bae8876ac2b702cdf5370d'){throw 'AI01_TRANSPORT_PIN'}
+          if((git -C $candidate rev-parse HEAD:native/windows-protected-supervisor-worker.c).Trim() -cne '2367f12be1fa73b229ab3082244dea8aa1a69d50'){throw 'AI01_WORKER_PIN'}
+          if((git -C $candidate rev-parse HEAD:native/windows-protected-supervisor-worker-launch.h).Trim() -cne '0ee204946bbf96c20069ad01b0d3fc374935012d'){throw 'AI01_LAUNCHER_PIN'}
           $work=Join-Path $env:RUNNER_TEMP ('nx-supervisor-tls-'+[guid]::NewGuid().ToString('N'))
           New-Item -ItemType Directory -Path $work | Out-Null
           try{

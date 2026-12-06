@@ -10,6 +10,8 @@
 #include "windows-ordinary-writer-r6-history.h"
 #include "windows-ordinary-writer-r6-archive.h"
 #include "windows-protected-supervisor.h"
+#include "windows-installer-lifecycle-custody.h"
+#include "windows-installer-supervisor-binding.h"
 #include <stdio.h>
 static int hex_digit(wchar_t c){
   if(c>=L'0'&&c<=L'9')return (int)(c-L'0');
@@ -47,7 +49,7 @@ static BOOL live(NX_PROTECTED_SUPERVISOR *s){
 typedef struct NX_R9_SLOT {
   DWORD phase,next_stage;
   HANDLE original;
-  BYTE principal[32],reserve_request[32],request[32];
+  BYTE principal[32],reserve_request[32],request[32],receipt[32];
 } NX_R9_SLOT;
 static BOOL effect_observe(NX_PROTECTED_SUPERVISOR *s,NX_R9_SLOT *g,const wchar_t *line){
   wchar_t op[24],a[65],b[65],c[65],extra[2];
@@ -69,6 +71,18 @@ static BOOL effect_observe(NX_PROTECTED_SUPERVISOR *s,NX_R9_SLOT *g,const wchar_
        memcmp(request,g->request,32))return FALSE;
     ++g->next_stage;return TRUE;
   }
+  if(n==4&&(!wcscmp(op,L"EFFECT_OBSERVED")||!wcscmp(op,L"EFFECT_DELIVERY")||!wcscmp(op,L"EFFECT_TAKE_DELIVERED"))){
+    BYTE receipt[32];
+    if(!decode(a,request,32)||!decode(b,principal,32)||!decode(c,receipt,32)||
+       memcmp(request,g->request,32)||memcmp(principal,g->principal,32)||!nx_ordinary_nonzero(receipt))return FALSE;
+    if(!wcscmp(op,L"EFFECT_OBSERVED")&&g->phase==5){
+      memcpy(g->receipt,receipt,32);g->phase=6;return TRUE;
+    }
+    if(memcmp(receipt,g->receipt,32))return FALSE;
+    if(!wcscmp(op,L"EFFECT_DELIVERY")&&g->phase==6){g->phase=7;return TRUE;}
+    if(!wcscmp(op,L"EFFECT_TAKE_DELIVERED")&&g->phase==7){g->phase=8;return TRUE;}
+    return FALSE;
+  }
   if(n!=3||!decode(a,request,32)||!decode(b,principal,32)||
      memcmp(request,g->request,32)||memcmp(principal,g->principal,32))return FALSE;
   if(!wcscmp(op,L"EFFECT_END")&&g->next_stage==12&&(g->phase==1||g->phase==4)){
@@ -77,7 +91,8 @@ static BOOL effect_observe(NX_PROTECTED_SUPERVISOR *s,NX_R9_SLOT *g,const wchar_
   if(!wcscmp(op,L"EFFECT_OBSERVED")&&(g->phase==2||g->phase==5)){
     ++g->phase;return TRUE;
   }
-  if(!wcscmp(op,L"EFFECT_TAKE")&&g->phase==6){g->phase=7;return TRUE;}
+  /* Direct historical LAB ABI only. Protected relay rejects this command. */
+  if(!wcscmp(op,L"EFFECT_TAKE")&&g->phase==6&&!nx_ordinary_nonzero(g->receipt)){g->phase=8;return TRUE;}
   return FALSE;
 }
 static BOOL ordinary(NX_PROTECTED_SUPERVISOR *s,NX_R9_SLOT *g,const wchar_t *line){
@@ -138,10 +153,47 @@ static BOOL historical(NX_PROTECTED_SUPERVISOR *s,const wchar_t *line,BOOL *obse
     return nx_supervisor_history_end(s,&binding);
   return FALSE;
 }
+/* Private installer composition, no effect executor. Hold the exact 13
+ * approved artifacts in the SAME worker as the enrolled descriptor. Never
+ * reopen from an HTTP request or turn the local slot into a product permit. */
+typedef struct NX_R9_INSTALLER_FILES {
+  NX_HELD_FILE held[NX_INSTALLER_RELEASE_FILES];
+  NX_HELD_FILE *refs[NX_INSTALLER_RELEASE_FILES];
+  NX_INSTALLER_RELEASE_CUSTODY custody;
+  NX_INSTALLER_ORIGINAL_INTENT intent;
+  HANDLE descriptor;
+} NX_R9_INSTALLER_FILES;
+static void installer_files_close(NX_R9_INSTALLER_FILES *i){
+  for(DWORD n=0;n<NX_INSTALLER_RELEASE_FILES;n++)nx_v6_close_file(&i->held[n]);
+}
+static BOOL installer_files_live(NX_R9_INSTALLER_FILES *i,NX_PROTECTED_SUPERVISOR *s){
+  return live(s)&&s->role==NX_SUPERVISOR_MANUAL&&
+    i->descriptor==s->ordinary.fence.held.file&&
+    nx_installer_release_live(&i->custody,FALSE)&&
+    nx_installer_original_match(&i->custody,&i->intent,s->ordinary.binding.operation_nonce,s->ordinary.binding.intent)&&
+    !memcmp(i->intent.registration,s->enrollment.registration_sha256,32);
+}
+static BOOL installer_files_open(NX_R9_INSTALLER_FILES *i,NX_PROTECTED_SUPERVISOR *s,wchar_t **argv){
+  if(s->role!=NX_SUPERVISOR_MANUAL||wcslen(argv[11])!=1||argv[11][0]<L'1'||argv[11][0]>L'3'||wcslen(argv[12])!=36)return FALSE;
+  i->intent.action=(BYTE)(argv[11][0]-L'0');
+  for(size_t n=0;n<36;n++){if(argv[12][n]>127)return FALSE;i->intent.attempt_id[n]=(char)argv[12][n];}
+  memcpy(i->intent.nonce,s->ordinary.binding.operation_nonce,32);
+  memcpy(i->intent.registration,s->enrollment.registration_sha256,32);
+  if(!decode(argv[13],i->intent.file_identity,32)||!decode(argv[14],i->intent.ledger_evidence,32)||
+     !decode(argv[15],i->intent.policy,32)||!decode(argv[16],i->intent.release_set,32))return FALSE;
+  for(DWORD n=0;n<NX_INSTALLER_RELEASE_FILES;n++){
+    BYTE sha[32];if(!decode(argv[18+n*2],sha,32)||!nx_ordinary_nonzero(sha)||
+      !nx_v6_hold_file(argv[17+n*2],sha,&i->held[n]))return FALSE;
+    i->refs[n]=&i->held[n];
+  }
+  i->descriptor=s->ordinary.fence.held.file;
+  return nx_installer_release_attach(&i->custody,i->refs)&&installer_files_live(i,s);
+}
 int wmain(int argc,wchar_t **argv){
   if(!pipe_io()||argc<2)return 64;
   BOOL history=argc==20&&!wcscmp(argv[1],L"--historical");
-  if(!history&&(argc!=11||wcscmp(argv[1],L"--ordinary")))return 64;
+  BOOL installer=argc==43&&!wcscmp(argv[1],L"--ordinary-installer");
+  if(!history&&!installer&&(argc!=11||wcscmp(argv[1],L"--ordinary")))return 64;
   wchar_t *end=NULL;unsigned long role=wcstoul(argv[2],&end,10);
   if(!argv[2][0]||!end||*end||role<1||role>6)return 64;
   NX_SUPERVISOR_ENROLLED_FILE e={0};NX_ORDINARY_BINDING b={0};
@@ -162,16 +214,25 @@ int wmain(int argc,wchar_t **argv){
     else return 64;
     if(!nx_supervisor_open_history(&s,(NX_SUPERVISOR_WRITER)role,argv[3],&e,argv[16],&archive_id,&h))return 65;
   }else if(!nx_supervisor_open_ordinary(&s,(NX_SUPERVISOR_WRITER)role,argv[3],&e,&b))return 65;
+  NX_R9_INSTALLER_FILES installer_files={0};
+  if(installer&&!installer_files_open(&installer_files,&s,argv)){
+    nx_supervisor_fail(&s);nx_supervisor_close(&s);installer_files_close(&installer_files);return 65;
+  }
   BOOL observed=FALSE;NX_R9_SLOT effect={0};
   reply("HELD_STATUS_ONLY");
   wchar_t line[384];
   while(fgetws(line,384,stdin)){
     if(!wcscmp(line,L"CLOSE\n")){
       BOOL settled=history?observed&&history_live(&s):s.ordinary.phase==NX_ORDINARY_SETTLED;
-      nx_supervisor_close(&s);reply(settled?"CLOSED_SETTLED_STATUS_ONLY":"CLOSED_UNKNOWN");return 0;
+      if(installer&&!installer_files_live(&installer_files,&s))settled=FALSE;
+      nx_supervisor_close(&s);installer_files_close(&installer_files);reply(settled?"CLOSED_SETTLED_STATUS_ONLY":"CLOSED_UNKNOWN");return 0;
     }
-    if(!(history?historical(&s,line,&observed):ordinary(&s,&effect,line))){nx_supervisor_fail(&s);nx_supervisor_close(&s);reply("DENIED_UNKNOWN");return 66;}
+    if((installer&&!installer_files_live(&installer_files,&s))||
+       !(history?historical(&s,line,&observed):ordinary(&s,&effect,line))||
+       (installer&&!installer_files_live(&installer_files,&s))){
+      nx_supervisor_fail(&s);nx_supervisor_close(&s);installer_files_close(&installer_files);reply("DENIED_UNKNOWN");return 66;
+    }
     reply("MATCHED_STATUS_ONLY");
   }
-  nx_supervisor_close(&s);return 67;
+  nx_supervisor_close(&s);installer_files_close(&installer_files);return 67;
 }
