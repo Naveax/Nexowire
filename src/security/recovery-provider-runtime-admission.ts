@@ -73,15 +73,16 @@ function verifiedEnvelope(raw:unknown,key:KeyObject){
  * an effect executor, or a public IPC listener. The parent owns the exact
  * enrolled supervisor, device TLS principal and fixed provider endpoint. */
 export class ProtectedSupervisorStatusPipe{
-  #used=false;#failed=false;
+  #used=false;#failed=false;#terminal=false;
+  #delivery?:Readonly<{requestSha256:string;receiptSha256:string}>;
   readonly #input:Readable;readonly #output:Writable;
   constructor(input:Readable,output:Writable){
     if(!(input instanceof Readable)||!(output instanceof Writable)||input.destroyed||output.destroyed)throw Error('RECOVERY_RUNTIME_SUPERVISOR_PIPE_REQUIRED');
     this.#input=input;this.#output=output;input.pause();
   }
-  invalidate(){this.#failed=true;this.#input.destroy();this.#output.destroy();}
+  invalidate(){this.#failed=true;this.#delivery=undefined;this.#input.destroy();this.#output.destroy();}
   async exchange(raw:Buffer,timeout:number,signal?:AbortSignal):Promise<Buffer>{
-    if(this.#used||this.#failed||this.#input.destroyed||this.#output.destroyed||raw.length<1||raw.length>32768||
+    if(this.#used||this.#failed||this.#terminal||this.#delivery||this.#input.destroyed||this.#output.destroyed||raw.length<1||raw.length>32768||
       raw.includes(10)||!Number.isSafeInteger(timeout)||timeout<100||timeout>2500)return deny('SUPERVISOR_PIPE_DENIED');
     signal?.throwIfAborted();
     const q=object(parse(raw.toString('utf8')));
@@ -95,7 +96,10 @@ export class ProtectedSupervisorStatusPipe{
         if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);
         this.#input.pause();this.#input.off('data',data);this.#input.off('error',lost);this.#input.off('end',lost);this.#input.off('close',lost);this.#output.off('error',lost);this.#output.off('close',lost);
         if(error){this.#failed=true;this.#input.destroy();this.#output.destroy();reject(Error('RECOVERY_RUNTIME_SUPERVISOR_'+error));}
-        else resolve(result!);
+        else {
+          if(q.action==='CONSUME_ORDINARY_EFFECT')this.#delivery=Object.freeze({requestSha256:sha(raw),receiptSha256:sha(result!)});
+          resolve(result!);
+        }
       };
       const abort=()=>finish('CANCELLED'),lost=()=>finish('UNKNOWN');
       const data=(chunk:Buffer|string)=>{
@@ -113,6 +117,36 @@ export class ProtectedSupervisorStatusPipe{
       try{this.#output.write(Buffer.concat([raw,Buffer.from([10])]),e=>{if(e)lost();});}catch{lost();}
     });}finally{this.#used=false;}
   }
+  /** Exact one-way delivery acknowledgement, never a grant. Called only
+   * after the R9 client has independently verified both signatures,
+   * the complete consumption record and strict freshness. No next RPC. */
+  async acknowledgeConsumption(requestSha256:string,receiptSha256:string,timeout:number,signal?:AbortSignal):Promise<void>{
+    const slot=this.#delivery;
+    this.#delivery=undefined;this.#terminal=true;
+    if(this.#used||this.#failed||!slot||this.#input.destroyed||this.#input.readableEnded||this.#output.destroyed||
+      slot.requestSha256!==requestSha256||slot.receiptSha256!==receiptSha256||
+      !Number.isSafeInteger(timeout)||timeout<1||timeout>2500){this.invalidate();return deny('SUPERVISOR_DELIVERY_DENIED');}
+    const raw=Buffer.from(json({domain:'nexowire.native-supervisor.effect-pipe.v1',command:'ACK_CONSUMPTION',requestSha256,receiptSha256})+'\n');
+    this.#used=true;
+    try{
+      await new Promise<void>((resolve,reject)=>{
+        let done=false,timer:ReturnType<typeof setTimeout>|undefined;
+        const finish=(error?:string)=>{
+          if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);
+          this.#input.off('error',lost);this.#input.off('close',lost);this.#input.off('end',lost);
+          this.#output.off('error',lost);this.#output.off('close',lost);
+          if(error){this.invalidate();reject(Error('RECOVERY_RUNTIME_SUPERVISOR_DELIVERY_'+error));}else resolve();
+        };
+        const abort=()=>finish('CANCELLED'),lost=()=>finish('UNKNOWN');
+        signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted){abort();return;}
+        this.#input.once('error',lost);this.#input.once('close',lost);this.#input.once('end',lost);
+        this.#output.once('error',lost);this.#output.once('close',lost);
+        timer=setTimeout(()=>finish('TIMEOUT'),timeout);
+        try{this.#output.write(raw,e=>e?lost():finish());}catch{lost();}
+      });
+    }finally{this.#used=false;}
+  }
+
 }
 
 // A remote signer is a pinned transport, never a locally supplied signing
@@ -153,7 +187,7 @@ function channel(config:RecoveryProviderEndpoint,path:string,domain:string,r:Pic
     if(p.domain!==domain||p.action!==action||p.authorityId!==r.authorityId||p.storeId!==r.storeId||p.nonce!==req.nonce||p.requestSha256!==sha(raw)||late())deny('BINDING_DENIED');
     const time=clock.checked(clockStart);const expiresMs=validateRecoveryRuntimeFreshness(p,time.now,undefined,time.expiryNow);
     const assertFresh=()=>{try{signal?.throwIfAborted();if(late())deny('LATE');const current=clock.checked(clockStart);validateRecoveryRuntimeFreshness(p,current.now,undefined,current.expiryNow);}catch(e){supervisor?.invalidate();throw e;}};
-    return {value:object(p.result),expiresMs,receipt,assertFresh,requestNonce:req.nonce,requestSha256:sha(raw)};
+    return {value:object(p.result),expiresMs,receipt,assertFresh,requestNonce:req.nonce,requestSha256:sha(raw),receiptSha256:sha(body)};
     }catch(e){supervisor?.invalidate();throw e;}
   };
 }
@@ -390,6 +424,11 @@ export class ProtectedRecoveryRuntimeAdmission {
         consumptionNonce:reply.requestNonce,consumptionConsentSha256:g.consentSha256,consumptionBinding:g.liveBinding};
       if(g.consumptionSha256!==digest(record))return deny('EFFECT_CONSUMPTION_DIGEST_DENIED');
       const expiry=Math.min(innerFresh(g,ticketExpiry),reply.expiresMs,ticketBound);
+      reply.assertFresh();signal?.throwIfAborted();
+      if(expiry<=this.#clock.checked(start).expiryNow)return deny('EFFECT_CONSUMPTION_EXPIRED');
+      const remaining=Math.floor(expiry-this.#clock.checked(start).expiryNow);
+      if(remaining<1)return deny('EFFECT_CONSUMPTION_EXPIRED');
+      await f.pipe.acknowledgeConsumption(reply.requestSha256,reply.receiptSha256,Math.min(2500,remaining),signal);
       reply.assertFresh();signal?.throwIfAborted();
       if(expiry<=this.#clock.checked(start).expiryNow)return deny('EFFECT_CONSUMPTION_EXPIRED');
       // Status only. Never expose the signed grant, a slot handle, callback,
