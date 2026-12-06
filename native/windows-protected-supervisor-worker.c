@@ -49,7 +49,7 @@ static BOOL live(NX_PROTECTED_SUPERVISOR *s){
 typedef struct NX_R9_SLOT {
   DWORD phase,next_stage;
   HANDLE original;
-  BYTE principal[32],reserve_request[32],request[32];
+  BYTE principal[32],reserve_request[32],request[32],receipt[32];
 } NX_R9_SLOT;
 static BOOL effect_observe(NX_PROTECTED_SUPERVISOR *s,NX_R9_SLOT *g,const wchar_t *line){
   wchar_t op[24],a[65],b[65],c[65],extra[2];
@@ -71,6 +71,18 @@ static BOOL effect_observe(NX_PROTECTED_SUPERVISOR *s,NX_R9_SLOT *g,const wchar_
        memcmp(request,g->request,32))return FALSE;
     ++g->next_stage;return TRUE;
   }
+  if(n==4&&(!wcscmp(op,L"EFFECT_OBSERVED")||!wcscmp(op,L"EFFECT_DELIVERY")||!wcscmp(op,L"EFFECT_TAKE_DELIVERED"))){
+    BYTE receipt[32];
+    if(!decode(a,request,32)||!decode(b,principal,32)||!decode(c,receipt,32)||
+       memcmp(request,g->request,32)||memcmp(principal,g->principal,32)||!nx_ordinary_nonzero(receipt))return FALSE;
+    if(!wcscmp(op,L"EFFECT_OBSERVED")&&g->phase==5){
+      memcpy(g->receipt,receipt,32);g->phase=6;return TRUE;
+    }
+    if(memcmp(receipt,g->receipt,32))return FALSE;
+    if(!wcscmp(op,L"EFFECT_DELIVERY")&&g->phase==6){g->phase=7;return TRUE;}
+    if(!wcscmp(op,L"EFFECT_TAKE_DELIVERED")&&g->phase==7){g->phase=8;return TRUE;}
+    return FALSE;
+  }
   if(n!=3||!decode(a,request,32)||!decode(b,principal,32)||
      memcmp(request,g->request,32)||memcmp(principal,g->principal,32))return FALSE;
   if(!wcscmp(op,L"EFFECT_END")&&g->next_stage==12&&(g->phase==1||g->phase==4)){
@@ -79,7 +91,8 @@ static BOOL effect_observe(NX_PROTECTED_SUPERVISOR *s,NX_R9_SLOT *g,const wchar_
   if(!wcscmp(op,L"EFFECT_OBSERVED")&&(g->phase==2||g->phase==5)){
     ++g->phase;return TRUE;
   }
-  if(!wcscmp(op,L"EFFECT_TAKE")&&g->phase==6){g->phase=7;return TRUE;}
+  /* Direct historical LAB ABI only. Protected relay rejects this command. */
+  if(!wcscmp(op,L"EFFECT_TAKE")&&g->phase==6&&!nx_ordinary_nonzero(g->receipt)){g->phase=8;return TRUE;}
   return FALSE;
 }
 static BOOL ordinary(NX_PROTECTED_SUPERVISOR *s,NX_R9_SLOT *g,const wchar_t *line){

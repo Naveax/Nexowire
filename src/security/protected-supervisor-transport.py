@@ -304,7 +304,7 @@ class Supervisor:
         self.native.command('STAGE '+str(self.stage)+' '+request_sha+' '+principal)
     def _end_rpc(self,request_sha,principal):
         self.native.command('END '+request_sha+' '+principal)
-    def _observed_rpc(self,q,expires):
+    def _observed_rpc(self,q,expires,receipt):
         self.native.command('OBSERVED')
     def observe(self,message,peer):
         # Authenticate before touching the session, including on errors.
@@ -393,7 +393,7 @@ class Supervisor:
                 issued,expires=v['issuedMs'],v['expiresMs']
                 need(type(issued) is int and type(expires) is int and issued<=utc()<expires and 0<expires-issued<=2000)
                 wanted=self._result(q,v['result'])
-                self._observed_rpc(q,expires)
+                self._observed_rpc(q,expires,raw)
                 need(utc()<expires)
                 self.state=wanted;self.active=None;self.binding=None;self.rpc_ended=False;self.expected=None
                 return v['result'].copy()
@@ -613,12 +613,12 @@ class EffectSupervisor(Supervisor):
         self.consent=consent;self.signer=signer
         self._observer_nonces=set();self._common=None;self._ticket=None;self._ticket_value=None
         self._ticket_deadline=None;self._slot=None;self._submit_started=None
-        self._pipe_owner=None;self._pipe_ack=False
+        self._pipe_owner=None;self._pipe_ack=False;self._delivery_receipt=None
         super().__init__(e,scope,native_host=native_host,installer=installer)
         self.session_binding=digest(['nexowire.native-supervisor.session.v1',secrets.token_hex(32),
             self.scope_sha,e.device_principal,e.worker_sha256,e.descriptor_sha256,str(self.native.pid)])
     def _abort(self):
-        self._slot=None;self._ticket=None;self._pipe_ack=False
+        self._slot=None;self._ticket=None;self._pipe_ack=False;self._delivery_receipt=None
         super()._abort()
     def _validate(self,q,principal):
         if q.get('action')==RESERVE:return super()._validate(q,principal)
@@ -709,9 +709,12 @@ class EffectSupervisor(Supervisor):
         need(v['consumptionSha256']==digest(record))
         self._slot=(canonical(q),v['consumptionSha256'],e,min(self._ticket_deadline,mono+(e-now)/1000))
         return 'CONSUMED'
-    def _observed_rpc(self,q,expires):
-        if q['action']==RESERVE:return super()._observed_rpc(q,expires)
-        self.native.command('EFFECT_OBSERVED '+digest(q)+' '+self.e.device_principal)
+    def _observed_rpc(self,q,expires,receipt):
+        if q['action']==RESERVE:return super()._observed_rpc(q,expires,receipt)
+        cmd='EFFECT_OBSERVED '+digest(q)+' '+self.e.device_principal
+        if q['action']==CONSUME_EFFECT and self._pipe_owner is not None:
+            self._delivery_receipt=sha(receipt);cmd+=' '+self._delivery_receipt
+        self.native.command(cmd)
         if q['action']==CONSUME_EFFECT:
             raw,consumed,e,deadline=self._slot
             now=utc();mono=time.monotonic();need(now<min(e,expires) and mono<deadline)
@@ -729,7 +732,12 @@ class EffectSupervisor(Supervisor):
                 expected,consumed,expires,deadline=self._slot
                 self._slot=None;self._ticket=None
                 need(raw==expected and utc()<expires and time.monotonic()<deadline)
-                self.native.command('EFFECT_TAKE '+sha(raw)+' '+self.e.device_principal)
+                if self._pipe_owner is not None:
+                    need(is_digest(self._delivery_receipt))
+                    self.native.command('EFFECT_TAKE_DELIVERED '+sha(raw)+' '+self.e.device_principal+' '+self._delivery_receipt)
+                else:
+                    need(type(self.native) is NativeWorker)
+                    self.native.command('EFFECT_TAKE '+sha(raw)+' '+self.e.device_principal)
                 need(utc()<expires and time.monotonic()<deadline and
                      (self._pipe_owner is None or not self._pipe_owner._stopped.is_set()))
                 self.state='CONSUMED_TAKEN'
@@ -817,7 +825,8 @@ class PrivateEffectExchange:
             need(not self._stopped.is_set() and self.supervisor.state=='CONSUMED' and
                  self.supervisor._slot==remaining and self.supervisor._pipe_owner is self and
                  utc()<remaining[2] and time.monotonic()<deadline)
-            self.supervisor.native.command('CHECK')
+            need(self.supervisor._delivery_receipt==sha(receipt))
+            self.supervisor.native.command('EFFECT_DELIVERY '+sha(raw)+' '+self.supervisor.e.device_principal+' '+sha(receipt))
             need(not self._stopped.is_set() and utc()<remaining[2] and time.monotonic()<deadline)
             self.supervisor._pipe_ack=True
         with self._lock:

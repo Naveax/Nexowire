@@ -142,14 +142,16 @@ static BOOL nx_worker_start_fixed(NX_WORKER_LAUNCH *s,wchar_t *command){
   if(!nx_v6_open_channel(&s->input)||!nx_v6_open_channel(&s->output)||!nx_v6_open_channel(&s->errors))goto done;
   HANDLE inherit[3]={s->input.read_end,s->output.write_end,s->errors.write_end};
   for(DWORD i=0;i<3;++i)if(!SetHandleInformation(inherit[i],HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT))goto done;
-  InitializeProcThreadAttributeList(NULL,1,0,&bytes);if(!bytes)goto done;
+  InitializeProcThreadAttributeList(NULL,2,0,&bytes);if(!bytes)goto done;
   list=HeapAlloc(GetProcessHeap(),0,bytes);if(!list)goto done;
-  if(!InitializeProcThreadAttributeList(list,1,0,&bytes))goto done;
+  if(!InitializeProcThreadAttributeList(list,2,0,&bytes))goto done;
   attrs=TRUE;
   if(!UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherit,sizeof(inherit),NULL,NULL))goto done;
   s->job=CreateJobObjectW(NULL,NULL);if(!s->job)goto done;
   limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
   if(!SetInformationJobObject(s->job,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))goto done;
+  /* Atomically enroll the root in its Job at process creation. */
+  if(!UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&s->job,sizeof(s->job),NULL,NULL))goto done;
   si.StartupInfo.cb=sizeof(si);si.StartupInfo.dwFlags=STARTF_USESTDHANDLES;
   si.StartupInfo.hStdInput=inherit[0];si.StartupInfo.hStdOutput=inherit[1];si.StartupInfo.hStdError=inherit[2];si.lpAttributeList=list;
   if(!CreateProcessW(s->path,command,NULL,NULL,TRUE,CREATE_SUSPENDED|CREATE_NO_WINDOW|
@@ -158,7 +160,7 @@ static BOOL nx_worker_start_fixed(NX_WORKER_LAUNCH *s,wchar_t *command){
   FILETIME c={0},x={0},k={0},u={0};
   if(!GetProcessTimes(s->process,&c,&x,&k,&u))goto done;
   s->creation=((ULONGLONG)c.dwHighDateTime<<32)|c.dwLowDateTime;
-  if(!AssignProcessToJobObject(s->job,s->process)||!nx_worker_process_live(s))goto done;
+  if(!nx_worker_process_live(s))goto done;
   CloseHandle(s->input.read_end);s->input.read_end=NULL;
   CloseHandle(s->output.write_end);s->output.write_end=NULL;
   CloseHandle(s->errors.write_end);s->errors.write_end=NULL;
@@ -233,7 +235,8 @@ static BOOL nx_worker_write_command(NX_WORKER_LAUNCH *s,const char *command){
 }
 static BOOL nx_worker_relay_observation(NX_WORKER_LAUNCH *s,const char *command){
   char reply[64];
-  if(!command||!strcmp(command,"CLOSE")||!nx_worker_write_command(s,command)||
+  /* No legacy unacknowledged take on a protected host relay. */
+  if(!command||!strcmp(command,"CLOSE")||!strncmp(command,"EFFECT_TAKE ",12)||!strcmp(command,"EFFECT_TAKE")||!nx_worker_write_command(s,command)||
      !nx_worker_read_frame(s,reply,sizeof(reply),FALSE)||!nx_worker_line_equal(reply,"MATCHED_STATUS_ONLY")||
      !nx_worker_process_live(s))return nx_worker_launch_fail(s);
   return TRUE;
