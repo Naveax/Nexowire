@@ -1,7 +1,7 @@
 name: AI01 R9 exact owner phase union and terminal settlement
 on:
   push:
-    branches: ['agent/nx-01-r9-final-product-composition-20261206']
+    branches: ['agent/nx-01-r9-final-product-composition-20261206', 'agent/nx-01-r9-scm-runtime-custody-20261207']
     paths:
       - 'native/windows-protected-supervisor-worker-launch.h'
       - 'test/fixtures/windows-protected-supervisor-host-relay-lab.c'
@@ -30,7 +30,7 @@ jobs:
           path: ai01
       - uses: actions/checkout@v4
         with:
-          ref: 239d0224ee14d90206bab0f39bb096f13f3fdcad
+          ref: 81bdfce2d891258cff999461be5ba735ecef1f3d
           persist-credentials: false
           path: ai02
       - uses: actions/checkout@v4
@@ -65,9 +65,19 @@ jobs:
           $ai02=(Resolve-Path ai02).Path
           $ai05=(Resolve-Path ai05).Path
           if((git -C $repo rev-parse HEAD).Trim() -cne '${{ github.sha }}'){throw 'HEAD_MISMATCH'}
-          if((git -C $ai02 rev-parse HEAD).Trim() -cne '239d0224ee14d90206bab0f39bb096f13f3fdcad'){throw 'AI02_ACK_HEAD_MISMATCH'}
+          if((git -C $ai02 rev-parse HEAD).Trim() -cne '81bdfce2d891258cff999461be5ba735ecef1f3d'){throw 'AI02_ACK_HEAD_MISMATCH'}
           if((git -C $ai05 rev-parse HEAD).Trim() -cne '8c88d526383969801c361464e7f55b5c8563fed4'){throw 'AI05_HEAD_MISMATCH'}
-          if((git -C $repo rev-parse 'HEAD:src/security/recovery-provider-runtime-admission.ts').Trim() -cne '7c063dfa034ddf9e76b9d200d019cbcc00068519'){throw 'AI02_OWNER_BLOB_MISMATCH'}
+          if((git -C $repo rev-parse 'HEAD:src/security/recovery-provider-runtime-admission.ts').Trim() -cne '922858f3af89c3d2b7b0da7e7c739b2f7ae33186'){throw 'AI02_OWNER_BLOB_MISMATCH'}
+          if((git -C $ai02 rev-parse 'HEAD:src/security/recovery-provider-runtime-admission.ts').Trim() -cne '922858f3af89c3d2b7b0da7e7c739b2f7ae33186'){throw 'AI02_OWNER_SOURCE_MISMATCH'}
+          # The native source stays owned by AI01; the historical AI05 helper pin
+          # is intentionally unchanged for this isolated rollback union LAB.
+          $pins=@{
+            'src/security/protected-supervisor-transport.py'='8507df6133094238128641ca94261459ebe3b65c'
+            'native/windows-protected-supervisor-worker.c'='ffcbf9d3abe509c27dd61b7d42e2c8cf16249f9b'
+            'native/windows-protected-supervisor-worker-launch.h'='cc7fd83bc7648d8abc9caafc66212b3fa537b617'
+            'native/windows-protected-supervisor-service-custody.h'='a6a168ac513b91de0f902e8e940180a9f5b49f96'
+          }
+          foreach($p in $pins.Keys){if((git -C $repo rev-parse ('HEAD:'+$p)).Trim() -cne $pins[$p]){throw "AI01_NATIVE_PIN_MISMATCH $p"}}
           $env:NX_AI02=$ai02
           $work=Join-Path $env:RUNNER_TEMP ('nx-supervisor-tls-'+[guid]::NewGuid().ToString('N'))
           New-Item -ItemType Directory -Path $work | Out-Null

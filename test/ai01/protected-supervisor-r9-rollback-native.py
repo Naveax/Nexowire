@@ -57,7 +57,10 @@ class Cases(delivery.Cases):
         original.update(releaseFileSha256=[z for _,z in self.artifacts],head=v['head'])
         c['durableOperations']['ordinaryEffect']={**self.c['ordinaryEffect'],'installerIntent':{'binding':b,'original':original}}
         if phase:
+            # Use the same full forward record already verified by the Python owner.
+            self.assertEqual(self.sup._rollback_forward,self.forward_record)
             c['durableOperations']['ordinaryEffect']['installerRollback']={'phase':phase,
+                'forwardRecord':parse(canonical(self.forward_record)),
                 'forwardConsumptionSha256':dh(self.forward_record),'forwardSessionBinding':self.forward_record['sessionBinding'],
                 'forwardTerminalEvidenceSha256':sha(self.forward_archive_path.read_bytes()),
                 'currentLedgerEvidenceSha256':sha(self.ledger_path.read_bytes()),

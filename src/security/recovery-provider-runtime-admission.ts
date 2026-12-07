@@ -44,6 +44,8 @@ export type OrdinaryWriterSettlement=Readonly<{reservationSha256:string;outcome:
 /** Independently enrolled rollback context, never a consent, grant or
  * archive proof. Provider and native owner must independently verify it. */
 export type InstallerRollbackEnrollment=Readonly<{
+ /** Full independently enrolled CONSUMED forward record; digest and session must match it. */
+ forwardRecord:Readonly<Record<string,unknown>>;
  forwardConsumptionSha256:string;forwardTerminalEvidenceSha256:string;
  forwardSessionBinding:string;currentLedgerEvidenceSha256:string;heldArtifactsSha256:string;
 }&({phase:'CONSUME'}|{phase:'SETTLE';rollbackConsumptionSha256:string;rollbackSessionBinding:string;
@@ -278,14 +280,22 @@ export class ProtectedRecoveryRuntimeAdmission {
         let installerRollback:InstallerRollbackEnrollment|undefined;
         if(f.installerRollback!==undefined){
           const b=object(parse(json(f.installerRollback))),common=['phase','forwardConsumptionSha256','forwardTerminalEvidenceSha256','forwardSessionBinding','currentLedgerEvidenceSha256','heldArtifactsSha256'];
-          fields(b,[...common,...(b.phase==='SETTLE'?['rollbackConsumptionSha256','rollbackSessionBinding','rollbackOutcome','rollbackTerminalEvidenceSha256']:[])]);
+          fields(b,['forwardRecord',...common,...(b.phase==='SETTLE'?['rollbackConsumptionSha256','rollbackSessionBinding','rollbackOutcome','rollbackTerminalEvidenceSha256']:[])]);
+          const record=object(b.forwardRecord);
+          fields(record,['state','ticketSha256','principal','sessionBinding','reservationBinding','reservationNonce','consentSpkiSha256','signerSpkiSha256','issuanceNonce','issuanceConsentSha256','expiresMs','consumptionNonce','consumptionConsentSha256','consumptionBinding']);
           if(!installerIntent||!['install','update'].includes(installerIntent.binding.action)||
             !['CONSUME','SETTLE'].includes(String(b.phase))||!common.slice(1).every(k=>nonzero(b[k]))||
+            record.state!=='CONSUMED'||record.principal!==principal||record.consentSpkiSha256!==f.consentKey.spkiSha256||
+            record.signerSpkiSha256!==f.signerKey.spkiSha256||
+            !Object.entries(record).every(([k,v])=>k==='state'||k==='expiresMs'||nonzero(v))||
+            typeof record.expiresMs!=='number'||!Number.isSafeInteger(record.expiresMs)||record.expiresMs<=0||
+            digest(record)!==b.forwardConsumptionSha256||record.sessionBinding!==b.forwardSessionBinding||
+            new Set([installerIntent.original.operationNonce,record.reservationNonce,record.issuanceNonce,record.consumptionNonce]).size!==4||
             pipePurpose.get(pipe)!==(b.phase==='CONSUME'?'rollback-consume':'rollback-settle')||
             (b.phase==='SETTLE'&&(!['rollbackConsumptionSha256','rollbackSessionBinding','rollbackTerminalEvidenceSha256'].every(k=>nonzero(b[k]))||
               b.rollbackConsumptionSha256===b.forwardConsumptionSha256||b.rollbackSessionBinding===b.forwardSessionBinding||!['APPLIED','NO_EFFECT'].includes(String(b.rollbackOutcome)))))
             deny('INSTALLER_ROLLBACK_ENROLLMENT_DENIED');
-          installerRollback=Object.freeze(b) as InstallerRollbackEnrollment;
+          installerRollback=Object.freeze({...b,forwardRecord:Object.freeze({...record})}) as InstallerRollbackEnrollment;
         }else if(pipePurpose.get(pipe)!=='ordinary')deny('SUPERVISOR_PIPE_PURPOSE_DENIED');
         this.#effect=Object.freeze({pipe,signer,signerPin:f.signerKey.spkiSha256,consentPin:f.consentKey.spkiSha256,principal,installerIntent,installerRollback});
       }
@@ -506,7 +516,7 @@ export class ProtectedRecoveryRuntimeAdmission {
       if(!Object.entries(grant).every(([k,z])=>same(g[k],z))||!Object.entries(record).every(([k,z])=>same(c[k],z))||
         !['sessionBinding','liveBinding','consumptionNonce','requestSha256','rollbackConsumptionSha256'].every(k=>nonzero(g[k]))||
         !['consentSha256','nativeEvidenceSha256','fenceSha256'].every(k=>nonzero(c[k]))||
-        g.sessionBinding===b.forwardSessionBinding||g.consumptionNonce===op.operationNonce||g.rollbackConsumptionSha256===b.forwardConsumptionSha256||
+        g.sessionBinding===b.forwardSessionBinding||[op.operationNonce,b.forwardRecord.reservationNonce,b.forwardRecord.issuanceNonce,b.forwardRecord.consumptionNonce].includes(g.consumptionNonce)||g.rollbackConsumptionSha256===b.forwardConsumptionSha256||
         !sequence(cp.sequence)||!nonzero(cp.hash))return deny('INSTALLER_ROLLBACK_BINDING_DENIED');
       const time=this.#clock.checked(start),expiry=Math.min(reply.expiresMs,validateRecoveryRuntimeFreshness(g,time.now,undefined,time.expiryNow));
       if(expiry<=time.expiryNow||(g.expiresMs as number)-(g.issuedMs as number)>2000)return deny('INSTALLER_ROLLBACK_EXPIRED');
@@ -534,7 +544,7 @@ export class ProtectedRecoveryRuntimeAdmission {
         rollbackOutcome:b.rollbackOutcome,rollbackTerminalEvidenceSha256:b.rollbackTerminalEvidenceSha256},signal);
       const wanted={status:'SETTLED',reservationSha256,purpose:rollbackPurpose,effectAuthorized:false,rollbackState:'SETTLED',
         rollbackConsumptionSha256:b.rollbackConsumptionSha256,rollbackOutcome:b.rollbackOutcome,rollbackTerminalEvidenceSha256:b.rollbackTerminalEvidenceSha256};
-      fields(r.value,Object.keys(wanted));if(!same(r.value,wanted))return deny('INSTALLER_ROLLBACK_SETTLEMENT_DENIED');
+      fields(r.value,Object.keys(wanted));if(!same(r.value,wanted)||[op.operationNonce,b.forwardRecord.reservationNonce,b.forwardRecord.issuanceNonce,b.forwardRecord.consumptionNonce].includes(r.requestNonce))return deny('INSTALLER_ROLLBACK_SETTLEMENT_DENIED');
       r.assertFresh();return Object.freeze(wanted);
     }catch(error){f.pipe.invalidate();throw error;}
   }
