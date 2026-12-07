@@ -19,17 +19,18 @@ const {ProtectedRecoveryRuntimeAdmission,prepareProtectedRecoveryRuntimeComposit
 
 const i=JSON.parse(readFileSync(process.argv[2],'utf8')),c=i.config;
 c.evidence.witness=new witnessModule.ProtectedRecoveryWitnessReadback(c.witness);
-if(i.action==='effect')c.durableOperations.supervisorStatusPipe=new ProtectedSupervisorStatusPipe(process.stdin,process.stdout);
+if(i.action==='effect')c.durableOperations.supervisorStatusPipe=new ProtectedSupervisorStatusPipe(process.stdin,process.stdout,i.phase==='SETTLE'?'rollback-settle':i.phase==='CONSUME'?'rollback-consume':'ordinary');
 if(i.action==='history')c.durableOperations.historicalSupervisorStatusPipe=new ProtectedSupervisorStatusPipe(process.stdin,process.stdout);
 const p=new ProtectedRecoveryRuntimeAdmission(c);
 (async()=>{
  let result;
  if(i.action==='effect'){
    const proof=Buffer.from(i.approval,'base64url');
-   result=i.rollback?await p.consumeInstallerRollbackForProtectedHost(i.operation,proof):await p.consumeInstallerEffectForProtectedHost(i.operation,proof,proof);
+   result=i.phase==='SETTLE'?await p.settleInstallerRollback(i.operation,proof):i.phase==='CONSUME'?await p.consumeInstallerRollbackForProtectedHost(i.operation,proof):await p.consumeInstallerEffectForProtectedHost(i.operation,proof,proof);
    assert.equal(result.effectAuthorized,false);
-   assert.deepEqual(Object.keys(result).sort(),(i.rollback?['effectAuthorized','reservationSha256','rollbackConsumptionSha256','status']:['consumptionSha256','effectAuthorized','reservationSha256','status']));
-   await assert.rejects(()=>i.rollback?p.consumeInstallerRollbackForProtectedHost(i.operation,proof):p.consumeOrdinaryEffectForProtectedHost(i.operation,proof,proof),/CHAIN_DENIED/);
+   assert.deepEqual(Object.keys(result).sort(),(i.phase==='SETTLE'?['effectAuthorized','purpose','reservationSha256','rollbackConsumptionSha256','rollbackOutcome','rollbackState','rollbackTerminalEvidenceSha256','status']:i.phase==='CONSUME'?['effectAuthorized','purpose','reservationSha256','rollbackConsumptionSha256','status']:['consumptionSha256','effectAuthorized','reservationSha256','status']));
+   await assert.rejects(()=>i.phase==='SETTLE'?p.settleInstallerRollback(i.operation,proof):i.phase==='CONSUME'?p.consumeInstallerRollbackForProtectedHost(i.operation,proof):p.consumeOrdinaryEffectForProtectedHost(i.operation,proof,proof),/CHAIN_DENIED|SETTLEMENT_DENIED/);
+   if(i.phase==='SETTLE')await assert.rejects(()=>p.consumeInstallerRollbackForProtectedHost(i.operation,proof),/CHAIN_DENIED/);
  }else if(i.action==='status'){
    result=await p.readOrdinaryWriterStatus(i.reservationSha256,i.scope.operationNonce);
  }else if(i.action==='history'){
@@ -37,5 +38,5 @@ const p=new ProtectedRecoveryRuntimeAdmission(c);
  }else throw Error('unexpected test action');
  process.stderr.write('NX_TS_DELIVERY_STATUS '+JSON.stringify(result)+'\n');
  // Keep the protected peer alive until owner cancellation; no extra frame on stdout.
- process.stdin.resume();
+ if(i.action!=='status')process.stdin.resume();
 })().catch(e=>{console.error(e);process.exitCode=1;process.stdin.pause();});

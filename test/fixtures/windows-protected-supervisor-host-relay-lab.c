@@ -29,10 +29,10 @@ static BOOL lab_image(NX_WORKER_LAUNCH *s,const wchar_t *path,const BYTE hash[32
   return TRUE;
 }
 int wmain(int argc,wchar_t **argv){
-  if(argc!=40&&argc!=45)return 64;
+  if(argc!=40&&argc!=45&&argc!=50)return 64;
   deadline=GetTickCount64()+60000;
   NX_WORKER_LAUNCH launch={0};
-  NX_HELD_FILE descriptor={0},artifacts[13]={0},ledger={0},archive={0};NX_HELD_FILE *refs[13]={0};
+  NX_HELD_FILE descriptor={0},artifacts[13]={0},ledger={0},archive={0},terminal={0};NX_HELD_FILE *refs[13]={0};
   NX_INSTALLER_RELEASE_CUSTODY release={0};
   NX_INSTALLER_ORIGINAL_INTENT intent={0};NX_ORDINARY_BINDING binding={0};
   NX_SUPERVISOR_ENROLLED_FILE e={0};BYTE image_hash[32],actual[32];
@@ -55,10 +55,18 @@ int wmain(int argc,wchar_t **argv){
      !nx_worker_attach_installer(&launch,&release,&intent,&binding)||
      !nx_v6_hold_file(argv[3],e.descriptor_sha256,&descriptor))goto done;
   e.id=descriptor.id;nx_v6_close_file(&descriptor);
-  if(argc==45){BYTE ld[32],ad[32],fd[32];
+  if(argc==45||argc==50){BYTE ld[32],ad[32],fd[32];
     if(!lab_decode(argv[41],ld)||!lab_decode(argv[43],ad)||!lab_decode(argv[44],fd)||
        !nx_v6_hold_file(argv[40],ld,&ledger)||!nx_v6_hold_file(argv[42],ad,&archive)||
        !nx_worker_attach_rollback(&launch,&ledger,&archive,fd))goto done;
+  }
+  if(argc==50){BYTE td[32],cd[32],sd[32];
+    NX_ORDINARY_OUTCOME outcome=0;
+    if(!wcscmp(argv[49],L"APPLIED"))outcome=NX_ORDINARY_APPLIED;
+    else if(!wcscmp(argv[49],L"NO_EFFECT"))outcome=NX_ORDINARY_NO_EFFECT;
+    if(!outcome||!lab_decode(argv[46],td)||!lab_decode(argv[47],cd)||!lab_decode(argv[48],sd)||
+       !nx_v6_hold_file(argv[45],td,&terminal)||
+       !nx_worker_attach_rollback_settlement(&launch,&terminal,cd,sd,outcome))goto done;
   }
   if(!lab_image(&launch,argv[1],image_hash)||
      !nx_worker_start_ordinary(&launch,NX_SUPERVISOR_MANUAL,argv[3],&e,&binding))goto done;
@@ -70,7 +78,7 @@ int wmain(int argc,wchar_t **argv){
   /* Owner abort closes the worker Job. No authority or effect success. */
   rc=0;
 done:
-  nx_worker_launch_close(&launch);nx_v6_close_file(&descriptor);nx_v6_close_file(&ledger);nx_v6_close_file(&archive);
+  nx_worker_launch_close(&launch);nx_v6_close_file(&descriptor);nx_v6_close_file(&ledger);nx_v6_close_file(&archive);nx_v6_close_file(&terminal);
   for(DWORD i=0;i<13;++i)nx_v6_close_file(&artifacts[i]);
   if(peer)CloseHandle(peer);
   return rc;

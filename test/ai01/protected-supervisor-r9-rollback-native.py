@@ -9,7 +9,7 @@ from pathlib import Path
 from dataclasses import replace
 from provider import canonical,dh,sha,b64,unb64,parse,need,ms
 from test_provider import read,keypin
-from installer_rollback import CONSUME_ROLLBACK,PURPOSE,GRANT,NATIVE,FENCE,CONSENT
+from installer_rollback import CONSUME_ROLLBACK,SETTLE_ROLLBACK,PURPOSE,GRANT,NATIVE,FENCE,CONSENT,TERMINAL_ROLLBACK
 from historical_writer import TERMINAL
 from effect_supervisor_adapter import RemoteEffectBoundary,PATH
 from serve import Application
@@ -51,17 +51,22 @@ class Cases(delivery.Cases):
         try:
             if getattr(self,'service',None):self.scm_command('delete',self.service,ok=False)
         finally:super().tearDown()
-    def start_client(self,rollback=False):
+    def start_client(self,phase=None):
         v=self.scope;c=delivery.client.NewCases._nx_node_config(self,v)
         b=parse(self.installer.original_binding_bytes);original={k:z for k,z in b.items() if k!='releaseSetSha256'}
         original.update(releaseFileSha256=[z for _,z in self.artifacts],head=v['head'])
         c['durableOperations']['ordinaryEffect']={**self.c['ordinaryEffect'],'installerIntent':{'binding':b,'original':original}}
-        if rollback:
-            c['durableOperations']['ordinaryEffect']['installerRollback']={'forwardRecord':self.forward_record,
+        if phase:
+            c['durableOperations']['ordinaryEffect']['installerRollback']={'phase':phase,
+                'forwardConsumptionSha256':dh(self.forward_record),'forwardSessionBinding':self.forward_record['sessionBinding'],
                 'forwardTerminalEvidenceSha256':sha(self.forward_archive_path.read_bytes()),
                 'currentLedgerEvidenceSha256':sha(self.ledger_path.read_bytes()),
                 'heldArtifactsSha256':self.sup.native.held_artifacts_sha256}
-        cfg=self.p/'node-rollback.json';cfg.write_text(json.dumps({'action':'effect','rollback':rollback,'config':c,
+            if phase=='SETTLE':
+                c['durableOperations']['ordinaryEffect']['installerRollback'].update(
+                    rollbackConsumptionSha256=dh(self.rollback_record),rollbackSessionBinding=self.rollback_record['sessionBinding'],
+                    rollbackOutcome='APPLIED',rollbackTerminalEvidenceSha256=sha(self.rollback_terminal_path.read_bytes()))
+        cfg=self.p/'node-rollback.json';cfg.write_text(json.dumps({'action':'effect','phase':phase,'config':c,
             'operation':{k:v[k] for k in ('writer','operationId','operationNonce','intentSha256','head')},
             'approval':b64(self.approved)}),encoding='utf8')
         self.node=subprocess.Popen(['node',str(REPO/'test/ai01/r9-rollback-client.cjs'),str(cfg)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=0)
@@ -82,7 +87,8 @@ class Cases(delivery.Cases):
             log.append(line)
             if line.startswith(b'NX_TS_DELIVERY_STATUS '):
                 result=json.loads(line.split(b' ',1)[1]);self.assertEqual(result['status'],status);self.assertFalse(result['effectAuthorized'])
-                self.await_ack();return result
+                if status!='SETTLED':self.await_ack()
+                return result
         self.fail(b''.join(log))
     def retire(self):
         result=self.sup.retire_native_observation()
@@ -90,7 +96,7 @@ class Cases(delivery.Cases):
         self.assertEqual(result['scopeSha256'],dh(self.scope))
         self.teardown_client();self.assertEqual(self.host.wait(timeout=5),0);self.host.stderr.close()
         return result
-    def start_rollback(self):
+    def start_rollback(self,phase='CONSUME'):
         e=replace(self.e,worker=self.lab_worker.resolve(),worker_sha256=sha(self.lab_worker.read_bytes()));v=self.scope
         args=[os.environ['NX_HOST_RELAY'],str(e.worker),e.worker_sha256,str(e.descriptor),e.descriptor_sha256,
             dh(v),v['operationNonce'],v['intentSha256'],v['registrationSha256'],v['operationId'],
@@ -98,30 +104,38 @@ class Cases(delivery.Cases):
         for p,d in self.artifacts:args.extend((str(p),d))
         args.extend((str(self.ledger_path),sha(self.ledger_path.read_bytes()),str(self.forward_archive_path),
             sha(self.forward_archive_path.read_bytes()),dh(self.forward_record)))
+        if phase=='SETTLE':
+            args.extend((str(self.rollback_terminal_path),sha(self.rollback_terminal_path.read_bytes()),
+                dh(self.rollback_record),self.rollback_record['sessionBinding'],'APPLIED'))
         self.host=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=0,close_fds=True)
         rd=os.dup(self.host.stdout.fileno());wr=os.dup(self.host.stdin.fileno());self.host.stdout.close();self.host.stdin.close()
         def pin(key):
             p=keypin(key);return mod.SignerPin(p['publicKeyPem'].encode(),p['spkiSha256'])
         rb=mod.RollbackEnrollment(canonical(self.forward_record),self.forward_archive_path.read_bytes(),
-            sha(self.ledger_path.read_bytes()),pin(self.writerkeys['MANUAL']))
+            sha(self.ledger_path.read_bytes()),pin(self.writerkeys['MANUAL']),phase,
+            canonical(self.rollback_record) if phase=='SETTLE' else None,'APPLIED' if phase=='SETTLE' else None,
+            self.rollback_terminal_path.read_bytes() if phase=='SETTLE' else None)
         self.sup=mod.InstallerRollbackSupervisor(e,v,pin(self.consent_key),pin(self.effect_key),
             native_host=mod.NativeHostChannel(rd,wr),installer=self.installer,rollback=rb)
         self.custody.supervisor=self.sup
         self.assert_artifacts_held()
-        for f in (self.ledger_path,self.forward_archive_path):
+        for f in (self.ledger_path,self.forward_archive_path)+((self.rollback_terminal_path,) if phase=='SETTLE' else ()):
             with self.assertRaises(PermissionError):
                 with f.open('r+b'):pass
     def install_rollback_policy(self):
-        self.c['installerRollback']=True;self.c['principals'][0]['actions'] += [CONSUME_ROLLBACK]
+        self.c['installerRollback']=True;self.c['principals'][0]['actions'] += [CONSUME_ROLLBACK,SETTLE_ROLLBACK]
         policy=self.g.upstream.policy;prior=policy.hold;prior_sign=policy.sign_ordinary_effect;outer=self
         @contextlib.contextmanager
         def hold(*args):
             with prior(*args) as ev:
                 q=args[5];p=q['payload']
-                if q['action']==CONSUME_ROLLBACK:
+                if q['action'] in (CONSUME_ROLLBACK,SETTLE_ROLLBACK):
+                    settling=q['action']==SETTLE_ROLLBACK
                     v=p['scope'];g=outer.effect_guard
                     need(args[4]==outer.fp and v==outer.scope and unb64(p['operatorEvidence'])==outer.approved)
-                    outer.service_present();outer.assert_artifacts_held()
+                    if settling:outer.service_absent()
+                    else:outer.service_present()
+                    outer.assert_artifacts_held()
                     need(outer.forward_observation['scopeSha256']==dh(v) and
                         outer.forward_observation['observation']=='OLD_JOB_EMPTY_STATUS_ONLY' and
                         outer.forward_record==read(outer.j)[2]['ordinaryWriter']['effect'])
@@ -142,14 +156,21 @@ class Cases(delivery.Cases):
                         'principal':args[4],'registrationSha256':v['registrationSha256'],'fileIdentitySha256':v['fileIdentitySha256'],
                         'sessionBinding':g.session_binding,'liveBinding':g.binding,'heldArtifactsSha256':g.held_artifacts_sha256,
                         'requestSha256':dh(q),'nonce':q['nonce']}
+                    if settling:
+                        need(outer.rollback_observation['observation']=='OLD_JOB_EMPTY_STATUS_ONLY' and
+                             outer.rollback_observation['scopeSha256']==dh(v) and
+                             outer.rollback_record==read(outer.j)[2]['ordinaryWriter']['rollback']['consumption'] and
+                             p['rollbackTerminalEvidenceSha256']==sha(outer.rollback_terminal_path.read_bytes()))
+                        common.update({k:p[k] for k in ('rollbackConsumptionSha256','rollbackOutcome','rollbackTerminalEvidenceSha256')})
+                        ev.rollback_terminal=parse(outer.rollback_terminal_path.read_bytes())
                     # Scoped LAB policy only. No production release signatures,
                     # cross-restore permanent fence or HSM claim.
                     now=ms()
                     for attr,key,domain,decision,extra in (
                         ('rollback_native_evidence',outer.writerkeys['MANUAL'],NATIVE,'HELD_INSTALLER_ARTIFACTS_AND_LEDGER',
                             {'originalLedgerVerified':True,'currentLedgerVerified':True,'sameAttemptLedgerVerified':True,'rollbackInventoryVerified':True,'rollbackReleasePolicyVerified':True}),
-                        ('rollback_fence',outer.writerkeys['MANUAL'],FENCE,'FORWARD_OPERATION_PERMANENTLY_FENCED',{'permanentlyFenced':True}),
-                        ('rollback_consent',outer.consent_key,CONSENT,'CONSUME_ROLLBACK_ONCE',{'operatorEvidenceSha256':sha(outer.approved)})):
+                        ('rollback_fence',outer.writerkeys['MANUAL'],FENCE,'ROLLBACK_OPERATION_PERMANENTLY_FENCED' if settling else 'FORWARD_OPERATION_PERMANENTLY_FENCED',{'permanentlyFenced':True}),
+                        ('rollback_consent',outer.consent_key,CONSENT,'SETTLE_ROLLBACK_ONLY' if settling else 'CONSUME_ROLLBACK_ONCE',{'operatorEvidenceSha256':sha(outer.approved)})):
                         setattr(ev,attr,outer.env({'domain':domain,'decision':decision,**common,**extra,'issuedMs':now,'expiresMs':now+3000},key))
                     ev.rollback_forward_terminal=parse(outer.forward_archive_path.read_bytes())
                 yield ev
@@ -161,7 +182,7 @@ class Cases(delivery.Cases):
             return prior_sign(raw)
         policy.sign_ordinary_effect=sign
         self.server.app=Application(self.c,self.witnesskey.public_key(),None,self.g)
-    def test_actual_scm_object_and_distinct_rollback_slot(self):
+    def test_phase_union_and_separate_terminal_settlement(self):
         self.service_absent();self.start_client()
         result=self.client_status('CONSUMPTION_OBSERVED_UNKNOWN')
         row=read(self.j)[2]['ordinaryWriter'];self.forward_record=row['effect']
@@ -177,15 +198,67 @@ class Cases(delivery.Cases):
         self.forward_archive_path.write_bytes(canonical(archive));host.pipe.base.base.acl(self.forward_archive_path)
         self.forward_observation=self.retire()
         self.install_rollback_policy();self.start_rollback()
-        self.start_client(True);result=self.client_status('ROLLBACK_CONSUMPTION_OBSERVED_UNKNOWN')
+        self.start_client('CONSUME');result=self.client_status('ROLLBACK_CONSUMPTION_OBSERVED_UNKNOWN')
         row=read(self.j)[2]['ordinaryWriter'];self.assertEqual(row['effect'],self.forward_record)
         self.assertEqual(row['status'],'UNKNOWN');self.assertIsNone(row['rollback']['terminal'])
         consumed=dh(row['rollback']['consumption']);self.assertEqual(result['rollbackConsumptionSha256'],consumed)
         with self.sup.lock:
             raw=self.sup._slot[0];self.assertEqual(self.sup._take_verified_rollback(raw),consumed)
             self.scm_command('delete',self.service);self.service_absent();self.sup.check(self.scope)
+        self.rollback_record=row['rollback']['consumption']
         self.rollback_observation=self.retire()
         self.assertEqual(read(self.j)[2]['ordinaryWriter'],row);self.check_target(self.before)
-        print('NX_R9_ROLLBACK_WINDOWS actual_scm_create_delete_distinct_native_delivery_old_job_observation PASS',flush=True)
+        # New phase: current ledger and separately signed rollback terminal,
+        # original forward archive immutable. Actual SCM absence readback.
+        self.service_absent()
+        self.ledger_path.write_bytes(canonical({'state':'ROLLBACK_APPLIED','attempt':v['operationId'],'service':self.service}))
+        self.rollback_terminal_path=self.p/'rollback-applied.json'
+        terminal={'domain':TERMINAL_ROLLBACK,'decision':'ORIGINAL_ROLLBACK_TERMINAL_EVIDENCE','purpose':PURPOSE,
+            'reservationSha256':dh(v),'attemptId':v['operationId'],'scopeSha256':dh(v),'operationNonce':v['operationNonce'],
+            'intentSha256':v['intentSha256'],'forwardConsumptionSha256':dh(self.forward_record),
+            'rollbackConsumptionSha256':dh(self.rollback_record),'rollbackInventorySha256':self.artifacts[11][1],
+            'currentLedgerEvidenceSha256':sha(self.ledger_path.read_bytes()),'outcome':'APPLIED',
+            'evidenceSha256':dh({'service':self.service,'actualScmAbsent':True}),'issuedMs':ms()}
+        self.rollback_terminal_path.write_bytes(canonical(self.env(terminal,self.writerkeys['MANUAL'])))
+        host.pipe.base.base.acl(self.rollback_terminal_path)
+        # A real settlement-only native relay must reject consume/TAKE
+        # before any provider attempt, without changing the durable row.
+        self.start_rollback('SETTLE')
+        with self.assertRaises(Exception):
+            self.sup.native.command('ROLLBACK_TAKE_DELIVERED '+' '.join(['1'*64]*3))
+        self.sup.cancel();self.host.wait(timeout=5);self.host.stderr.close()
+        self.assertEqual(read(self.j)[2]['ordinaryWriter'],row)
+        print('NX_R9_PHASE settlement_native_rejects_consume_take_before_rpc PASS',flush=True)
+        self.start_rollback('SETTLE')
+        self.assertNotIn(self.sup.session_binding,(self.forward_record['sessionBinding'],self.rollback_record['sessionBinding']))
+        signs=self.effect_signs
+        self.start_client('SETTLE');result=self.client_status('SETTLED')
+        self.assertEqual(result['rollbackConsumptionSha256'],consumed)
+        self.assertEqual(result['rollbackOutcome'],'APPLIED')
+        self.assertFalse(self.sup._pipe_ack);self.assertIsNone(self.sup._slot)
+        self.assertEqual(self.effect_signs,signs)
+        self.assertEqual(self.sup.state,'SETTLED')
+        self.sup.close();self.teardown_client();self.assertEqual(self.host.wait(timeout=5),0);self.host.stderr.close()
+        final=read(self.j)[2]['ordinaryWriter']
+        self.assertEqual(final['effect'],self.forward_record);self.assertEqual(final['rollback']['consumption'],self.rollback_record)
+        self.assertEqual(final['status'],'SETTLED');self.assertEqual(final['outcome'],'APPLIED')
+        self.assertEqual(final['terminalEvidenceSha256'],sha(self.forward_archive_path.read_bytes()))
+        self.assertEqual(final['rollback']['terminal']['terminalEvidenceSha256'],sha(self.rollback_terminal_path.read_bytes()))
+        # Final status is the exact owner TS authenticated direct read path,
+        # not a settlement pipe or grant readback.
+        cfg=delivery.client.NewCases._nx_node_config(self,v)
+        cfg['durableOperations'].pop('ordinaryEffect',None)
+        path=self.p/'node-status.json'
+        path.write_text(json.dumps({'action':'status','config':cfg,'reservationSha256':dh(v),'scope':v}),encoding='utf8')
+        checkpoint=read(self.j)
+        status=subprocess.run(['node',str(REPO/'test/ai01/r9-rollback-client.cjs'),str(path)],capture_output=True,text=True,timeout=15,check=True)
+        line=next(line for line in status.stderr.splitlines() if line.startswith('NX_TS_DELIVERY_STATUS '))
+        value=json.loads(line.split(' ',1)[1])
+        self.assertEqual(value['rollbackState'],'SETTLED');self.assertEqual(value['rollbackConsumptionSha256'],consumed)
+        self.assertEqual(value['rollbackTerminalEvidenceSha256'],sha(self.rollback_terminal_path.read_bytes()))
+        self.assertEqual(value['terminalEvidenceSha256'],sha(self.forward_archive_path.read_bytes()))
+        self.assertFalse(value['effectAuthorized']);self.assertNotIn('grant',value)
+        self.assertEqual(read(self.j),checkpoint)
+        print('NX_R9_PHASE exact_owner_distinct_settlement_10_stages_no_ack_no_signer_immutable_status PASS',flush=True)
 if __name__=='__main__':
-    raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([Cases('test_actual_scm_object_and_distinct_rollback_slot')])).wasSuccessful())
+    raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([Cases('test_phase_union_and_separate_terminal_settlement')])).wasSuccessful())

@@ -1,4 +1,4 @@
-name: AI01 R9 final owner rollback native composition
+name: AI01 R9 exact owner phase union and terminal settlement
 on:
   push:
     branches: ['agent/nx-01-r9-final-product-composition-20261206']
@@ -30,7 +30,7 @@ jobs:
           path: ai01
       - uses: actions/checkout@v4
         with:
-          ref: a92166994b20ce439abe4f21f4be69cc1e2ad064
+          ref: 239d0224ee14d90206bab0f39bb096f13f3fdcad
           persist-credentials: false
           path: ai02
       - uses: actions/checkout@v4
@@ -65,8 +65,9 @@ jobs:
           $ai02=(Resolve-Path ai02).Path
           $ai05=(Resolve-Path ai05).Path
           if((git -C $repo rev-parse HEAD).Trim() -cne '${{ github.sha }}'){throw 'HEAD_MISMATCH'}
-          if((git -C $ai02 rev-parse HEAD).Trim() -cne 'a92166994b20ce439abe4f21f4be69cc1e2ad064'){throw 'AI02_ACK_HEAD_MISMATCH'}
+          if((git -C $ai02 rev-parse HEAD).Trim() -cne '239d0224ee14d90206bab0f39bb096f13f3fdcad'){throw 'AI02_ACK_HEAD_MISMATCH'}
           if((git -C $ai05 rev-parse HEAD).Trim() -cne '8c88d526383969801c361464e7f55b5c8563fed4'){throw 'AI05_HEAD_MISMATCH'}
+          if((git -C $repo rev-parse 'HEAD:src/security/recovery-provider-runtime-admission.ts').Trim() -cne '7c063dfa034ddf9e76b9d200d019cbcc00068519'){throw 'AI02_OWNER_BLOB_MISMATCH'}
           $env:NX_AI02=$ai02
           $work=Join-Path $env:RUNNER_TEMP ('nx-supervisor-tls-'+[guid]::NewGuid().ToString('N'))
           New-Item -ItemType Directory -Path $work | Out-Null
