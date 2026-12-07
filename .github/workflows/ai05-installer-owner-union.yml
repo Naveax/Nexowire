@@ -74,7 +74,7 @@ jobs:
           $owner=(Resolve-Path owner-fixtures).Path
           if((git -C $repo rev-parse HEAD).Trim() -cne '${{ github.sha }}'){throw 'HEAD_MISMATCH'}
           if((git -C $ai02 rev-parse HEAD).Trim() -cne '81bdfce2d891258cff999461be5ba735ecef1f3d'){throw 'AI02_ACK_HEAD_MISMATCH'}
-          if((git -C $owner rev-parse HEAD).Trim() -cne '0c56d711a245767297487a4deecd7ee53388db56'){throw 'OWNER_FIXTURE_HEAD_MISMATCH'}'
+          if((git -C $owner rev-parse HEAD).Trim() -cne '0c56d711a245767297487a4deecd7ee53388db56'){throw 'OWNER_FIXTURE_HEAD_MISMATCH'}
           if((git -C $repo rev-parse 'HEAD:src/security/recovery-provider-runtime-admission.ts').Trim() -cne '922858f3af89c3d2b7b0da7e7c739b2f7ae33186'){throw 'AI02_OWNER_BLOB_MISMATCH'}
           if((git -C $ai02 rev-parse 'HEAD:src/security/recovery-provider-runtime-admission.ts').Trim() -cne '922858f3af89c3d2b7b0da7e7c739b2f7ae33186'){throw 'AI02_OWNER_SOURCE_MISMATCH'}
           # Exact owner sources on the installer checkout, not the donor checkout.
