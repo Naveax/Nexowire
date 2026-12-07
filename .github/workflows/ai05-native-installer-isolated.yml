@@ -4,6 +4,9 @@ on:
     branches: ['agent/nx-05-native-installer-20261202']
     paths:
       - 'scripts/native-installer-release-review.mjs'
+      - 'scripts/native-installer-product-correspondence.mjs'
+      - 'src/security/installer-observer-correspondence.ts'
+      - 'src/security/recovery-r5-runtime-composition.ts'
       - 'test/ai05/native-installer-lifecycle-review.test.mjs'
       - 'src/security/installer-ordinary-intent.ts'
       - '.github/workflows/ai05-native-installer-isolated.yml'
@@ -25,6 +28,14 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Build exact precise clock (unsigned LAB)
+        shell: powershell
+        run: |
+          npm exec --yes --package=node-gyp@11.5.0 -- node-gyp rebuild --directory native/recovery-precise-clock
+          if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
+          $p=(Resolve-Path 'native/recovery-precise-clock/build/Release/nx_recovery_clock.node').Path
+          "NX_TEST_PRECISE_CLOCK_PATH=$p" >> $env:GITHUB_ENV
       - name: Exact existing verifier pins and only new positive preparation acceptance
         shell: pwsh
         run: |
@@ -32,6 +43,10 @@ jobs:
           if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'EXACT_HEAD_MISMATCH'}
           $pins=@{
             'src/security/installer-ordinary-intent.ts'='319f8c1be0ad5f6c1dd6865de7fcb790a7add14c'
+            'src/security/installer-observer-correspondence.ts'='8f8d761eb663d6c1255cb568ceedcf28b83d1387'
+            'src/security/recovery-r5-runtime-composition.ts'='b786b201f148a073a9a9425ecfe8bc8788a41563'
+            'src/security/recovery-runtime-clock.ts'='ebc7a534ecda96428d0b2f726cc1df70e06d674b'
+            'scripts/native-installer-release-review.mjs'='36c9156446489110c61d1afcbc6f918d0c06b22a'
             'src/agent/windows-scheduled-v6-evidence.ts'='7dfb569b7a08917b556ed92a624787359a6e028d'
             'src/security/core-runtime-package-manifest.ts'='5f432bfe8cfe2f83095c0b4ad1698a0da367e083'
             'scripts/ai05-signed-sqlite-helper-review.ts'='bc74bfd70cdc6c92c88f992aa2c12775e1c527c1'
@@ -39,6 +54,8 @@ jobs:
             'scripts/ai02-offline-recovery-evidence.ts'='b1633ccab142c9c04e27c709561b5b366f9c1d8e'
           }
           foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "EXISTING_VERIFIER_PIN $p"}}
+          node --check scripts/native-installer-product-correspondence.mjs
+          if($LASTEXITCODE -ne 0){throw 'CORRESPONDENCE_PARSE_FAILED'}
           node --check scripts/native-installer-release-review.mjs
           if($LASTEXITCODE -ne 0){throw 'SOURCE_PARSE_FAILED'}
           node --check test/ai05/native-installer-lifecycle-review.test.mjs
@@ -49,6 +66,7 @@ jobs:
             $exe=Join-Path $work 'Nexowire-Native-Installer.exe'
             & ./scripts/build-windows-native-installer.ps1 -OutputPath $exe
             $env:NX_INSTALLER_LIFECYCLE_EXE=$exe
+            $env:PATH='C:\Program Files\Git\usr\bin;'+$env:PATH
             node --import tsx --test --test-name-pattern='^P0 product preparation:' test/ai05/native-installer-lifecycle-review.test.mjs
             if($LASTEXITCODE -ne 0){throw 'PRODUCT_PREPARATION_FIXTURE_FAILED'}
           }finally{Remove-Item -LiteralPath $work -Recurse -Force}

@@ -190,6 +190,87 @@ test('P0 new 256 MiB stored archive cap exact and plus-one across Node native an
  t.diagnostic('native exact 256MiB matched; 256MiB+1 rejected by native, Node pair and direct PowerShell before content scan');
 });
 
+// Real enrolled TS provider, existing precise-clock module and signed
+// correspondence verifier. All credentials below are disposable LAB keys;
+// no native effect pipe is used and no listener or product writer is started.
+async function productObserverFixture(t,f,intent,input,baseline){
+ const {X509Certificate}=await import('node:crypto');
+ const {PassThrough}=await import('node:stream');
+ const {createRecoveryRuntimeClock}=await import('../../src/security/recovery-runtime-clock.js');
+ const {ProtectedRecoveryRuntimeAdmission,ProtectedSupervisorStatusPipe}=await import('../../src/security/recovery-provider-runtime-admission.js');
+ const {ProtectedRecoveryWitnessReadback}=await import('../../src/security/recovery-provider-readback.js');
+ const modulePath=process.env.NX_TEST_PRECISE_CLOCK_PATH;assert.ok(modulePath);
+ const clock=createRecoveryRuntimeClock({modulePath,moduleSha256:sha(await readFile(modulePath))});
+ const dir=path.join(f.root,'observer-tls');await mkdir(dir);
+ await run('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout','key.pem','-out','cert.pem','-days','1','-subj','/CN=NX observer LAB'],{cwd:dir,windowsHide:true});
+ const certificate=await readFile(path.join(dir,'cert.pem'),'utf8'),privateKey=await readFile(path.join(dir,'key.pem'),'utf8');
+ const serverSpkiSha256=sha(new X509Certificate(certificate).publicKey.export({type:'spki',format:'der'}));
+ const tls={caPem:certificate,clientCertificatePem:certificate,clientKeyPem:privateKey,serverSpkiSha256};
+ const key=()=>{const pair=generateKeyPairSync('ed25519');return {...pair,pin:{publicKeyPem:pair.publicKey.export({type:'spki',format:'pem'}).toString(),spkiSha256:sha(pair.publicKey.export({type:'spki',format:'der'}))}};};
+ const directory=key(),originalSigner=key(),ack=key(),restore=key(),consent=key(),effectSigner=key(),observer=key(),helper=key(),coreObserver=key(),dispatch=key();
+ const writers=['PRELOGIN_AGENT','NATIVE_AGENT','SYSTEM_HUB','BROKER','HELPER_RUNTIME','HELPER_DEPLOYMENT','MANUAL','SCHEDULER_FORWARD','SCHEDULER_RELEASE','TRANSFER_SOURCE','TRANSFER_TARGET','CORE_WRITER','OWNER_DIRECTORY'];
+ const participants=Object.fromEntries(writers.map(w=>[w,w==='OWNER_DIRECTORY'?directory:key()]));
+ const r={authorityId:randomUUID(),storeId:randomUUID(),ownerAccountId:randomUUID(),ownerEpoch:'4',
+  directoryHead:sha('directory'),deviceId:randomUUID(),installationLineageId:randomUUID(),resourceId:randomUUID(),
+  bootId:randomUUID(),sessionEpoch:randomUUID(),generation:'7',directoryId:randomUUID(),directoryGeneration:'11',
+  restoreEpoch:randomUUID(),registrationSha256:intent.binding.registrationSha256,installationId:randomUUID(),
+  enrollmentId:randomUUID(),grantOwnerId:randomUUID(),deviceEpoch:randomUUID()};
+ const ep=(k,p)=>({...k.pin,...tls,endpoint:'https://127.0.0.1:1'+p});
+ const witness=new ProtectedRecoveryWitnessReadback({...tls,authorityId:r.authorityId,storeId:r.storeId,
+  endpoint:'https://127.0.0.1:1/v1/lifecycle/readback',witnessPublicKeyPem:restore.pin.publicKeyPem,
+  witnessSpkiSha256:restore.pin.spkiSha256,recoveryAckSpkiSha256:ack.pin.spkiSha256});
+ const readPipe=new PassThrough(),writePipe=new PassThrough();let pipeBytes=0;
+ writePipe.on('data',b=>{pipeBytes+=b.length;});const pipe=new ProtectedSupervisorStatusPipe(readPipe,writePipe);
+ t.after(()=>pipe.invalidate());
+ const provider=new ProtectedRecoveryRuntimeAdmission({registration:r,sharedClock:clock,
+  evidence:{authorityId:r.authorityId,storeId:r.storeId,directory:directory.pin,directoryId:r.directoryId,
+   installationId:r.installationId,enrollmentId:r.enrollmentId,witness,
+   participants:Object.fromEntries(writers.map(w=>[w,participants[w].pin])),
+   originalAuthorizationSignerSpkiSha256:originalSigner.pin.spkiSha256,
+   restoreWitnessSpkiSha256:restore.pin.spkiSha256,recoveryAckSpkiSha256:ack.pin.spkiSha256},
+  originalSigner:originalSigner.pin,directory:ep(directory,'/v1/lifecycle/owner-directory'),
+  participants:Object.fromEntries(writers.map(w=>[w,ep(participants[w],'/v1/lifecycle/writer-evidence')])),
+  ack:ep(ack,'/v1/lifecycle/ack'),
+  ackRegistration:{serviceIdentity:'fixture-ack',registrationReceiptSha256:sha('ack-reg'),custodyReceiptSha256:sha('ack-custody')},
+  durableOperations:{tenantId:randomUUID(),fileIdentitySha256:intent.binding.fileIdentitySha256,
+   writer:ep(restore,'/v1/lifecycle/ordinary-writer'),issuance:ep(restore,'/v1/lifecycle/ack-issuance'),
+   supervisorStatusPipe:pipe,ordinaryEffect:{consentKey:consent.pin,signerKey:effectSigner.pin,
+    installerIntent:{binding:intent.binding,original:input.original}}}});
+ const forbidden=()=>assert.fail('preparation cannot start a writer or native effect');
+ const database={host:'127.0.0.1',port:5432,database:'fixture',caPem:certificate};
+ const approved={runtime:input.recovery.reviewedRuntime,helperPin:input.recovery.reviewedHelper.pin,
+  approvedStateSha256:sha('independently-enrolled-state'),sqliteTreeSha256:baseline.treeSha256,sqliteRecords:baseline.sqliteRecords};
+ const composition={core:{authorityId:r.authorityId,recoveryWitness:witness,database,host:'127.0.0.1',port:12341,
+  privateKeyPem:dispatch.privateKey.export({type:'pkcs8',format:'pem'}).toString(),
+  nativeCompletion:{observerPublicKeyPem:coreObserver.pin.publicKeyPem},verifyProvenance:forbidden,
+  readProtectedBroker:forbidden,verifyOwnerRevocation:forbidden,verifyNativeDrain:forbidden,readNativeDrainProof:forbidden},
+  transfer:{database,authority:{authorityId:r.authorityId,recoveryWitness:witness},
+   server:{authorityId:r.authorityId,verifyIndependentProvenance:forbidden}},
+  selection:{database,authority:{scope:{authorityId:r.authorityId,deviceId:r.deviceId,ownerId:r.grantOwnerId,
+   deviceEpoch:r.deviceEpoch,sessionEpoch:r.sessionEpoch,ownerEpoch:Number(r.ownerEpoch),generation:Number(r.generation)},
+   legacyWitness:witness,verifyProvenance:forbidden},nativeEvidence:{observerPublicKeyPem:helper.pin.publicKeyPem}},
+  rollbackGuard:{observerPublicKeyPem:observer.pin.publicKeyPem,approved,requestProof:forbidden},
+  transferHost:'127.0.0.1',transferPort:12342,selectionHost:'127.0.0.1',selectionPort:12343,
+  startupScope:{ownerId:r.grantOwnerId,targetDeviceId:r.deviceId},verifyTransferRuntimeDrain:forbidden};
+ const sorted=v=>Array.isArray(v)?v.map(sorted):v!==null&&typeof v==='object'?
+  Object.fromEntries(Object.entries(v).sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,x])=>[k,sorted(x)])):v;
+ const canonical=v=>JSON.stringify(sorted(v));
+ let calls=0,receipt;
+ const requestProof=async(q,signal)=>{
+  signal.throwIfAborted();calls++;assert.equal(q.domain,'nexowire.installer.ledger-sqlite-correspondence.v1');
+  assert.equal(q.originalBinding.ledgerEvidenceSha256,intent.binding.ledgerEvidenceSha256);
+  assert.equal(q.preparation.sqliteBaselineSha256,baseline.treeSha256);
+  assert.ok(Object.isFrozen(q)&&Object.isFrozen(q.preparation));
+  const now=clock.now(),payload=canonical({domain:q.domain,decision:'INSTALLER_LEDGER_SQLITE_CORRESPONDENCE_STATUS_ONLY',
+   nonce:q.nonce,requestSha256:sha(canonical(q)),observerSpkiSha256:observer.pin.spkiSha256,
+   observedLedgerEvidenceSha256:q.originalBinding.ledgerEvidenceSha256,
+   observedSqliteBaselineSha256:q.preparation.sqliteBaselineSha256,observedApprovedStateSha256:q.approvedStateSha256,
+   nativeObservationSha256:sha('fixture-only-observation'),effectAuthorized:false,issuedMs:now,expiresMs:now+2000});
+  receipt={payload,proof:sign(null,Buffer.from(payload),observer.privateKey).toString('base64url')};return receipt;
+ };
+ return {provider,composition,requestProof,receipt:()=>receipt,calls:()=>calls,pipeBytes:()=>pipeBytes};
+}
+
 test('P0 product preparation: same original attempt, signed NWJOB6 and both actual ZIP-contained runtimes, preserved SQLite',async t=>{
  const f=await fixture(t,'product-evidence'),review=await prepareNativeInstallerLifecycleReview(f.input);
  const {DatabaseSync}=await import('node:sqlite');
@@ -238,6 +319,20 @@ test('P0 product preparation: same original attempt, signed NWJOB6 and both actu
  assert.equal(actual.ledgerEvidenceSha256,original.ledgerEvidenceSha256);
  assert.notEqual(actual.ledgerEvidenceSha256,actual.sqliteBaselineSha256);
  assert.equal(Object.isFrozen(actual),true);
+ const {reviewInstallerProductObserverCorrespondence}=await import('../../scripts/native-installer-product-correspondence.mjs');
+ const observer=await productObserverFixture(t,f,intent,input,baseline);
+ const combined=await reviewInstallerProductObserverCorrespondence(review,intent,input,observer);
+ assert.equal(combined.correspondence.status,'INSTALLER_LEDGER_SQLITE_CORRESPONDENCE_MATCHED_STATUS_ONLY');
+ assert.deepEqual(combined.preparation,actual);
+ assert.equal(combined.correspondence.ledgerEvidenceSha256,actual.ledgerEvidenceSha256);
+ assert.equal(combined.correspondence.sqliteBaselineSha256,actual.sqliteBaselineSha256);
+ for(const k of ['reservationStarted','activationAuthorized','rollbackAuthorized','effectAuthorized','writerQuiescenceVerified','productionApproved'])assert.equal(combined.correspondence[k],false);
+ assert.equal(observer.calls(),1);assert.equal(observer.pipeBytes(),0);
+ assert.ok(Object.isFrozen(combined)&&Object.isFrozen(combined.correspondence));
+ await assert.rejects(reviewInstallerProductObserverCorrespondence(review,intent,input,{...observer,requestProof:async()=>observer.receipt()}),/INSTALLER_OBSERVER_CORRESPONDENCE_DENIED/);
+ assert.equal(observer.pipeBytes(),0);
+ assert.deepEqual([sha(await readFile(ledger)),sha(await readFile(saved))],before);
+ t.diagnostic('Actual AI05 preparation -> enrolled AI02 composition -> signed correspondence status; replay denied; no writer or effect pipe');
  for(const key of ['reservationStarted','activationAuthorized','rollbackAuthorized','effectAuthorized','writerQuiescenceVerified','productionApproved'])assert.equal(actual[key],false);
  assert.deepEqual([sha(await readFile(ledger)),sha(await readFile(saved))],before);
  const other={...observed,attemptId:randomUUID()};
