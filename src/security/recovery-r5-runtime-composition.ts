@@ -1,6 +1,7 @@
 import {isIP} from 'node:net';
 import {assertIndependentRecoverySigner,type ProtectedTransferServicesStartup} from './protected-transfer-services-startup.js';
 import {prepareProtectedRecoveryRuntimeComposition,ProtectedRecoveryRuntimeAdmission} from './recovery-provider-runtime-admission.js';
+import {observeInstallerLedgerSqliteCorrespondence,type InstallerObserverCorrespondenceInput,type InstallerObserverCorrespondenceRequest} from './installer-observer-correspondence.js';
 
 // Only the evidence-preparation part of the existing composition root.
 // Never open a pool/listener, invoke a native callback, or return a permit.
@@ -50,4 +51,30 @@ export function bindR6ThreeListenerRuntimeConfiguration(c:ProtectedTransferServi
      (c.r6RuntimeAdmission!==undefined&&c.r6RuntimeAdmission!==provider))throw Error('R6_COMPOSITION_PROVIDER_MISMATCH');
   inspect(c);const bound=provider.bindCompositionClock(c);
   return Object.freeze({...bound,r6RuntimeAdmission:provider});
+}
+
+/** Existing composition and existing independent recovery observer pin.
+ * The new action must be provided by that protected observer, not by an
+ * alternate signer or ledger. This pre-reservation evidence cannot open the
+ * anchored startup gate or replace operation-specific native custody. */
+export async function prepareR6InstallerObserverCorrespondence(c:ProtectedTransferServicesStartup,
+  provider:ProtectedRecoveryRuntimeAdmission,input:InstallerObserverCorrespondenceInput,
+  requestProof:InstallerObserverCorrespondenceRequest,signal?:AbortSignal){
+  signal?.throwIfAborted();
+  const bound=bindR6ThreeListenerRuntimeConfiguration(c,provider),before=inspect(c);
+  const guard=c.rollbackGuard,approved=JSON.stringify(guard.approved);
+  const operation=Object.freeze({...input.operation,head:Object.freeze({...input.operation.head})});
+  provider.verifyEnrolledInstallerIntent(operation);
+  const witness=bound.core.recoveryWitness;
+  if(!witness)throw Error('R6_COMPOSITION_WITNESS_REQUIRED');
+  const result=await observeInstallerLedgerSqliteCorrespondence({
+    authorityId:witness.authorityId,storeId:witness.storeId,deviceId:bound.startupScope.targetDeviceId,
+    observerPublicKeyPem:guard.observerPublicKeyPem,approved:guard.approved,clock:provider.runtimeClock(),requestProof,
+  },{...input,operation},signal);
+  provider.assertComposition(c);const after=inspect(c);
+  if(before.length!==after.length||before.some((v,i)=>!Object.is(v,after[i]))||
+     approved!==JSON.stringify(c.rollbackGuard.approved))throw Error('R5_COMPOSITION_CHANGED_DURING_READBACK');
+  signal?.throwIfAborted();
+  if(result.expiresMs<=provider.runtimeClock().now())throw Error('INSTALLER_OBSERVER_CORRESPONDENCE_DENIED');
+  return result;
 }

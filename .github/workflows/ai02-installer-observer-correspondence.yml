@@ -1,0 +1,25 @@
+name: AI02 installer observer correspondence
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - 'src/security/installer-observer-correspondence.ts'
+      - 'src/security/recovery-r5-runtime-composition.ts'
+      - 'test/ai02/installer-observer-correspondence.test.ts'
+      - '.github/workflows/ai02-installer-observer-correspondence.yml'
+permissions:
+  contents: read
+jobs:
+  correspondence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: node --import tsx --test test/ai02/installer-observer-correspondence.test.ts
