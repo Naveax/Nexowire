@@ -231,11 +231,31 @@ test('P0 product preparation: same original attempt, signed NWJOB6 and both actu
  assert.equal(actual.attemptId,original.attemptId);assert.equal(actual.intentSha256,intent.intentSha256);assert.equal(actual.releaseSetSha256,intent.binding.releaseSetSha256);
  assert.equal(actual.sqliteBaselineSha256,baseline.treeSha256);assert.equal(actual.targetRuntimeManifestSha256,sha(target.candidate.manifestUtf8));
  assert.equal(actual.rollbackRuntimeManifestSha256,sha(old.candidate.manifestUtf8));
+ assert.equal(actual.releaseAuthorityId,old.candidate.authorityId);
+ assert.equal(actual.releasePublisherSpkiSha256,sha(Buffer.from(old.candidate.publisherSpkiBase64,'base64')));
+ assert.equal(actual.acceptedReleaseSequence,2);assert.equal(actual.targetReleaseSequence,3);
+ assert.equal(actual.acceptedReleaseManifestSha256,sha(old.candidate.manifestUtf8));
+ assert.equal(actual.ledgerEvidenceSha256,original.ledgerEvidenceSha256);
+ assert.notEqual(actual.ledgerEvidenceSha256,actual.sqliteBaselineSha256);
+ assert.equal(Object.isFrozen(actual),true);
  for(const key of ['reservationStarted','activationAuthorized','rollbackAuthorized','effectAuthorized','writerQuiescenceVerified','productionApproved'])assert.equal(actual[key],false);
  assert.deepEqual([sha(await readFile(ledger)),sha(await readFile(saved))],before);
  const other={...observed,attemptId:randomUUID()};
  await assert.rejects(reviewInstallerProductEvidence(review,intent,{...input,scheduled:{...scheduled,observed:other,forwardEnvelope:envelope({...payload,binding:other})}}),/PRODUCT_SCHEDULED_BINDING_DENIED/);
  await assert.rejects(reviewInstallerProductEvidence(review,intent,{...input,target:{...input.target,manifestArchivePath:'Nexowire/BUILD.txt'}}),/PRODUCT_RUNTIME_INVENTORY_DENIED/);
+ // A target with its own valid signed authority/accepted anchor is not the
+ // preserved rollback chain. Neither that nor an advanced anchor is admission.
+ const foreignAuthority=randomUUID(),accepted=await old.candidate.readReleaseAnchor();
+ await assert.rejects(reviewInstallerProductEvidence(review,intent,{...input,target:{...input.target,candidate:{...target.candidate,
+  authorityId:foreignAuthority,readReleaseAnchor:async()=>({...accepted,authorityId:foreignAuthority})}}}),/PRODUCT_RELEASE_CHAIN_BINDING_DENIED/);
+ const advanced={...accepted,acceptedSequence:3,acceptedManifestSha256:sha(target.candidate.manifestUtf8)};
+ await assert.rejects(reviewInstallerProductEvidence(review,intent,{...input,target:{...input.target,candidate:{...target.candidate,
+  readReleaseAnchor:async()=>({...advanced})}}}),/PRODUCT_RELEASE_ANCHOR_BINDING_DENIED/);
+ let anchorReads=0;
+ await assert.rejects(reviewInstallerProductEvidence(review,intent,{...input,target:{...input.target,candidate:{...target.candidate,
+  readReleaseAnchor:async()=>({...(++anchorReads>2?advanced:accepted)})}}}),/PRODUCT_RELEASE_ANCHOR_BINDING_DENIED/);
+ assert.equal(anchorReads,3);
+ assert.deepEqual([sha(await readFile(ledger)),sha(await readFile(saved))],before);
  const cancel=new AbortController(),read=target.candidate.readReleaseAnchor;
  await assert.rejects(reviewInstallerProductEvidence(review,intent,{...input,signal:cancel.signal,target:{...input.target,candidate:{...target.candidate,readReleaseAnchor:async()=>{const v=await read();cancel.abort();return v;}}}}),/PRODUCT_REVIEW_CANCELLED/);
  assert.equal(cancel.signal.aborted,true);
@@ -244,5 +264,5 @@ test('P0 product preparation: same original attempt, signed NWJOB6 and both actu
  const changed=sha(await readFile(ledger));assert.notEqual(changed,before[0]);
  await assert.rejects(reviewInstallerProductEvidence(review,intent,input),/CURRENT_LEDGER_NOT_PRESERVED/);
  assert.deepEqual([sha(await readFile(ledger)),sha(await readFile(saved))],[changed,before[1]]);
- t.diagnostic('Actual ZIP membership + independently signed NWJOB6 + accepted SQLite runtime baseline reviewed; signed foreign attempt, wrong membership, cancellation and real SQLite divergence denied without authority or write');
+ t.diagnostic('Actual ZIP membership + independently signed NWJOB6 + accepted SQLite runtime baseline reviewed; signed foreign attempt, wrong membership, unrelated authority, advanced/final-drift anchor, cancellation and real SQLite divergence denied without authority or write');
 });

@@ -187,7 +187,7 @@ export async function prepareNativeInstallerLifecycleReview(input){
     if((await stableRead(file,8*1024*1024,false)).sha256!==inv.sha256||(await stableRead(signature,1024,false)).sha256!==sig.sha256)deny('INVENTORY_CHANGED');
     heldExtras.push(file,inv.sha256,signature,sig.sha256);
     archiveReviews.push(Object.freeze({slot,archiveSha256:pin.archiveSha256,inventorySha256:inv.sha256,inventorySignatureSha256:sig.sha256,files:value.files.length}));
-    releaseInventory[slot]=Object.freeze({sourceSha:pin.sourceSha,files:Object.freeze(value.files.map(f=>Object.freeze({...f})))});
+    releaseInventory[slot]=Object.freeze({sourceSha:pin.sourceSha,version:value.version,files:Object.freeze(value.files.map(f=>Object.freeze({...f})))});
   }
   if(input.signal?.aborted)deny('REVIEW_CANCELLED');
   // Recheck original pair after the blocking content observation. Still no
@@ -268,7 +268,11 @@ export async function reviewInstallerProductEvidence(review,intent,input){
   const pair=lifecycleReviewBindings.get(review);
   if(!pair||originalIntents.get(intent)!==pair||!['install','update'].includes(intent.binding.action))deny('PRODUCT_REVIEW_CONTEXT_DENIED');
   const {signal}=input;
-  const check=()=>{if(signal?.aborted)deny('PRODUCT_REVIEW_CANCELLED');};
+  let anchorMismatch=false;
+  const check=()=>{
+    if(signal?.aborted)deny('PRODUCT_REVIEW_CANCELLED');
+    if(anchorMismatch)deny('PRODUCT_RELEASE_ANCHOR_BINDING_DENIED');
+  };
   check();
   // Capture the entire independently enrolled evidence before any await.
   const operation=structuredClone(input.operation),original=structuredClone(input.original);
@@ -299,7 +303,8 @@ export async function reviewInstallerProductEvidence(review,intent,input){
     if(!inventoryPath(item.manifestArchivePath)||typeof item.payloadArchiveRoot!=='string'||
       !inventoryPath(item.payloadArchiveRoot+'/x'))deny('PRODUCT_RUNTIME_INVENTORY_DENIED');
     const core=CoreRuntimeManifestSchema.parse(parseJson(raw));
-    if(core.sourceCommit!==inventory.sourceSha||item.candidate.expectedSourceCommit!==inventory.sourceSha)
+    if(core.sourceCommit!==inventory.sourceSha||item.candidate.expectedSourceCommit!==inventory.sourceSha||
+      core.releaseVersion!==inventory.version)
       deny('PRODUCT_RUNTIME_INVENTORY_DENIED');
     const byPath=new Map(inventory.files.map(f=>[f.path,f]));
     const match=(name,bytes,digest)=>{
@@ -311,7 +316,31 @@ export async function reviewInstallerProductEvidence(review,intent,input){
     return core;
   };
   const manifest=membership('target',target);
-  membership('rollback',rollback);
+  const previous=membership('rollback',rollback);
+  // Both candidates belong to the same independently accepted release chain.
+  // A separately valid target authority or an already advanced target anchor
+  // cannot establish preparation against this preserved rollback baseline.
+  // Key rotation or a non-successor migration needs its own reviewed protocol.
+  const previousSha256=sha(rollback.candidate.manifestUtf8);
+  if(target.candidate.authorityId!==rollback.candidate.authorityId||
+    target.candidate.publisherSpkiBase64!==rollback.candidate.publisherSpkiBase64||
+    manifest.releaseSequence!==previous.releaseSequence+1||
+    manifest.previousManifestSha256!==previousSha256)
+    deny('PRODUCT_RELEASE_CHAIN_BINDING_DENIED');
+  const expectedAnchor=Object.freeze({authorityId:rollback.candidate.authorityId,
+    publisherSpkiSha256:sha(Buffer.from(rollback.candidate.publisherSpkiBase64,'base64')),
+    acceptedSequence:previous.releaseSequence,acceptedManifestSha256:previousSha256});
+  for(const candidate of [target.candidate,rollback.candidate]){
+    const read=candidate.readReleaseAnchor;
+    candidate.readReleaseAnchor=async()=>{
+      const value=await read();check();
+      const snapshot=value&&Object.freeze({...value});
+      if(!snapshot||Object.keys(expectedAnchor).some(k=>snapshot[k]!==expectedAnchor[k])){
+        anchorMismatch=true;check();
+      }
+      return snapshot;
+    };
+  }
   const observed=scheduled.observed;
   const launcher=manifest.files.find(f=>f.path===launcherPath),helper=manifest.files.find(f=>f.path===helperPath);
   if(!observed||!launcher||!helper||launcherPath===helperPath||
@@ -336,6 +365,10 @@ export async function reviewInstallerProductEvidence(review,intent,input){
   let sqlite;
   try{sqlite=await readSqliteHelperRollbackReview(recovery);}catch(error){check();throw error;}
   fresh();
+  // Reobserve both independently enrolled readers after the offline SQLite
+  // review. This is correspondence at review time, not native launch custody.
+  await Promise.all([target.candidate.readReleaseAnchor(),rollback.candidate.readReleaseAnchor()]);
+  fresh();
   // Revalidate the same signed forward envelope, without renewing expiry.
   reviewScheduledAgentV6ForwardEvidence({...scheduled,nowMs:Date.now()});
   fresh();
@@ -347,6 +380,9 @@ export async function reviewInstallerProductEvidence(review,intent,input){
     ledgerEvidenceSha256:intent.binding.ledgerEvidenceSha256,sqliteBaselineSha256:sqlite.treeSha256,
     targetRuntimeManifestSha256:verifiedTarget.manifestSha256,
     rollbackRuntimeManifestSha256:sqlite.manifestSha256,
+    releaseAuthorityId:expectedAnchor.authorityId,releasePublisherSpkiSha256:expectedAnchor.publisherSpkiSha256,
+    acceptedReleaseSequence:expectedAnchor.acceptedSequence,acceptedReleaseManifestSha256:expectedAnchor.acceptedManifestSha256,
+    targetReleaseSequence:verifiedTarget.releaseSequence,
     scheduledForwardSha256:forward.forwardSha256,scheduledForwardExpiresAtMs:forward.forwardExpiresAtMs,
     reservationStarted:false,activationAuthorized:false,rollbackAuthorized:false,effectAuthorized:false,
     writerQuiescenceVerified:false,productionApproved:false});
