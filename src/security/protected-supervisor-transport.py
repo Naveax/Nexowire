@@ -34,6 +34,7 @@ EFFECT_DOMAIN='nexowire.native-supervisor.effect-custody.v1'
 ISSUE_EFFECT='ISSUE_ORDINARY_EFFECT'
 CONSUME_EFFECT='CONSUME_ORDINARY_EFFECT'
 CONSUME_ROLLBACK='CONSUME_INSTALLER_ROLLBACK'
+SETTLE_ROLLBACK='SETTLE_INSTALLER_ROLLBACK'
 ROLLBACK_PURPOSE='INSTALLER_SAME_ATTEMPT_ROLLBACK'
 EFFECT_STAGES=('BEFORE_JOURNAL','BEFORE_LOCAL_LOCK','AFTER_ACQUIRE','BEFORE_RESERVATION','BEFORE_PREPARE',
     'BEFORE_COMMIT','BEFORE_CONFIRM','AFTER_CONFIRM','BEFORE_EFFECT_SIGN','AFTER_EFFECT_SIGN','AFTER_RESPONSE_SIGN','AFTER_RELEASE')
@@ -212,8 +213,13 @@ class HostNativeWorker:
                 need(history is None and installer is not None)
                 expected[0]='HELD_ROLLBACK_STATUS_ONLY'
                 expected.extend([rollback.current_ledger_sha256,sha(rollback.forward_archive),sha(rollback.forward_record)])
-                need(len(line)==len(expected)+2 and is_digest(line[-2]))
-                self.held_artifacts_sha256=line[-2];expected.append(self.held_artifacts_sha256)
+                if rollback.phase=='SETTLE':
+                    expected[0]='HELD_ROLLBACK_SETTLE_STATUS_ONLY'
+                need(len(line)==len(expected)+(6 if rollback.phase=='SETTLE' else 2) and is_digest(line[len(expected)]))
+                self.held_artifacts_sha256=line[len(expected)];expected.append(self.held_artifacts_sha256)
+                if rollback.phase=='SETTLE':
+                    expected.extend([sha(rollback.rollback_record),parse(rollback.rollback_record)['sessionBinding'],
+                        rollback.rollback_outcome,sha(rollback.rollback_terminal)])
             need(line[:-1]==expected and
                  re.fullmatch('[1-9][0-9]{0,9}',line[-1]) and int(line[-1])<=0xffffffff)
             self.pid=int(line[-1])
@@ -794,16 +800,21 @@ class RollbackEnrollment:
     forward_archive:bytes
     current_ledger_sha256:str
     writer:SignerPin
+    phase:str='CONSUME'
+    rollback_record:bytes|None=None
+    rollback_outcome:str|None=None
+    rollback_terminal:bytes|None=None
 
 class InstallerRollbackSupervisor(EffectSupervisor):
     """Separate fresh rollback-only slot on the existing native host.
     No RESERVE/ISSUE or forward TAKE, no retry or generic action callback.
-    SETTLE_INSTALLER_ROLLBACK uses a separate future settlement composition,
-    never this consumption slot.
+    SETTLE_INSTALLER_ROLLBACK uses a fresh settlement-only worker mode,
+    never the consumption slot. Both phases share this exact transport.
     """
     def __init__(self,e,scope,consent,signer,*,native_host,installer,rollback:RollbackEnrollment):
         need(type(native_host) is NativeHostChannel and type(installer) is InstallerEnrollment and
-             type(rollback) is RollbackEnrollment and is_digest(rollback.current_ledger_sha256))
+             type(rollback) is RollbackEnrollment and is_digest(rollback.current_ledger_sha256) and
+             rollback.phase in ('CONSUME','SETTLE'))
         installer.worker_arguments(scope)
         self._rollback_binding=parse(installer.original_binding_bytes)
         need(self._rollback_binding['action'] in ('install','update'))
@@ -825,12 +836,37 @@ class InstallerRollbackSupervisor(EffectSupervisor):
         need(exact(av,set(want)|{'evidenceSha256','issuedMs'}) and all(av[k]==v for k,v in want.items()) and
              is_digest(av['evidenceSha256']) and type(av['issuedMs']) is int and 0<av['issuedMs']<=utc())
         self._rollback_enrollment=rollback
+        self._rollback_record=None
+        if rollback.phase=='CONSUME':
+            need(rollback.rollback_record is None and rollback.rollback_outcome is None and rollback.rollback_terminal is None)
+        else:
+            c=parse(rollback.rollback_record);self._rollback_record=c
+            common={'purpose':ROLLBACK_PURPOSE,'originalBinding':self._rollback_binding,
+                'releaseFileSha256':list(self._rollback_files),'reservationSha256':digest(scope),
+                'forwardConsumptionSha256':sha(rollback.forward_record),'forwardTerminalEvidenceSha256':sha(rollback.forward_archive),
+                'principal':e.device_principal,'consentSpkiSha256':consent.spki_sha256,'signerSpkiSha256':signer.spki_sha256}
+            hashes={'currentLedgerEvidenceSha256','sessionBinding','liveBinding','heldArtifactsSha256','requestSha256',
+                'consumptionNonce','consentSha256','nativeEvidenceSha256','fenceSha256'}
+            need(exact(c,set(common)|hashes) and all(c[k]==v for k,v in common.items()) and all(is_digest(c[k]) for k in hashes) and
+                c['sessionBinding']!=f['sessionBinding'] and sha(rollback.rollback_record)!=sha(rollback.forward_record) and
+                c['consumptionNonce'] not in (scope['operationNonce'],f['reservationNonce'],f['issuanceNonce'],f['consumptionNonce']) and
+                rollback.rollback_outcome in ('APPLIED','NO_EFFECT'))
+            tv=signed_value(rollback.rollback_terminal,rollback.writer)
+            want={'domain':'nexowire.provider.installer-rollback-terminal.v1','decision':'ORIGINAL_ROLLBACK_TERMINAL_EVIDENCE',
+                'purpose':ROLLBACK_PURPOSE,'reservationSha256':digest(scope),'attemptId':scope['operationId'],
+                'scopeSha256':digest(scope),'operationNonce':scope['operationNonce'],'intentSha256':scope['intentSha256'],
+                'forwardConsumptionSha256':sha(rollback.forward_record),'rollbackConsumptionSha256':sha(rollback.rollback_record),
+                'rollbackInventorySha256':self._rollback_files[11],'currentLedgerEvidenceSha256':rollback.current_ledger_sha256,
+                'outcome':rollback.rollback_outcome}
+            need(exact(tv,set(want)|{'evidenceSha256','issuedMs'}) and all(tv[k]==v for k,v in want.items()) and
+                 is_digest(tv['evidenceSha256']) and type(tv['issuedMs']) is int and 0<tv['issuedMs']<=utc())
         super().__init__(e,scope,consent,signer,native_host=native_host,installer=installer,rollback=rollback)
-        try:need(self.session_binding!=f['sessionBinding'] and is_digest(self.native.held_artifacts_sha256))
+        try:need(self.session_binding!=f['sessionBinding'] and is_digest(self.native.held_artifacts_sha256) and
+                 (self._rollback_record is None or self.session_binding!=self._rollback_record['sessionBinding']))
         except BaseException:self.cancel();raise
     def _validate(self,q,principal):
         need(exact(q,'domain action authorityId storeId nonce payload'.split()) and
-             q['domain']==DOMAIN and q['action']==CONSUME_ROLLBACK and principal==self.e.device_principal and
+             q['domain']==DOMAIN and q['action']==(SETTLE_ROLLBACK if self._rollback_enrollment.phase=='SETTLE' else CONSUME_ROLLBACK) and principal==self.e.device_principal and
              is_digest(q['nonce']) and q['nonce'] not in (self.scope['operationNonce'],self._rollback_forward['reservationNonce'],
                 self._rollback_forward['issuanceNonce'],self._rollback_forward['consumptionNonce']) and
              all(q[k]==self.scope[k] for k in ('authorityId','storeId')))
@@ -839,16 +875,22 @@ class InstallerRollbackSupervisor(EffectSupervisor):
             'originalBinding':self._rollback_binding,'releaseFileSha256':list(self._rollback_files),
             'forwardConsumptionSha256':sha(r.forward_record),'forwardTerminalEvidenceSha256':sha(r.forward_archive),
             'currentLedgerEvidenceSha256':r.current_ledger_sha256}
+        if r.phase=='SETTLE':
+            need(q['nonce']!=self._rollback_record['consumptionNonce'])
+            want.update(rollbackConsumptionSha256=sha(r.rollback_record),rollbackOutcome=r.rollback_outcome,
+                        rollbackTerminalEvidenceSha256=sha(r.rollback_terminal))
         need(exact(p,set(want)|{'operatorEvidence'}) and all(p[k]==v for k,v in want.items()) and
              32<=len(unb64(p['operatorEvidence']))<=8192)
     def _expected_state(self,q):return 'HELD'
     def _begin(self,q,request_sha,principal):
-        self.stages=EFFECT_STAGES
-        self.native.command('ROLLBACK_BEGIN '+request_sha+' '+principal)
+        settle=q['action']==SETTLE_ROLLBACK
+        self.stages=tuple(s for s in EFFECT_STAGES if s not in ('BEFORE_EFFECT_SIGN','AFTER_EFFECT_SIGN')) if settle else EFFECT_STAGES
+        self._rollback_command='ROLLBACK_SETTLE_' if settle else 'ROLLBACK_'
+        self.native.command(self._rollback_command+'BEGIN '+request_sha+' '+principal)
     def _stage_rpc(self,request_sha,principal):
-        self.native.command('ROLLBACK_STAGE '+str(self.stage)+' '+request_sha+' '+principal)
+        self.native.command(self._rollback_command+'STAGE '+str(self.stage)+' '+request_sha+' '+principal)
     def _end_rpc(self,request_sha,principal):
-        self.native.command('ROLLBACK_END '+request_sha+' '+principal)
+        self.native.command(self._rollback_command+'END '+request_sha+' '+principal)
     def observe(self,message,peer):
         with self.lock:
             result=super().observe(message,peer)
@@ -856,6 +898,12 @@ class InstallerRollbackSupervisor(EffectSupervisor):
                 'heldArtifactsSha256':self.native.held_artifacts_sha256,
                 'ledgerEvidenceSha256':self._rollback_enrollment.current_ledger_sha256}
     def _result(self,q,result):
+        if self._rollback_enrollment.phase=='SETTLE':
+            p=q['payload']
+            need(result=={'status':'SETTLED','reservationSha256':self.scope_sha,'purpose':ROLLBACK_PURPOSE,
+                'effectAuthorized':False,'rollbackState':'SETTLED',
+                **{k:p[k] for k in ('rollbackConsumptionSha256','rollbackOutcome','rollbackTerminalEvidenceSha256')}})
+            return 'SETTLED'
         need(exact(result,'status reservationSha256 purpose effectAuthorized grant'.split()) and
              result['status']=='ROLLBACK_CONSUMED_ONCE_UNKNOWN' and result['reservationSha256']==self.scope_sha and
              result['purpose']==ROLLBACK_PURPOSE and result['effectAuthorized'] is True)
@@ -883,7 +931,12 @@ class InstallerRollbackSupervisor(EffectSupervisor):
         self._slot=(canonical(q),g['rollbackConsumptionSha256'],e,mono+(e-now)/1000)
         return 'CONSUMED'
     def _observed_rpc(self,q,expires,receipt):
-        need(self._pipe_owner is not None and self._slot is not None)
+        need(self._pipe_owner is not None)
+        if self._rollback_enrollment.phase=='SETTLE':
+            need(self._slot is None and not self._pipe_ack)
+            self.native.command('ROLLBACK_SETTLE_OBSERVED '+digest(q)+' '+self.e.device_principal+' '+sha(receipt))
+            return
+        need(self._slot is not None)
         self._delivery_receipt=sha(receipt)
         self.native.command('ROLLBACK_OBSERVED '+digest(q)+' '+self.e.device_principal+' '+self._delivery_receipt)
         raw,consumed,e,deadline=self._slot;now=utc();mono=time.monotonic()
@@ -895,7 +948,7 @@ class InstallerRollbackSupervisor(EffectSupervisor):
     def _take_verified_rollback(self,raw):
         with self.lock:
             try:
-                need(self.state=='CONSUMED' and self._slot is not None and self._pipe_owner is not None and
+                need(self._rollback_enrollment.phase=='CONSUME' and self.state=='CONSUMED' and self._slot is not None and self._pipe_owner is not None and
                      self._pipe_ack and not self._pipe_owner._stopped.is_set() and is_digest(self._delivery_receipt))
                 expected,consumed,expires,deadline=self._slot;self._slot=None
                 need(expected==raw and utc()<expires and time.monotonic()<deadline)
@@ -954,7 +1007,7 @@ class PrivateEffectExchange:
                              is_digest(q['requestSha256']) and is_digest(q['receiptSha256']))
                         self._state='ACK_IN_FLIGHT'
                     else:
-                        need(self._state=='IDLE' and q.get('action') in ((CONSUME_ROLLBACK,) if type(self.supervisor) is InstallerRollbackSupervisor else (RESERVE,ISSUE_EFFECT,CONSUME_EFFECT)))
+                        need(self._state=='IDLE' and q.get('action') in (((SETTLE_ROLLBACK,) if self.supervisor._rollback_enrollment.phase=='SETTLE' else (CONSUME_ROLLBACK,)) if type(self.supervisor) is InstallerRollbackSupervisor else (RESERVE,ISSUE_EFFECT,CONSUME_EFFECT)))
                         self._state='IN_FLIGHT'
                     self._messages.put_nowait(raw)
         except BaseException:self.cancel()
@@ -1007,15 +1060,20 @@ class PrivateEffectExchange:
                 except queue.Empty:continue
                 need(not self._stopped.is_set())
                 receipt=self.supervisor.submit_exact(self.endpoint,self.tls,self.server_pin,raw)
-                final=parse(raw)['action'] in (CONSUME_EFFECT,CONSUME_ROLLBACK)
+                action=parse(raw)['action'];final=action in (CONSUME_EFFECT,CONSUME_ROLLBACK)
+                settlement=action==SETTLE_ROLLBACK
                 with self._lock:
                     need(self._state=='IN_FLIGHT' and not self._stopped.is_set())
                     # Accept the next frame only after a signed response is
                     # available, dispatch only after the frame was delivered.
-                    self._state='ACK_WAIT' if final else 'IDLE'
+                    self._state='ACK_WAIT' if final else 'FINAL' if settlement else 'IDLE'
                 self._write_frame(receipt)
                 if final:
                     self._accept_delivery(raw,receipt)
+                    self._stopped.wait()
+                elif settlement:
+                    # One status response, no ACK or TAKE. Keep custody until
+                    # owner closes or peer cancellation. Never re-dispatch.
                     self._stopped.wait()
         except BaseException:self.cancel()
         finally:self.cancel()

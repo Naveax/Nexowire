@@ -23,7 +23,12 @@ typedef struct NX_WORKER_LAUNCH {
   NX_INSTALLER_RELEASE_CUSTODY *installer;
   NX_INSTALLER_ORIGINAL_INTENT installer_intent;
   NX_ORDINARY_BINDING installer_binding;
-  BOOL rollback_only;
+  BOOL rollback_only,rollback_settlement;
+  NX_HELD_FILE *rollback_terminal;
+  HANDLE rollback_terminal_handle;
+  FILE_ID_INFO rollback_terminal_id;
+  BYTE rollback_terminal_sha[32],rollback_consumption[32],rollback_session[32];
+  NX_ORDINARY_OUTCOME rollback_outcome;
   NX_HELD_FILE *rollback_ledger,*forward_archive;
   HANDLE rollback_ledger_handle,forward_archive_handle;
   FILE_ID_INFO rollback_ledger_id,forward_archive_id;
@@ -102,6 +107,11 @@ static BOOL nx_worker_held_artifacts(NX_INSTALLER_RELEASE_CUSTODY *c,BYTE out[32
 static BOOL nx_worker_rollback_live(NX_WORKER_LAUNCH *s){
   if(!s->rollback_only)return TRUE;
   BYTE actual[32];NX_HELD_FILE *l=s->rollback_ledger,*a=s->forward_archive;
+  NX_HELD_FILE *t=s->rollback_terminal;
+  if(s->rollback_settlement&&(!t||t->file!=s->rollback_terminal_handle||
+     !nx_r6_archive_same_id(&t->id,&s->rollback_terminal_id)||
+     memcmp(t->sha256,s->rollback_terminal_sha,32)||!nx_v6_recheck_file(t)||
+     !nx_supervisor_protected_file_acl(t->file)))return FALSE;
   return s->installer&&l&&a&&l->file==s->rollback_ledger_handle&&a->file==s->forward_archive_handle&&
     nx_r6_archive_same_id(&l->id,&s->rollback_ledger_id)&&nx_r6_archive_same_id(&a->id,&s->forward_archive_id)&&
     !memcmp(l->sha256,s->rollback_ledger_sha,32)&&!memcmp(a->sha256,s->forward_archive_sha,32)&&
@@ -147,6 +157,25 @@ static BOOL nx_worker_attach_rollback(NX_WORKER_LAUNCH *s,NX_HELD_FILE *ledger,N
   if(!nx_worker_held_artifacts(s->installer,s->held_artifacts)||!nx_worker_rollback_live(s))
     return nx_worker_launch_fail(s);
   return TRUE;
+}
+/* Separate settlement-only enrollment. Retain the real terminal archive
+ * in addition to the original forward archive and current ledger.
+ * The pinned independent signer and provider verify contents, not this flag. */
+static BOOL nx_worker_attach_rollback_settlement(NX_WORKER_LAUNCH *s,NX_HELD_FILE *terminal,
+    const BYTE consumed[32],const BYTE session[32],NX_ORDINARY_OUTCOME outcome){
+  if(!s||!s->rollback_only||s->started||s->unknown||s->rollback_settlement||
+     !terminal||!consumed||!session||!nx_ordinary_nonzero(consumed)||!nx_ordinary_nonzero(session)||
+     !memcmp(consumed,s->forward_consumption,32)||
+     (outcome!=NX_ORDINARY_APPLIED&&outcome!=NX_ORDINARY_NO_EFFECT)||
+     !nx_v6_recheck_file(terminal)||nx_r6_archive_same_id(&terminal->id,&s->rollback_ledger_id)||
+     nx_r6_archive_same_id(&terminal->id,&s->forward_archive_id))return nx_worker_launch_fail(s);
+  for(DWORD i=0;i<NX_INSTALLER_RELEASE_FILES;i++)
+    if(nx_r6_archive_same_id(&terminal->id,&s->installer->identities[i]))return nx_worker_launch_fail(s);
+  s->rollback_settlement=TRUE;s->rollback_terminal=terminal;s->rollback_terminal_handle=terminal->file;
+  s->rollback_terminal_id=terminal->id;memcpy(s->rollback_terminal_sha,terminal->sha256,32);
+  memcpy(s->rollback_consumption,consumed,32);memcpy(s->rollback_session,session,32);
+  s->rollback_outcome=outcome;
+  return nx_worker_rollback_live(s)?TRUE:nx_worker_launch_fail(s);
 }
 static BOOL nx_worker_process_live(NX_WORKER_LAUNCH *s){
   wchar_t image[PATH_CAP];DWORD length=PATH_CAP;FILETIME c={0},e={0},k={0},u={0};
@@ -246,7 +275,7 @@ static BOOL nx_worker_start_ordinary(NX_WORKER_LAUNCH *s,NX_SUPERVISOR_WRITER ro
   nx_worker_hex(e->registration_sha256,32,reg);nx_worker_hex(b->scope,32,scope);
   nx_worker_hex(b->operation_nonce,32,nonce);nx_worker_hex(b->intent,32,intent);
   if(swprintf_s(command,sizeof(command)/sizeof(command[0]),L"\"%ls\" %ls %u \"%ls\" %ls %016llx %ls %ls %ls %ls %ls",
-    s->path,s->rollback_only?L"--installer-rollback":L"--ordinary",(unsigned)role,descriptor,sha,(unsigned long long)e->id.VolumeSerialNumber,fid,reg,scope,nonce,intent)<0)
+    s->path,s->rollback_settlement?L"--installer-rollback-settle":s->rollback_only?L"--installer-rollback":L"--ordinary",(unsigned)role,descriptor,sha,(unsigned long long)e->id.VolumeSerialNumber,fid,reg,scope,nonce,intent)<0)
     return nx_worker_launch_fail(s);
   s->launch_binding=*b;s->launch_role=role;
   memcpy(s->launch_registration,e->registration_sha256,32);memcpy(s->launch_descriptor,e->descriptor_sha256,32);
@@ -294,7 +323,8 @@ static BOOL nx_worker_write_command(NX_WORKER_LAUNCH *s,const char *command){
 static BOOL nx_worker_relay_observation(NX_WORKER_LAUNCH *s,const char *command){
   char reply[64];
   /* No legacy unacknowledged take on a protected host relay. */
-  if(!command||(s&&s->rollback_only&&strcmp(command,"CHECK")&&strncmp(command,"ROLLBACK_",9))||
+  if(!command||(s&&s->rollback_settlement&&strcmp(command,"CHECK")&&strncmp(command,"ROLLBACK_SETTLE_",16))||
+     (s&&s->rollback_only&&!s->rollback_settlement&&(!strncmp(command,"ROLLBACK_SETTLE_",16)||(strcmp(command,"CHECK")&&strncmp(command,"ROLLBACK_",9))))||
      (s&&!s->rollback_only&&!strncmp(command,"ROLLBACK_",9))||!strcmp(command,"CLOSE")||!strncmp(command,"EFFECT_TAKE ",12)||!strcmp(command,"EFFECT_TAKE")||!nx_worker_write_command(s,command)||
      !nx_worker_read_frame(s,reply,sizeof(reply),FALSE)||!nx_worker_line_equal(reply,"MATCHED_STATUS_ONLY")||
      !nx_worker_process_live(s))return nx_worker_launch_fail(s);
@@ -319,7 +349,7 @@ static BOOL nx_worker_pipe_write(HANDLE pipe,const char *text){
  * permanent-fence assertion. The independent external authority must
  * establish durable old-operation fencing before any settlement/rollback. */
 static BOOL nx_worker_retire_observe(NX_WORKER_LAUNCH *s,char reply[512]){
-  if(!s||!s->slot_taken||!nx_worker_process_live(s))return nx_worker_launch_fail(s);
+  if(!s||s->rollback_settlement||!s->slot_taken||!nx_worker_process_live(s))return nx_worker_launch_fail(s);
   if(!TerminateJobObject(s->job,1))return nx_worker_launch_fail(s);
   ULONGLONG until=GetTickCount64()+5000;
   while(active()&&GetTickCount64()<until){
@@ -356,7 +386,15 @@ static BOOL nx_worker_serve_relay(NX_WORKER_LAUNCH *s,HANDLE from_python,HANDLE 
     wchar_t ledger[65],archive[65],forward[65],held[65];
     nx_worker_hex(s->rollback_ledger_sha,32,ledger);nx_worker_hex(s->forward_archive_sha,32,archive);
     nx_worker_hex(s->forward_consumption,32,forward);nx_worker_hex(s->held_artifacts,32,held);
-    if(sprintf_s(hello,sizeof(hello),"HELD_ROLLBACK_STATUS_ONLY %u %ls %ls %ls %ls %ls %ls %ls %ls %ls %ls %ls %lu\n",
+    if(s->rollback_settlement){
+      wchar_t terminal[65],consumed[65],session[65];
+      nx_worker_hex(s->rollback_terminal_sha,32,terminal);nx_worker_hex(s->rollback_consumption,32,consumed);
+      nx_worker_hex(s->rollback_session,32,session);
+      if(sprintf_s(hello,sizeof(hello),"HELD_ROLLBACK_SETTLE_STATUS_ONLY %u %ls %ls %ls %ls %ls %ls %ls %ls %ls %ls %ls %ls %ls %ls %ls %lu\n",
+        (unsigned)s->launch_role,scope,nonce,intent,reg,descriptor,image,release,ledger,archive,forward,held,
+        consumed,session,s->rollback_outcome==NX_ORDINARY_APPLIED?L"APPLIED":L"NO_EFFECT",terminal,(unsigned long)s->pid)<0||
+        !nx_worker_pipe_write(to_python,hello))return nx_worker_launch_fail(s);
+    }else if(sprintf_s(hello,sizeof(hello),"HELD_ROLLBACK_STATUS_ONLY %u %ls %ls %ls %ls %ls %ls %ls %ls %ls %ls %ls %lu\n",
       (unsigned)s->launch_role,scope,nonce,intent,reg,descriptor,image,release,ledger,archive,forward,held,(unsigned long)s->pid)<0||
       !nx_worker_pipe_write(to_python,hello))return nx_worker_launch_fail(s);
   }else if(sprintf_s(hello,sizeof(hello),"HELD_STATUS_ONLY %u %ls %ls %ls %ls %ls %ls %ls %lu\n",
