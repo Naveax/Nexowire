@@ -79,19 +79,22 @@ async function fixture(t,mode={}){
 // Exact schema independently transcribed from AI03 installer_rollback.py.
 const {PassThrough}=require('node:stream');
 const purpose='INSTALLER_SAME_ATTEMPT_ROLLBACK';
-async function rollbackFixture(t,phase,mutate){
+async function rollbackFixture(t,phase,mutate,mutateEnrollment){
  const f=await fixture(t),c=f.config,r=f.r,clock=f.client.runtimeClock(),issuer=key(),consent=key(),file=h('f'),tenant=uid();
  const original={action:'update',attemptId:uid(),operationNonce:h('1'),registrationSha256:r.registrationSha256,fileIdentitySha256:file,ledgerEvidenceSha256:h('2'),policySha256:h('3'),releaseFileSha256:Array.from({length:13},(_,i)=>sha('file-'+i)),head:{sequence:'17',hash:h('4')}};
  const release=sha(Buffer.concat([Buffer.from('nexowire.installer.release-set.v1'),Buffer.from([0]),...original.releaseFileSha256.map(x=>Buffer.from(x,'hex'))]));
  const {head,releaseFileSha256,...rest}=original,binding={...rest,releaseSetSha256:release};
  const intent=sha(Buffer.concat([Buffer.from('nexowire.installer.original-intent.v1'),Buffer.from([0]),Buffer.from([2]),Buffer.from(original.attemptId,'ascii'),...['operationNonce','registrationSha256','fileIdentitySha256','ledgerEvidenceSha256','policySha256','releaseSetSha256'].map(k=>Buffer.from(binding[k],'hex'))]));
  const op={writer:'MANUAL',operationId:original.attemptId,operationNonce:original.operationNonce,intentSha256:intent,head};
- const rb={phase,forwardConsumptionSha256:h('5'),forwardTerminalEvidenceSha256:h('6'),forwardSessionBinding:h('7'),currentLedgerEvidenceSha256:h('8'),heldArtifactsSha256:h('9'),...(phase==='SETTLE'?{rollbackConsumptionSha256:sha('rollback'),rollbackSessionBinding:h('c'),rollbackOutcome:'NO_EFFECT',rollbackTerminalEvidenceSha256:sha('terminal')}: {})};
+ const forwardRecord={state:'CONSUMED',ticketSha256:sha('ticket'),principal:sha(new X509Certificate(tls.clientCertificatePem).raw),sessionBinding:h('7'),reservationBinding:sha('reservation binding'),reservationNonce:sha('reserve nonce'),consentSpkiSha256:consent.pin.spkiSha256,signerSpkiSha256:issuer.pin.spkiSha256,issuanceNonce:sha('issue nonce'),issuanceConsentSha256:sha('issue consent'),expiresMs:clock.now()+1000,consumptionNonce:sha('consume nonce'),consumptionConsentSha256:sha('consume consent'),consumptionBinding:sha('consume binding')};
+ const rb={phase,forwardRecord,forwardConsumptionSha256:digest(forwardRecord),forwardTerminalEvidenceSha256:h('6'),forwardSessionBinding:h('7'),currentLedgerEvidenceSha256:h('8'),heldArtifactsSha256:h('9'),...(phase==='SETTLE'?{rollbackConsumptionSha256:sha('rollback'),rollbackSessionBinding:h('c'),rollbackOutcome:'NO_EFFECT',rollbackTerminalEvidenceSha256:sha('terminal')}: {})};
+ if(mutateEnrollment)mutateEnrollment(rb,original);
  const inPipe=new PassThrough(),outPipe=new PassThrough(),pipe=new ProtectedSupervisorStatusPipe(inPipe,outPipe,phase==='CONSUME'?'rollback-consume':'rollback-settle');
  const writer={...c.ack,...f.restore.pin,endpoint:new URL('/v1/lifecycle/ordinary-writer',c.ack.endpoint).href};
  const cfg={...c,sharedClock:clock,durableOperations:{tenantId:tenant,fileIdentitySha256:file,writer,issuance:{...writer,endpoint:new URL('/v1/lifecycle/ack-issuance',writer.endpoint).href},supervisorStatusPipe:pipe,ordinaryEffect:{signerKey:issuer.pin,consentKey:consent.pin,installerIntent:{binding,original},installerRollback:rb}}};
- const client=new ProtectedRecoveryRuntimeAdmission(cfg),requests=[],acks=[],proof=Buffer.alloc(32,5),errors=[];
+ const requests=[],acks=[],proof=Buffer.alloc(32,5),errors=[];
  t.after(()=>{pipe.invalidate();assert.deepEqual(errors,[]);});
+ const client=new ProtectedRecoveryRuntimeAdmission(cfg);
  let requestRaw,receiptRaw;
  outPipe.on('data',bytes=>{
   try{
@@ -159,4 +162,29 @@ test('new rollback wire: settlement cannot return grant or replace original roll
   await assert.rejects(f.client.settleInstallerRollback(f.op,f.proof),/RECOVERY_RUNTIME_/);
   assert.equal(f.acks.length,0);
  }
+});
+
+test('owner union: malformed forward record, foreign pins, digest/session mismatch and repeated nonces fail before any RPC',async t=>{
+ const changes=[
+  b=>{delete b.forwardRecord;},
+  b=>{b.forwardConsumptionSha256=h('a');},
+  b=>{b.forwardSessionBinding=h('a');},
+  b=>{b.forwardRecord.state='ISSUED';b.forwardConsumptionSha256=digest(b.forwardRecord);},
+  b=>{b.forwardRecord.principal=h('a');b.forwardConsumptionSha256=digest(b.forwardRecord);},
+  b=>{b.forwardRecord.consentSpkiSha256=h('a');b.forwardConsumptionSha256=digest(b.forwardRecord);},
+  b=>{b.forwardRecord.signerSpkiSha256=h('a');b.forwardConsumptionSha256=digest(b.forwardRecord);},
+  b=>{b.forwardRecord.reservationNonce=b.forwardRecord.issuanceNonce;b.forwardConsumptionSha256=digest(b.forwardRecord);},
+  (b,o)=>{b.forwardRecord.consumptionNonce=o.operationNonce;b.forwardConsumptionSha256=digest(b.forwardRecord);},
+  b=>{b.forwardRecord.expiresMs=0;b.forwardConsumptionSha256=digest(b.forwardRecord);},
+  b=>{b.forwardRecord.ticketSha256=h('0');b.forwardConsumptionSha256=digest(b.forwardRecord);},
+  b=>{b.forwardRecord.extra=true;b.forwardConsumptionSha256=digest(b.forwardRecord);}
+ ];
+ for(const phase of ['CONSUME','SETTLE'])for(const change of changes)await assert.rejects(rollbackFixture(t,phase,undefined,change),/RECOVERY_RUNTIME_/);
+});
+test('owner union: enrolled full forward record is snapshotted before RPC',async t=>{
+ const f=await rollbackFixture(t,'CONSUME');
+ f.rb.forwardRecord.sessionBinding=sha('caller mutation');
+ f.rb.forwardRecord.consumptionNonce=sha('caller mutation nonce');
+ const result=await f.client.consumeInstallerRollbackForProtectedHost(f.op,f.proof);
+ assert.equal(result.effectAuthorized,false);assert.equal(f.acks.length,1);assert.equal(f.requests.length,1);
 });
