@@ -33,6 +33,9 @@ EFFECT_PATH='/v1/supervisor/effect-custody'
 EFFECT_DOMAIN='nexowire.native-supervisor.effect-custody.v1'
 ISSUE_EFFECT='ISSUE_ORDINARY_EFFECT'
 CONSUME_EFFECT='CONSUME_ORDINARY_EFFECT'
+CONSUME_ROLLBACK='CONSUME_INSTALLER_ROLLBACK'
+SETTLE_ROLLBACK='SETTLE_INSTALLER_ROLLBACK'
+ROLLBACK_PURPOSE='INSTALLER_SAME_ATTEMPT_ROLLBACK'
 EFFECT_STAGES=('BEFORE_JOURNAL','BEFORE_LOCAL_LOCK','AFTER_ACQUIRE','BEFORE_RESERVATION','BEFORE_PREPARE',
     'BEFORE_COMMIT','BEFORE_CONFIRM','AFTER_CONFIRM','BEFORE_EFFECT_SIGN','AFTER_EFFECT_SIGN','AFTER_RESPONSE_SIGN','AFTER_RELEASE')
 DOMAIN='nexowire.lifecycle.ordinary-writer.provider.v1'
@@ -186,7 +189,7 @@ class HostNativeWorker:
     acquires a second descriptor lock. The native owner verifies its image,
     actual Job/process, and attached artifact handles on every command.
     """
-    def __init__(self,e,scope,history,channel:NativeHostChannel,installer=None):
+    def __init__(self,e,scope,history,channel:NativeHostChannel,installer=None,rollback=None):
         need(type(channel) is NativeHostChannel and channel.read_fd!=channel.write_fd and
              all(type(fd) is int and stat.S_ISFIFO(os.fstat(fd).st_mode) and
                  not os.get_inheritable(fd) for fd in (channel.read_fd,channel.write_fd)))
@@ -204,8 +207,20 @@ class HostNativeWorker:
             if installer is not None:
                 need(history is None and type(installer) is InstallerEnrollment)
                 installer.worker_arguments(scope);release=parse(installer.original_binding_bytes)['releaseSetSha256']
-            need(line[:-1]==['HELD_STATUS_ONLY',str(ROLES.index(scope['writer'])+1),digest(scope),
-                 scope['operationNonce'],scope['intentSha256'],current,e.descriptor_sha256,e.worker_sha256,release] and
+            expected=['HELD_STATUS_ONLY',str(ROLES.index(scope['writer'])+1),digest(scope),
+                 scope['operationNonce'],scope['intentSha256'],current,e.descriptor_sha256,e.worker_sha256,release]
+            if rollback is not None:
+                need(history is None and installer is not None)
+                expected[0]='HELD_ROLLBACK_STATUS_ONLY'
+                expected.extend([rollback.current_ledger_sha256,sha(rollback.forward_archive),sha(rollback.forward_record)])
+                if rollback.phase=='SETTLE':
+                    expected[0]='HELD_ROLLBACK_SETTLE_STATUS_ONLY'
+                need(len(line)==len(expected)+(6 if rollback.phase=='SETTLE' else 2) and is_digest(line[len(expected)]))
+                self.held_artifacts_sha256=line[len(expected)];expected.append(self.held_artifacts_sha256)
+                if rollback.phase=='SETTLE':
+                    expected.extend([sha(rollback.rollback_record),parse(rollback.rollback_record)['sessionBinding'],
+                        rollback.rollback_outcome,sha(rollback.rollback_terminal)])
+            need(line[:-1]==expected and
                  re.fullmatch('[1-9][0-9]{0,9}',line[-1]) and int(line[-1])<=0xffffffff)
             self.pid=int(line[-1])
         except BaseException:self.abort();raise
@@ -217,7 +232,7 @@ class HostNativeWorker:
                     chunk=source.read(1)
                     if not chunk:break
                     buf.extend(chunk)
-                    need(len(buf)<=576)
+                    need(len(buf)<=1024)
                     if chunk==b'\n':
                         line=bytes(buf[:-1])
                         if line.endswith(b'\r'):line=line[:-1]
@@ -235,6 +250,20 @@ class HostNativeWorker:
             need(self.lines.get(timeout=2.5)==expected)
             if cmd=='CLOSE':self.closed=True
             else:need(not self.eof.is_set())
+        except BaseException:self.abort();raise
+    def retire_observe(self,scope):
+        """Supporting local evidence only. Owner must independently establish
+        durable old-operation fence; Job death alone is not permanent."""
+        need(not self.aborted and not self.closed and not self.eof.is_set())
+        try:
+            data=b'RETIRE_FOR_OBSERVATION\n';need(os.write(self.write_fd,data)==len(data))
+            parts=self.lines.get(timeout=6).split(' ')
+            need(parts[:-1]==['OLD_JOB_EMPTY_STATUS_ONLY',str(ROLES.index(scope['writer'])+1),digest(scope),
+                 scope['operationNonce'],scope['intentSha256'],str(self.pid)] and
+                 re.fullmatch('[1-9][0-9]{0,19}',parts[-1]) and int(parts[-1])<=0xffffffffffffffff)
+            need(self.eof.wait(3));self.closed=True
+            return {'scopeSha256':digest(scope),'operationNonce':scope['operationNonce'],'intentSha256':scope['intentSha256'],
+                    'pid':str(self.pid),'creation100ns':parts[-1],'observation':'OLD_JOB_EMPTY_STATUS_ONLY'}
         except BaseException:self.abort();raise
     def wait(self,timeout):
         need(self.closed and self.eof.wait(timeout))
@@ -254,7 +283,7 @@ class Supervisor:
     Authenticated malformed, replayed or interrupted active requests poison
     the session; no reopen. A new session still requires durable admission.
     """
-    def __init__(self,e:Enrollment,scope,history=None,*,native_host:NativeHostChannel|None=None,installer:InstallerEnrollment|None=None):
+    def __init__(self,e:Enrollment,scope,history=None,*,native_host:NativeHostChannel|None=None,installer:InstallerEnrollment|None=None,rollback=None):
         self.e=e
         need(exact(scope,SCOPE_FIELDS) and scope['writer'] in ROLES)
         stable=parse(e.stable_scope_bytes)
@@ -267,7 +296,8 @@ class Supervisor:
         need(isinstance(self.witness,Ed25519PublicKey) and
              sha(self.witness.public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo))==e.witness_spki_sha256)
         self.scope=parse(canonical(scope));self.scope_sha=digest(self.scope);self.lock=threading.RLock()
-        self.native=NativeWorker(e,self.scope,history,installer) if native_host is None else HostNativeWorker(e,self.scope,history,native_host,installer)
+        need(rollback is None or native_host is not None)
+        self.native=NativeWorker(e,self.scope,history,installer) if native_host is None else HostNativeWorker(e,self.scope,history,native_host,installer,rollback)
         self.state='HELD';self.active=None;self.stage=0;self.binding=None;self.rpc_ended=False
         self.sent_nonces=set();self.expected=None
     def _abort(self):
@@ -607,14 +637,14 @@ class EffectSupervisor(Supervisor):
     Only an independently protected composition may instantiate this class.
     """
     observer_path=EFFECT_PATH
-    def __init__(self,e,scope,consent:SignerPin,signer:SignerPin,*,native_host:NativeHostChannel|None=None,installer:InstallerEnrollment|None=None):
+    def __init__(self,e,scope,consent:SignerPin,signer:SignerPin,*,native_host:NativeHostChannel|None=None,installer:InstallerEnrollment|None=None,rollback=None):
         need(len({consent.spki_sha256,signer.spki_sha256,e.witness_spki_sha256})==3)
         consent.key();signer.key()
         self.consent=consent;self.signer=signer
         self._observer_nonces=set();self._common=None;self._ticket=None;self._ticket_value=None
         self._ticket_deadline=None;self._slot=None;self._submit_started=None
         self._pipe_owner=None;self._pipe_ack=False;self._delivery_receipt=None
-        super().__init__(e,scope,native_host=native_host,installer=installer)
+        super().__init__(e,scope,native_host=native_host,installer=installer,rollback=rollback)
         self.session_binding=digest(['nexowire.native-supervisor.session.v1',secrets.token_hex(32),
             self.scope_sha,e.device_principal,e.worker_sha256,e.descriptor_sha256,str(self.native.pid)])
     def _abort(self):
@@ -746,6 +776,189 @@ class EffectSupervisor(Supervisor):
                 self._abort();raise
 
 
+
+    def retire_native_observation(self):
+        """After the bound operation, retire its exact original Job. Never
+        returns a permanent fence, signed terminal result or effect grant."""
+        with self.lock:
+            try:
+                need(type(self.native) is HostNativeWorker and self.state in ('CONSUMED_TAKEN','ROLLBACK_TAKEN'))
+                result=self.native.retire_observe(self.scope)
+                self.native.abort();self.state='UNKNOWN'
+                return result
+            except BaseException:self._abort();raise
+
+@dataclass(frozen=True)
+class RollbackEnrollment:
+    """Protected composition of immutable original forward record, its signed
+    APPLIED archive and current ledger hash. Native owner holds those bytes
+    and all 13 artifacts. Not an operator consent or permanent fence proof.
+    The provider independently verifies the current ledger, inventory,
+    native evidence, permanent fence and consent before issuing any grant.
+    """
+    forward_record:bytes
+    forward_archive:bytes
+    current_ledger_sha256:str
+    writer:SignerPin
+    phase:str='CONSUME'
+    rollback_record:bytes|None=None
+    rollback_outcome:str|None=None
+    rollback_terminal:bytes|None=None
+
+class InstallerRollbackSupervisor(EffectSupervisor):
+    """Separate fresh rollback-only slot on the existing native host.
+    No RESERVE/ISSUE or forward TAKE, no retry or generic action callback.
+    SETTLE_INSTALLER_ROLLBACK uses a fresh settlement-only worker mode,
+    never the consumption slot. Both phases share this exact transport.
+    """
+    def __init__(self,e,scope,consent,signer,*,native_host,installer,rollback:RollbackEnrollment):
+        need(type(native_host) is NativeHostChannel and type(installer) is InstallerEnrollment and
+             type(rollback) is RollbackEnrollment and is_digest(rollback.current_ledger_sha256) and
+             rollback.phase in ('CONSUME','SETTLE'))
+        installer.worker_arguments(scope)
+        self._rollback_binding=parse(installer.original_binding_bytes)
+        need(self._rollback_binding['action'] in ('install','update'))
+        self._rollback_files=tuple(d for _,d in installer.release_files)
+        self._rollback_forward=parse(rollback.forward_record)
+        f=self._rollback_forward
+        need(exact(f,'state ticketSha256 principal sessionBinding reservationBinding reservationNonce consentSpkiSha256 signerSpkiSha256 issuanceNonce issuanceConsentSha256 expiresMs consumptionNonce consumptionConsentSha256 consumptionBinding'.split()) and
+             f['state']=='CONSUMED' and all(is_digest(f[k]) for k in f if k not in ('state','expiresMs')) and
+             type(f['expiresMs']) is int and f['expiresMs']>0 and f['principal']==e.device_principal and
+             f['consentSpkiSha256']==consent.spki_sha256 and f['signerSpkiSha256']==signer.spki_sha256 and
+             len({scope['operationNonce'],f['reservationNonce'],f['issuanceNonce'],f['consumptionNonce']})==4 and
+             len({rollback.writer.spki_sha256,e.witness_spki_sha256,consent.spki_sha256,signer.spki_sha256})==4)
+        av=signed_value(rollback.forward_archive,rollback.writer)
+        want={'domain':'nexowire.provider.original-ordinary-terminal.v1','decision':'ORIGINAL_TERMINAL_EVIDENCE',
+            'tenantId':scope['tenantId'],'authorityId':scope['authorityId'],'storeId':scope['storeId'],
+            'scopeSha256':digest(scope),'reservationSha256':digest(scope),'operationNonce':scope['operationNonce'],
+            'intentSha256':scope['intentSha256'],'originalBootId':scope['bootId'],'fileIdentitySha256':scope['fileIdentitySha256'],
+            'outcome':'APPLIED','effectConsumptionSha256':sha(rollback.forward_record)}
+        need(exact(av,set(want)|{'evidenceSha256','issuedMs'}) and all(av[k]==v for k,v in want.items()) and
+             is_digest(av['evidenceSha256']) and type(av['issuedMs']) is int and 0<av['issuedMs']<=utc())
+        self._rollback_enrollment=rollback
+        self._rollback_record=None
+        if rollback.phase=='CONSUME':
+            need(rollback.rollback_record is None and rollback.rollback_outcome is None and rollback.rollback_terminal is None)
+        else:
+            c=parse(rollback.rollback_record);self._rollback_record=c
+            common={'purpose':ROLLBACK_PURPOSE,'originalBinding':self._rollback_binding,
+                'releaseFileSha256':list(self._rollback_files),'reservationSha256':digest(scope),
+                'forwardConsumptionSha256':sha(rollback.forward_record),'forwardTerminalEvidenceSha256':sha(rollback.forward_archive),
+                'principal':e.device_principal,'consentSpkiSha256':consent.spki_sha256,'signerSpkiSha256':signer.spki_sha256}
+            hashes={'currentLedgerEvidenceSha256','sessionBinding','liveBinding','heldArtifactsSha256','requestSha256',
+                'consumptionNonce','consentSha256','nativeEvidenceSha256','fenceSha256'}
+            need(exact(c,set(common)|hashes) and all(c[k]==v for k,v in common.items()) and all(is_digest(c[k]) for k in hashes) and
+                c['sessionBinding']!=f['sessionBinding'] and sha(rollback.rollback_record)!=sha(rollback.forward_record) and
+                c['consumptionNonce'] not in (scope['operationNonce'],f['reservationNonce'],f['issuanceNonce'],f['consumptionNonce']) and
+                rollback.rollback_outcome in ('APPLIED','NO_EFFECT'))
+            tv=signed_value(rollback.rollback_terminal,rollback.writer)
+            want={'domain':'nexowire.provider.installer-rollback-terminal.v1','decision':'ORIGINAL_ROLLBACK_TERMINAL_EVIDENCE',
+                'purpose':ROLLBACK_PURPOSE,'reservationSha256':digest(scope),'attemptId':scope['operationId'],
+                'scopeSha256':digest(scope),'operationNonce':scope['operationNonce'],'intentSha256':scope['intentSha256'],
+                'forwardConsumptionSha256':sha(rollback.forward_record),'rollbackConsumptionSha256':sha(rollback.rollback_record),
+                'rollbackInventorySha256':self._rollback_files[11],'currentLedgerEvidenceSha256':rollback.current_ledger_sha256,
+                'outcome':rollback.rollback_outcome}
+            need(exact(tv,set(want)|{'evidenceSha256','issuedMs'}) and all(tv[k]==v for k,v in want.items()) and
+                 is_digest(tv['evidenceSha256']) and type(tv['issuedMs']) is int and 0<tv['issuedMs']<=utc())
+        super().__init__(e,scope,consent,signer,native_host=native_host,installer=installer,rollback=rollback)
+        try:need(self.session_binding!=f['sessionBinding'] and is_digest(self.native.held_artifacts_sha256) and
+                 (self._rollback_record is None or self.session_binding!=self._rollback_record['sessionBinding']))
+        except BaseException:self.cancel();raise
+    def _validate(self,q,principal):
+        need(exact(q,'domain action authorityId storeId nonce payload'.split()) and
+             q['domain']==DOMAIN and q['action']==(SETTLE_ROLLBACK if self._rollback_enrollment.phase=='SETTLE' else CONSUME_ROLLBACK) and principal==self.e.device_principal and
+             is_digest(q['nonce']) and q['nonce'] not in (self.scope['operationNonce'],self._rollback_forward['reservationNonce'],
+                self._rollback_forward['issuanceNonce'],self._rollback_forward['consumptionNonce']) and
+             all(q[k]==self.scope[k] for k in ('authorityId','storeId')))
+        p=q['payload'];r=self._rollback_enrollment
+        want={'scope':self.scope,'reservationSha256':self.scope_sha,'purpose':ROLLBACK_PURPOSE,
+            'originalBinding':self._rollback_binding,'releaseFileSha256':list(self._rollback_files),
+            'forwardConsumptionSha256':sha(r.forward_record),'forwardTerminalEvidenceSha256':sha(r.forward_archive),
+            'currentLedgerEvidenceSha256':r.current_ledger_sha256}
+        if r.phase=='SETTLE':
+            need(q['nonce']!=self._rollback_record['consumptionNonce'])
+            want.update(rollbackConsumptionSha256=sha(r.rollback_record),rollbackOutcome=r.rollback_outcome,
+                        rollbackTerminalEvidenceSha256=sha(r.rollback_terminal))
+        need(exact(p,set(want)|{'operatorEvidence'}) and all(p[k]==v for k,v in want.items()) and
+             32<=len(unb64(p['operatorEvidence']))<=8192)
+    def _expected_state(self,q):return 'HELD'
+    def _begin(self,q,request_sha,principal):
+        settle=q['action']==SETTLE_ROLLBACK
+        self.stages=tuple(s for s in EFFECT_STAGES if s not in ('BEFORE_EFFECT_SIGN','AFTER_EFFECT_SIGN')) if settle else EFFECT_STAGES
+        self._rollback_command='ROLLBACK_SETTLE_' if settle else 'ROLLBACK_'
+        self.native.command(self._rollback_command+'BEGIN '+request_sha+' '+principal)
+    def _stage_rpc(self,request_sha,principal):
+        self.native.command(self._rollback_command+'STAGE '+str(self.stage)+' '+request_sha+' '+principal)
+    def _end_rpc(self,request_sha,principal):
+        self.native.command(self._rollback_command+'END '+request_sha+' '+principal)
+    def observe(self,message,peer):
+        with self.lock:
+            result=super().observe(message,peer)
+            return {**result,'releaseSetSha256':self._rollback_binding['releaseSetSha256'],
+                'heldArtifactsSha256':self.native.held_artifacts_sha256,
+                'ledgerEvidenceSha256':self._rollback_enrollment.current_ledger_sha256}
+    def _result(self,q,result):
+        if self._rollback_enrollment.phase=='SETTLE':
+            p=q['payload']
+            need(result=={'status':'SETTLED','reservationSha256':self.scope_sha,'purpose':ROLLBACK_PURPOSE,
+                'effectAuthorized':False,'rollbackState':'SETTLED',
+                **{k:p[k] for k in ('rollbackConsumptionSha256','rollbackOutcome','rollbackTerminalEvidenceSha256')}})
+            return 'SETTLED'
+        need(exact(result,'status reservationSha256 purpose effectAuthorized grant'.split()) and
+             result['status']=='ROLLBACK_CONSUMED_ONCE_UNKNOWN' and result['reservationSha256']==self.scope_sha and
+             result['purpose']==ROLLBACK_PURPOSE and result['effectAuthorized'] is True)
+        g=signed_value(canonical(result['grant']),self.signer);p=q['payload'];v=self.scope
+        common={'purpose':ROLLBACK_PURPOSE,'reservationSha256':self.scope_sha,'principal':self.e.device_principal,
+            'sessionBinding':self.session_binding,'liveBinding':self.binding,'consumptionNonce':q['nonce'],'requestSha256':digest(q)}
+        want={**common,'domain':'nexowire.provider.installer-rollback-consumed.v1','scopeSha256':self.scope_sha,
+            'attemptId':v['operationId'],'operationNonce':v['operationNonce'],'intentSha256':v['intentSha256'],
+            'fileIdentitySha256':v['fileIdentitySha256'],'registrationSha256':v['registrationSha256'],
+            'rollbackInventorySha256':self._rollback_files[11],'rollbackArchiveSha256':self._rollback_files[8]}
+        need(exact(g,set(want)|{'rollbackConsumptionSha256','consumption','checkpoint','issuedMs','expiresMs'}) and
+             all(g[k]==z for k,z in want.items()))
+        c=g['consumption']
+        record={**common,**{k:p[k] for k in ('originalBinding','releaseFileSha256','forwardConsumptionSha256',
+            'forwardTerminalEvidenceSha256','currentLedgerEvidenceSha256')},
+            'heldArtifactsSha256':self.native.held_artifacts_sha256,'consentSpkiSha256':self.consent.spki_sha256,
+            'signerSpkiSha256':self.signer.spki_sha256}
+        need(exact(c,set(record)|{'consentSha256','nativeEvidenceSha256','fenceSha256'}) and
+             all(c[k]==z for k,z in record.items()) and all(is_digest(c[k]) for k in ('consentSha256','nativeEvidenceSha256','fenceSha256')) and
+             g['rollbackConsumptionSha256']==digest(c))
+        cp=g['checkpoint'];i,e=g['issuedMs'],g['expiresMs'];now=utc();mono=time.monotonic()
+        need(exact(cp,['sequence','hash']) and type(cp['sequence']) is str and re.fullmatch(r'0|[1-9][0-9]*',cp['sequence']) and
+             is_digest(cp['hash']) and type(i) is int and type(e) is int and i<=now<e and 0<e-i<=2000 and
+             self._submit_started is not None and mono-self._submit_started<2.2)
+        self._slot=(canonical(q),g['rollbackConsumptionSha256'],e,mono+(e-now)/1000)
+        return 'CONSUMED'
+    def _observed_rpc(self,q,expires,receipt):
+        need(self._pipe_owner is not None)
+        if self._rollback_enrollment.phase=='SETTLE':
+            need(self._slot is None and not self._pipe_ack)
+            self.native.command('ROLLBACK_SETTLE_OBSERVED '+digest(q)+' '+self.e.device_principal+' '+sha(receipt))
+            return
+        need(self._slot is not None)
+        self._delivery_receipt=sha(receipt)
+        self.native.command('ROLLBACK_OBSERVED '+digest(q)+' '+self.e.device_principal+' '+self._delivery_receipt)
+        raw,consumed,e,deadline=self._slot;now=utc();mono=time.monotonic()
+        need(now<min(e,expires) and mono<deadline)
+        self._slot=(raw,consumed,min(e,expires),min(deadline,mono+(expires-now)/1000))
+    def _take_verified_consumption(self,raw):
+        # The forward consumer is deliberately not available here.
+        self.cancel();raise CustodyDenied('ROLLBACK_REQUIRES_DISTINCT_SLOT')
+    def _take_verified_rollback(self,raw):
+        with self.lock:
+            try:
+                need(self._rollback_enrollment.phase=='CONSUME' and self.state=='CONSUMED' and self._slot is not None and self._pipe_owner is not None and
+                     self._pipe_ack and not self._pipe_owner._stopped.is_set() and is_digest(self._delivery_receipt))
+                expected,consumed,expires,deadline=self._slot;self._slot=None
+                need(expected==raw and utc()<expires and time.monotonic()<deadline)
+                self.native.command('ROLLBACK_TAKE_DELIVERED '+sha(raw)+' '+self.e.device_principal+' '+self._delivery_receipt)
+                need(utc()<expires and time.monotonic()<deadline and not self._pipe_owner._stopped.is_set())
+                self.state='ROLLBACK_TAKEN'
+                return consumed
+            except BaseException:self._abort();raise
+
+
 PIPE_DOMAIN='nexowire.native-supervisor.effect-pipe.v1'
 class PrivateEffectExchange:
     """Private inherited anonymous pipes for the exact AI02 client.
@@ -757,7 +970,7 @@ class PrivateEffectExchange:
     Process/image provenance and action binding remain the host's duty.
     """
     def __init__(self,supervisor:EffectSupervisor,endpoint,tls,server_pin,read_fd,write_fd):
-        need(type(supervisor) is EffectSupervisor and type(read_fd) is int and
+        need(type(supervisor) in (EffectSupervisor,InstallerRollbackSupervisor) and type(read_fd) is int and
              type(write_fd) is int and read_fd!=write_fd and
              stat.S_ISFIFO(os.fstat(read_fd).st_mode) and stat.S_ISFIFO(os.fstat(write_fd).st_mode) and
              not os.get_inheritable(read_fd) and not os.get_inheritable(write_fd))
@@ -794,7 +1007,7 @@ class PrivateEffectExchange:
                              is_digest(q['requestSha256']) and is_digest(q['receiptSha256']))
                         self._state='ACK_IN_FLIGHT'
                     else:
-                        need(self._state=='IDLE' and q.get('action') in (RESERVE,ISSUE_EFFECT,CONSUME_EFFECT))
+                        need(self._state=='IDLE' and q.get('action') in (((SETTLE_ROLLBACK,) if self.supervisor._rollback_enrollment.phase=='SETTLE' else (CONSUME_ROLLBACK,)) if type(self.supervisor) is InstallerRollbackSupervisor else (RESERVE,ISSUE_EFFECT,CONSUME_EFFECT)))
                         self._state='IN_FLIGHT'
                     self._messages.put_nowait(raw)
         except BaseException:self.cancel()
@@ -826,7 +1039,8 @@ class PrivateEffectExchange:
                  self.supervisor._slot==remaining and self.supervisor._pipe_owner is self and
                  utc()<remaining[2] and time.monotonic()<deadline)
             need(self.supervisor._delivery_receipt==sha(receipt))
-            self.supervisor.native.command('EFFECT_DELIVERY '+sha(raw)+' '+self.supervisor.e.device_principal+' '+sha(receipt))
+            command='ROLLBACK_DELIVERY' if type(self.supervisor) is InstallerRollbackSupervisor else 'EFFECT_DELIVERY'
+            self.supervisor.native.command(command+' '+sha(raw)+' '+self.supervisor.e.device_principal+' '+sha(receipt))
             need(not self._stopped.is_set() and utc()<remaining[2] and time.monotonic()<deadline)
             self.supervisor._pipe_ack=True
         with self._lock:
@@ -846,15 +1060,20 @@ class PrivateEffectExchange:
                 except queue.Empty:continue
                 need(not self._stopped.is_set())
                 receipt=self.supervisor.submit_exact(self.endpoint,self.tls,self.server_pin,raw)
-                final=parse(raw)['action']==CONSUME_EFFECT
+                action=parse(raw)['action'];final=action in (CONSUME_EFFECT,CONSUME_ROLLBACK)
+                settlement=action==SETTLE_ROLLBACK
                 with self._lock:
                     need(self._state=='IN_FLIGHT' and not self._stopped.is_set())
                     # Accept the next frame only after a signed response is
                     # available, dispatch only after the frame was delivered.
-                    self._state='ACK_WAIT' if final else 'IDLE'
+                    self._state='ACK_WAIT' if final else 'FINAL' if settlement else 'IDLE'
                 self._write_frame(receipt)
                 if final:
                     self._accept_delivery(raw,receipt)
+                    self._stopped.wait()
+                elif settlement:
+                    # One status response, no ACK or TAKE. Keep custody until
+                    # owner closes or peer cancellation. Never re-dispatch.
                     self._stopped.wait()
         except BaseException:self.cancel()
         finally:self.cancel()

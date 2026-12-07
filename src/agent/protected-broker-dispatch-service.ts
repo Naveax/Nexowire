@@ -136,7 +136,7 @@ export async function startProtectedBrokerDispatchService(config:ProtectedBroker
     throw Error('DISPATCH_SERVICE_CONFIGURATION_REQUIRED');
   const capabilities=Object.freeze(Object.keys(nativeCompletion.evidenceByCapability));
   const verifySignedDrain=createProtectedNativeDrainVerifier({authorityId,
-    observerPublicKeyPem:nativeCompletion.observerPublicKeyPem,readback:config.readNativeDrainProof});
+    observerPublicKeyPem:nativeCompletion.observerPublicKeyPem,readback:config.readNativeDrainProof,clock:nativeCompletion.clock});
   const work=new ProtectedDispatchWorkGate(tls.maxActiveRequests??16);
   const authenticateBroker=createScopedDispatchBrokerResolver(credentials);
   const publicKey=createPublicKey(privateKeyPem);

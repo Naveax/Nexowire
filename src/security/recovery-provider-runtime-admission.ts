@@ -41,6 +41,17 @@ export type PublicSigner=Readonly<{publicKeyPem:string;spkiSha256:string}>;
 export type RecoveryProviderEndpoint=Readonly<PublicSigner&{endpoint:string;caPem:string;clientCertificatePem:string;clientKeyPem:string;serverSpkiSha256:string;timeoutMs?:number}>;
 export type OrdinaryWriterOperation=Readonly<{writer:Writer;operationId:string;operationNonce:string;intentSha256:string;head:Head}>;
 export type OrdinaryWriterSettlement=Readonly<{reservationSha256:string;outcome:'APPLIED'|'NO_EFFECT';terminalEvidenceSha256:string}>;
+/** Independently enrolled rollback context, never a consent, grant or
+ * archive proof. Provider and native owner must independently verify it. */
+export type InstallerRollbackEnrollment=Readonly<{
+ /** Full independently enrolled CONSUMED forward record; digest and session must match it. */
+ forwardRecord:Readonly<Record<string,unknown>>;
+ forwardConsumptionSha256:string;forwardTerminalEvidenceSha256:string;
+ forwardSessionBinding:string;currentLedgerEvidenceSha256:string;heldArtifactsSha256:string;
+}&({phase:'CONSUME'}|{phase:'SETTLE';rollbackConsumptionSha256:string;rollbackSessionBinding:string;
+ rollbackOutcome:'APPLIED'|'NO_EFFECT';rollbackTerminalEvidenceSha256:string})>;
+const rollbackPurpose='INSTALLER_SAME_ATTEMPT_ROLLBACK';
+const nonzero=(v:unknown):v is string=>hex(v)&&v!=='0'.repeat(64);
 export interface RecoveryRuntimeProviderConfig {
   registration:RecoveryRuntimeRegistration;
   /** Protected, pinned native UTC source required on Windows. */
@@ -53,7 +64,7 @@ export interface RecoveryRuntimeProviderConfig {
   ack:RecoveryProviderEndpoint;
   ackRegistration:Readonly<{serviceIdentity:string;registrationReceiptSha256:string;custodyReceiptSha256:string}>;
   // Explicit independently enrolled configuration; never inferred from owner/device IDs.
-  durableOperations?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:RecoveryProviderEndpoint;issuance:RecoveryProviderEndpoint;supervisorStatusPipe?:ProtectedSupervisorStatusPipe;historicalSupervisorStatusPipe?:ProtectedSupervisorStatusPipe;ordinaryEffect?:Readonly<{consentKey:PublicSigner;signerKey:PublicSigner;installerIntent?:Readonly<{binding:InstallerOriginalBinding;original:InstallerEnrolledOriginal}>}>}>;
+  durableOperations?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:RecoveryProviderEndpoint;issuance:RecoveryProviderEndpoint;supervisorStatusPipe?:ProtectedSupervisorStatusPipe;historicalSupervisorStatusPipe?:ProtectedSupervisorStatusPipe;ordinaryEffect?:Readonly<{consentKey:PublicSigner;signerKey:PublicSigner;installerIntent?:Readonly<{binding:InstallerOriginalBinding;original:InstallerEnrolledOriginal}>;installerRollback?:InstallerRollbackEnrollment}>}>;
 }
 function publicKey(p:PublicSigner):KeyObject{
   if(!p||!hex(p.spkiSha256)||typeof p.publicKeyPem!=='string'||!/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/.test(p.publicKeyPem))return deny('PUBLIC_PIN_DENIED');
@@ -74,6 +85,7 @@ function verifiedEnvelope(raw:unknown,key:KeyObject){
  * enrolled supervisor, device TLS principal and fixed provider endpoint. */
 // Module-private delivery capability: callers cannot supply ACK digests or
 // use a public ACK endpoint. Only the strict R9 verifier invokes this symbol.
+const pipePurpose=new WeakMap<ProtectedSupervisorStatusPipe,'ordinary'|'rollback-consume'|'rollback-settle'>();
 const verifiedDelivery=new WeakMap<ProtectedSupervisorStatusPipe,(requestSha256:string,receiptSha256:string,assertFresh:()=>void,remainingMs:number,signal?:AbortSignal)=>Promise<void>>();
 export class ProtectedSupervisorStatusPipe{
   #used=false;#failed=false;#final=false;
@@ -81,12 +93,14 @@ export class ProtectedSupervisorStatusPipe{
   #abortCleanup?:()=>void;
   #lost=()=>this.invalidate();
   readonly #input:Readable;readonly #output:Writable;
-  constructor(input:Readable,output:Writable){
+  constructor(input:Readable,output:Writable,purpose:'ordinary'|'rollback-consume'|'rollback-settle'='ordinary'){
     if(!(input instanceof Readable)||!(output instanceof Writable)||input.destroyed||output.destroyed)throw Error('RECOVERY_RUNTIME_SUPERVISOR_PIPE_REQUIRED');
     this.#input=input;this.#output=output;input.pause();
     // Monitor the whole session, including the gap between RPCs and after ACK.
     input.on('error',this.#lost);input.once('end',this.#lost);input.once('close',this.#lost);
     output.on('error',this.#lost);output.once('finish',this.#lost);output.once('close',this.#lost);
+    if(!['ordinary','rollback-consume','rollback-settle'].includes(purpose))deny('SUPERVISOR_PIPE_PURPOSE_DENIED');
+    pipePurpose.set(this,purpose);
     verifiedDelivery.set(this,(...args)=>this.#acknowledge(...args));
   }
   invalidate(){if(this.#failed)return;this.#failed=true;this.#pendingDelivery=undefined;this.#abortCleanup?.();this.#input.destroy();this.#output.destroy();}
@@ -97,7 +111,7 @@ export class ProtectedSupervisorStatusPipe{
     signal?.throwIfAborted();
     const q=object(parse(raw.toString('utf8')));
     if(!raw.equals(Buffer.from(json(q)))||q.domain!=='nexowire.lifecycle.ordinary-writer.provider.v1'||
-      !['RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER','ISSUE_ORDINARY_EFFECT','CONSUME_ORDINARY_EFFECT','SETTLE_HISTORICAL_ORDINARY_WRITER'].includes(String(q.action)))return deny('SUPERVISOR_PIPE_DENIED');
+      !(pipePurpose.get(this)==='rollback-consume'?q.action==='CONSUME_INSTALLER_ROLLBACK':pipePurpose.get(this)==='rollback-settle'?q.action==='SETTLE_INSTALLER_ROLLBACK':['RESERVE_ORDINARY_WRITER','SETTLE_ORDINARY_WRITER','ISSUE_ORDINARY_EFFECT','CONSUME_ORDINARY_EFFECT','SETTLE_HISTORICAL_ORDINARY_WRITER'].includes(String(q.action))))return deny('SUPERVISOR_PIPE_DENIED');
     fields(q,['domain','action','authorityId','storeId','nonce','payload']);
     this.#used=true;
     try{const reply=await new Promise<Buffer>((resolve,reject)=>{
@@ -124,7 +138,8 @@ export class ProtectedSupervisorStatusPipe{
       try{this.#output.write(Buffer.concat([raw,Buffer.from([10])]),e=>{if(e)lost();});}catch{lost();}
     });
     if(!this.#live())return deny('SUPERVISOR_PIPE_UNKNOWN');
-    if(q.action==='CONSUME_ORDINARY_EFFECT')this.#pendingDelivery=Object.freeze({requestSha256:sha(raw),receiptSha256:sha(reply)});
+    if(q.action==='SETTLE_INSTALLER_ROLLBACK')this.#final=true;
+    if(q.action==='CONSUME_ORDINARY_EFFECT'||q.action==='CONSUME_INSTALLER_ROLLBACK')this.#pendingDelivery=Object.freeze({requestSha256:sha(raw),receiptSha256:sha(reply)});
     return reply;
     }catch(error){this.invalidate();throw error;}finally{this.#used=false;}
   }
@@ -225,7 +240,7 @@ export class ProtectedRecoveryRuntimeAdmission {
   readonly #directoryKey:KeyObject;
   readonly #ackPublic:PublicSigner;
   readonly #durable?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:ReturnType<typeof channel>;history:ReturnType<typeof channel>;status:ReturnType<typeof channel>;issuance:ReturnType<typeof channel>}>;
-  readonly #effect?:Readonly<{pipe:ProtectedSupervisorStatusPipe;signer:KeyObject;signerPin:string;consentPin:string;principal:string;installerIntent?:Readonly<{binding:InstallerOriginalBinding;original:InstallerEnrolledOriginal}>}>;
+  readonly #effect?:Readonly<{pipe:ProtectedSupervisorStatusPipe;signer:KeyObject;signerPin:string;consentPin:string;principal:string;installerIntent?:Readonly<{binding:InstallerOriginalBinding;original:InstallerEnrolledOriginal}>;installerRollback?:InstallerRollbackEnrollment}>;
   #effectAttempted=false;
   constructor(c:RecoveryRuntimeProviderConfig){
     this.#clock=resolveRecoveryRuntimeClock(c.preciseClock,c.sharedClock);
@@ -262,7 +277,27 @@ export class ProtectedRecoveryRuntimeAdmission {
              !Array.isArray(original.releaseFileSha256)||original.releaseFileSha256.length!==13||!original.head)deny('INSTALLER_EFFECT_ENROLLMENT_DENIED');
           installerIntent=Object.freeze({binding:Object.freeze({...binding}),original:Object.freeze({...original,head:Object.freeze({...original.head}),releaseFileSha256:Object.freeze([...original.releaseFileSha256])})});
         }
-        this.#effect=Object.freeze({pipe,signer,signerPin:f.signerKey.spkiSha256,consentPin:f.consentKey.spkiSha256,principal,installerIntent});
+        let installerRollback:InstallerRollbackEnrollment|undefined;
+        if(f.installerRollback!==undefined){
+          const b=object(parse(json(f.installerRollback))),common=['phase','forwardConsumptionSha256','forwardTerminalEvidenceSha256','forwardSessionBinding','currentLedgerEvidenceSha256','heldArtifactsSha256'];
+          fields(b,['forwardRecord',...common,...(b.phase==='SETTLE'?['rollbackConsumptionSha256','rollbackSessionBinding','rollbackOutcome','rollbackTerminalEvidenceSha256']:[])]);
+          const record=object(b.forwardRecord);
+          fields(record,['state','ticketSha256','principal','sessionBinding','reservationBinding','reservationNonce','consentSpkiSha256','signerSpkiSha256','issuanceNonce','issuanceConsentSha256','expiresMs','consumptionNonce','consumptionConsentSha256','consumptionBinding']);
+          if(!installerIntent||!['install','update'].includes(installerIntent.binding.action)||
+            !['CONSUME','SETTLE'].includes(String(b.phase))||!common.slice(1).every(k=>nonzero(b[k]))||
+            record.state!=='CONSUMED'||record.principal!==principal||record.consentSpkiSha256!==f.consentKey.spkiSha256||
+            record.signerSpkiSha256!==f.signerKey.spkiSha256||
+            !Object.entries(record).every(([k,v])=>k==='state'||k==='expiresMs'||nonzero(v))||
+            typeof record.expiresMs!=='number'||!Number.isSafeInteger(record.expiresMs)||record.expiresMs<=0||
+            digest(record)!==b.forwardConsumptionSha256||record.sessionBinding!==b.forwardSessionBinding||
+            new Set([installerIntent.original.operationNonce,record.reservationNonce,record.issuanceNonce,record.consumptionNonce]).size!==4||
+            pipePurpose.get(pipe)!==(b.phase==='CONSUME'?'rollback-consume':'rollback-settle')||
+            (b.phase==='SETTLE'&&(!['rollbackConsumptionSha256','rollbackSessionBinding','rollbackTerminalEvidenceSha256'].every(k=>nonzero(b[k]))||
+              b.rollbackConsumptionSha256===b.forwardConsumptionSha256||b.rollbackSessionBinding===b.forwardSessionBinding||!['APPLIED','NO_EFFECT'].includes(String(b.rollbackOutcome)))))
+            deny('INSTALLER_ROLLBACK_ENROLLMENT_DENIED');
+          installerRollback=Object.freeze({...b,forwardRecord:Object.freeze({...record})}) as InstallerRollbackEnrollment;
+        }else if(pipePurpose.get(pipe)!=='ordinary')deny('SUPERVISOR_PIPE_PURPOSE_DENIED');
+        this.#effect=Object.freeze({pipe,signer,signerPin:f.signerKey.spkiSha256,consentPin:f.consentKey.spkiSha256,principal,installerIntent,installerRollback});
       }
       this.#durable=Object.freeze({tenantId:d.tenantId,fileIdentitySha256:d.fileIdentitySha256,
         writer:channel(d.writer,'/v1/lifecycle/ordinary-writer','nexowire.lifecycle.ordinary-writer.provider.v1',r,this.#clock,'payload',d.supervisorStatusPipe),
@@ -389,7 +424,7 @@ export class ProtectedRecoveryRuntimeAdmission {
    */
   async consumeOrdinaryEffectForProtectedHost(input:OrdinaryWriterOperation,issueEvidence:Uint8Array,consumeEvidence:Uint8Array,signal?:AbortSignal){
     assertOutsideLegacyObserver();signal?.throwIfAborted();
-    const f=this.#effect,d=this.#durable;if(!f||!d||this.#effectAttempted)return deny('EFFECT_CHAIN_DENIED');
+    const f=this.#effect,d=this.#durable;if(!f||!d||f.installerRollback||this.#effectAttempted)return deny('EFFECT_CHAIN_DENIED');
     const evidence=(v:Uint8Array)=>{if(!(v instanceof Uint8Array)||v.byteLength<32||v.byteLength>8192)return deny('EFFECT_EVIDENCE_DENIED');return Buffer.from(v).toString('base64url');};
     const operation=Object.freeze({...input,head:Object.freeze({...input.head})});
     if(f.installerIntent)this.verifyEnrolledInstallerIntent(operation);
@@ -446,6 +481,74 @@ export class ProtectedRecoveryRuntimeAdmission {
     }catch(error){f.pipe.invalidate();throw error;}
   }
 
+  /** No new reserve/ISSUE for rollback. The original attempt must be
+   * independently proven APPLIED and permanently fenced by the existing
+   * provider. This method never returns the signed rollback grant or slot. */
+  async consumeInstallerRollbackForProtectedHost(input:OrdinaryWriterOperation,operatorEvidence:Uint8Array,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();
+    const f=this.#effect,d=this.#durable,b=f?.installerRollback,i=f?.installerIntent;
+    if(!f||!d||!i||!b||b.phase!=='CONSUME'||this.#effectAttempted)return deny('INSTALLER_ROLLBACK_CHAIN_DENIED');
+    const op=Object.freeze({...input,head:Object.freeze({...input.head})});this.verifyEnrolledInstallerIntent(op);
+    const scope=this.#ordinaryScope(op),reservationSha256=digest(scope);
+    if(!(operatorEvidence instanceof Uint8Array)||operatorEvidence.byteLength<32||operatorEvidence.byteLength>8192)return deny('EFFECT_EVIDENCE_DENIED');
+    const payload={scope,reservationSha256,purpose:rollbackPurpose,originalBinding:i.binding,releaseFileSha256:i.original.releaseFileSha256,
+      forwardConsumptionSha256:b.forwardConsumptionSha256,forwardTerminalEvidenceSha256:b.forwardTerminalEvidenceSha256,
+      currentLedgerEvidenceSha256:b.currentLedgerEvidenceSha256,operatorEvidence:Buffer.from(operatorEvidence).toString('base64url')};
+    this.#effectAttempted=true;const start=this.#clock.sample();
+    try{
+      const reply=await d.writer('CONSUME_INSTALLER_ROLLBACK',payload,signal),v=reply.value;
+      fields(v,['status','reservationSha256','purpose','effectAuthorized','grant']);
+      if(v.status!=='ROLLBACK_CONSUMED_ONCE_UNKNOWN'||v.reservationSha256!==reservationSha256||v.purpose!==rollbackPurpose||v.effectAuthorized!==true)return deny('INSTALLER_ROLLBACK_GRANT_DENIED');
+      const g=verifiedEnvelope(v.grant,f.signer).value,c=object(g.consumption),cp=object(g.checkpoint);
+      const common={purpose:rollbackPurpose,reservationSha256,principal:f.principal,sessionBinding:g.sessionBinding,
+        liveBinding:g.liveBinding,consumptionNonce:reply.requestNonce,requestSha256:reply.requestSha256};
+      const grant={domain:'nexowire.provider.installer-rollback-consumed.v1',...common,scopeSha256:reservationSha256,
+        attemptId:op.operationId,operationNonce:op.operationNonce,intentSha256:op.intentSha256,
+        fileIdentitySha256:d.fileIdentitySha256,registrationSha256:this.#r.registrationSha256,
+        rollbackInventorySha256:i.original.releaseFileSha256[11],rollbackArchiveSha256:i.original.releaseFileSha256[8],
+        rollbackConsumptionSha256:digest(c)};
+      const record={...common,originalBinding:i.binding,releaseFileSha256:i.original.releaseFileSha256,
+        forwardConsumptionSha256:b.forwardConsumptionSha256,forwardTerminalEvidenceSha256:b.forwardTerminalEvidenceSha256,
+        currentLedgerEvidenceSha256:b.currentLedgerEvidenceSha256,heldArtifactsSha256:b.heldArtifactsSha256,
+        consentSpkiSha256:f.consentPin,signerSpkiSha256:f.signerPin};
+      fields(g,[...Object.keys(grant),'consumption','checkpoint','issuedMs','expiresMs']);
+      fields(c,[...Object.keys(record),'consentSha256','nativeEvidenceSha256','fenceSha256']);fields(cp,['sequence','hash']);
+      if(!Object.entries(grant).every(([k,z])=>same(g[k],z))||!Object.entries(record).every(([k,z])=>same(c[k],z))||
+        !['sessionBinding','liveBinding','consumptionNonce','requestSha256','rollbackConsumptionSha256'].every(k=>nonzero(g[k]))||
+        !['consentSha256','nativeEvidenceSha256','fenceSha256'].every(k=>nonzero(c[k]))||
+        g.sessionBinding===b.forwardSessionBinding||[op.operationNonce,b.forwardRecord.reservationNonce,b.forwardRecord.issuanceNonce,b.forwardRecord.consumptionNonce].includes(g.consumptionNonce)||g.rollbackConsumptionSha256===b.forwardConsumptionSha256||
+        !sequence(cp.sequence)||!nonzero(cp.hash))return deny('INSTALLER_ROLLBACK_BINDING_DENIED');
+      const time=this.#clock.checked(start),expiry=Math.min(reply.expiresMs,validateRecoveryRuntimeFreshness(g,time.now,undefined,time.expiryNow));
+      if(expiry<=time.expiryNow||(g.expiresMs as number)-(g.issuedMs as number)>2000)return deny('INSTALLER_ROLLBACK_EXPIRED');
+      const fresh=()=>{reply.assertFresh();signal?.throwIfAborted();if(expiry<=this.#clock.checked(start).expiryNow)deny('INSTALLER_ROLLBACK_EXPIRED');};
+      fresh();await verifiedDelivery.get(f.pipe)!(reply.requestSha256,reply.receiptSha256,fresh,expiry-this.#clock.checked(start).expiryNow,signal);
+      return Object.freeze({status:'ROLLBACK_CONSUMPTION_OBSERVED_UNKNOWN' as const,purpose:rollbackPurpose,reservationSha256,rollbackConsumptionSha256:g.rollbackConsumptionSha256 as string,effectAuthorized:false as const});
+    }catch(error){f.pipe.invalidate();throw error;}
+  }
+  /** Separate fresh settlement-only client/pipe, no effect signature. The
+   * native/issuer boundary verifies actual current ledger, original terminal
+   * archive and permanent rollback fence; no forward historical fallback. */
+  async settleInstallerRollback(input:OrdinaryWriterOperation,operatorEvidence:Uint8Array,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();
+    const f=this.#effect,d=this.#durable,b=f?.installerRollback,i=f?.installerIntent;
+    if(!f||!d||!i||!b||b.phase!=='SETTLE'||this.#effectAttempted)return deny('INSTALLER_ROLLBACK_SETTLEMENT_DENIED');
+    const op=Object.freeze({...input,head:Object.freeze({...input.head})});this.verifyEnrolledInstallerIntent(op);
+    const scope=this.#ordinaryScope(op),reservationSha256=digest(scope);
+    if(!(operatorEvidence instanceof Uint8Array)||operatorEvidence.byteLength<32||operatorEvidence.byteLength>8192)return deny('EFFECT_EVIDENCE_DENIED');
+    this.#effectAttempted=true;
+    try{
+      const r=await d.writer('SETTLE_INSTALLER_ROLLBACK',{scope,reservationSha256,purpose:rollbackPurpose,originalBinding:i.binding,
+        releaseFileSha256:i.original.releaseFileSha256,forwardConsumptionSha256:b.forwardConsumptionSha256,
+        forwardTerminalEvidenceSha256:b.forwardTerminalEvidenceSha256,currentLedgerEvidenceSha256:b.currentLedgerEvidenceSha256,
+        operatorEvidence:Buffer.from(operatorEvidence).toString('base64url'),rollbackConsumptionSha256:b.rollbackConsumptionSha256,
+        rollbackOutcome:b.rollbackOutcome,rollbackTerminalEvidenceSha256:b.rollbackTerminalEvidenceSha256},signal);
+      const wanted={status:'SETTLED',reservationSha256,purpose:rollbackPurpose,effectAuthorized:false,rollbackState:'SETTLED',
+        rollbackConsumptionSha256:b.rollbackConsumptionSha256,rollbackOutcome:b.rollbackOutcome,rollbackTerminalEvidenceSha256:b.rollbackTerminalEvidenceSha256};
+      fields(r.value,Object.keys(wanted));if(!same(r.value,wanted)||[op.operationNonce,b.forwardRecord.reservationNonce,b.forwardRecord.issuanceNonce,b.forwardRecord.consumptionNonce].includes(r.requestNonce))return deny('INSTALLER_ROLLBACK_SETTLEMENT_DENIED');
+      r.assertFresh();return Object.freeze(wanted);
+    }catch(error){f.pipe.invalidate();throw error;}
+  }
+
   /** R6 historical readback validates the immutable original scope against
    * current independently enrolled stable identity. Never rebind old boot,
    * generation, owner epoch or original registration to the current values. */
@@ -466,9 +569,14 @@ export class ProtectedRecoveryRuntimeAdmission {
   }
   #historicalResult(v:Record<string,unknown>,reservation:string,nonce:string,expiresMs:number,signal?:AbortSignal){
     const managed=Object.hasOwn(v,'effectState')||Object.hasOwn(v,'effectConsumptionSha256');
-    fields(v,['originalScope','status','reservationSha256','outcome','terminalEvidenceSha256','currentRegistrationSha256','checkpoint','effectAuthorized',...(managed?['effectState','effectConsumptionSha256']:[])]);
+    const rbFields=['rollbackState','rollbackConsumptionSha256','rollbackOutcome','rollbackTerminalEvidenceSha256'];
+    const rollback=rbFields.some(k=>Object.hasOwn(v,k));
+    fields(v,['originalScope','status','reservationSha256','outcome','terminalEvidenceSha256','currentRegistrationSha256','checkpoint','effectAuthorized',...(managed?['effectState','effectConsumptionSha256']:[]),...(rollback?rbFields:[])]);
+    if(rollback&&(!managed||v.effectState!=='CONSUMED'||!nonzero(v.rollbackConsumptionSha256)||v.rollbackConsumptionSha256===v.effectConsumptionSha256||
+      (v.rollbackState==='CONSUMED_UNKNOWN'?(v.status!=='UNKNOWN'||v.rollbackOutcome!==null||v.rollbackTerminalEvidenceSha256!==null):
+        (v.rollbackState!=='SETTLED'||v.status!=='SETTLED'||v.outcome!=='APPLIED'||!['APPLIED','NO_EFFECT'].includes(String(v.rollbackOutcome))||!nonzero(v.rollbackTerminalEvidenceSha256)))))return deny('HISTORICAL_ROLLBACK_STATE_DENIED');
     if(managed&&(!['RESERVED','ISSUED','CONSUMED'].includes(String(v.effectState))||(v.effectState==='CONSUMED'?(!hex(v.effectConsumptionSha256)||v.effectConsumptionSha256==='0'.repeat(64)):v.effectConsumptionSha256!==null)||(v.status==='UNKNOWN'&&v.effectState!=='CONSUMED')||(v.status==='PENDING'&&v.effectState==='CONSUMED')||(v.outcome==='APPLIED'&&v.effectState!=='CONSUMED')))return deny('HISTORICAL_EFFECT_STATE_DENIED');
-    const scope=this.#historicalScope(v.originalScope),checkpoint=object(v.checkpoint);fields(checkpoint,['sequence','hash']);
+    const scope=this.#historicalScope(v.originalScope),checkpoint=object(v.checkpoint);if(rollback&&scope.writer!=='MANUAL')return deny('HISTORICAL_ROLLBACK_SCOPE_DENIED');fields(checkpoint,['sequence','hash']);
     if(v.reservationSha256!==reservation||digest(scope)!==reservation||scope.operationNonce!==nonce||
       v.currentRegistrationSha256!==this.#r.registrationSha256||v.effectAuthorized!==false||!sequence(checkpoint.sequence)||!hex(checkpoint.hash)||
       (v.status==='SETTLED'?(!['APPLIED','NO_EFFECT'].includes(String(v.outcome))||!hex(v.terminalEvidenceSha256)||v.terminalEvidenceSha256==='0'.repeat(64)):
@@ -477,7 +585,7 @@ export class ProtectedRecoveryRuntimeAdmission {
     signal?.throwIfAborted();if(expiresMs<=this.#clock.now())return deny('HISTORICAL_RECEIPT_EXPIRED');
     return Object.freeze({originalScope:scope,status:v.status,reservationSha256:reservation,outcome:v.outcome,
       terminalEvidenceSha256:v.terminalEvidenceSha256,currentRegistrationSha256:this.#r.registrationSha256,
-      checkpoint:Object.freeze({...checkpoint}),...(managed?{effectState:v.effectState,effectConsumptionSha256:v.effectConsumptionSha256}:{}),effectAuthorized:false as const});
+      checkpoint:Object.freeze({...checkpoint}),...(managed?{effectState:v.effectState,effectConsumptionSha256:v.effectConsumptionSha256}:{}),...(rollback?{rollbackState:v.rollbackState,rollbackConsumptionSha256:v.rollbackConsumptionSha256,rollbackOutcome:v.rollbackOutcome,rollbackTerminalEvidenceSha256:v.rollbackTerminalEvidenceSha256}:{}),effectAuthorized:false as const});
   }
   /** Explicit status-only lookup; not a release, retry or admission permit. */
   async readOrdinaryWriterStatus(reservationSha256:string,operationNonce:string,signal?:AbortSignal){
@@ -492,6 +600,7 @@ export class ProtectedRecoveryRuntimeAdmission {
    * fence. A prior status or digest is NEVER a permit. No implicit retry. */
   async settleHistoricalOrdinaryWriter(originalScope:unknown,input:OrdinaryWriterSettlement,operatorEvidence:Uint8Array,signal?:AbortSignal){
     assertOutsideLegacyObserver();signal?.throwIfAborted();if(!this.#durable)return deny('DURABLE_PROVIDER_REQUIRED');
+    if(this.#effect?.installerRollback)return deny('INSTALLER_ROLLBACK_SETTLEMENT_REQUIRED');
     const scope=this.#historicalScope(originalScope),v=object(parse(json(input)));
     fields(v,['reservationSha256','outcome','terminalEvidenceSha256']);
     if(v.reservationSha256!==digest(scope)||!['APPLIED','NO_EFFECT'].includes(String(v.outcome))||
@@ -501,7 +610,7 @@ export class ProtectedRecoveryRuntimeAdmission {
     const {value,expiresMs,assertFresh}=await this.#durable.history('SETTLE_HISTORICAL_ORDINARY_WRITER',
       {scope,...v,currentRegistrationSha256:this.#r.registrationSha256,operatorEvidence:Buffer.from(operatorEvidence).toString('base64url')},signal);
     const result=this.#historicalResult(value,String(v.reservationSha256),String(scope.operationNonce),expiresMs,signal);
-    if(result.status!=='SETTLED'||!same(result.originalScope,scope)||result.outcome!==v.outcome||result.terminalEvidenceSha256!==v.terminalEvidenceSha256)
+    if(Object.hasOwn(result,'rollbackState')||result.status!=='SETTLED'||!same(result.originalScope,scope)||result.outcome!==v.outcome||result.terminalEvidenceSha256!==v.terminalEvidenceSha256)
       return deny('HISTORICAL_SETTLEMENT_DENIED');
     assertFresh();return result;
   }
