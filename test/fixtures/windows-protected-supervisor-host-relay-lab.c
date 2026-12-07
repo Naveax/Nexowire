@@ -6,7 +6,7 @@
 #include "windows-native-installer.c"
 #undef wmain
 #include "windows-recovery-precise-clock-load-custody.h"
-#include "windows-protected-supervisor-worker-launch.h"
+#include "../../native/windows-protected-supervisor-worker-launch.h"
 static BOOL lab_decode(const wchar_t *s,BYTE b[32]){
   if(!hex_pin(s,64))return FALSE;
   for(size_t i=0;i<32;++i){
