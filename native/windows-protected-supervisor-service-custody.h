@@ -145,12 +145,44 @@ static void nx_scm_inventory_close(NX_SCM_INVENTORY *i){
   if(i->dirs){for(DWORD n=0;n<i->dir_count;n++)CloseHandle(i->dirs[n].handle);HeapFree(GetProcessHeap(),0,i->dirs);}
   SecureZeroMemory(i,sizeof(*i));i->failed=TRUE;
 }
+/* All initially enrolled children retain no-share-delete handles. Recount
+ * each retained directory's current entries as well as rehashing held files:
+ * a new file or directory must not silently become part of the load tree.
+ * This is a boundary recheck, not atomic prevention of trusted SYSTEM writes. */
+static BOOL nx_scm_inventory_namespace_live(NX_SCM_INVENTORY *i){
+  if(!i||!i->count||!i->dir_count||!i->dirs)return FALSE;
+  DWORD files=0,dirs=0;
+  for(DWORD n=0;n<i->dir_count;n++){
+    wchar_t actual[PATH_CAP+4],search[PATH_CAP+8];
+    DWORD len=GetFinalPathNameByHandleW(i->dirs[n].handle,actual,
+      (DWORD)(sizeof(actual)/sizeof(actual[0])),FILE_NAME_NORMALIZED|VOLUME_NAME_DOS);
+    if(!active()||len<5||len>=sizeof(actual)/sizeof(actual[0])||
+       wcsncmp(actual,L"\\\\?\\",4)||
+       swprintf_s(search,sizeof(search)/sizeof(search[0]),L"%ls\\*",actual)<0)return FALSE;
+    WIN32_FIND_DATAW entry={0};HANDLE find=FindFirstFileW(search,&entry);
+    if(find==INVALID_HANDLE_VALUE){if(GetLastError()==ERROR_FILE_NOT_FOUND)continue;return FALSE;}
+    BOOL ok=FALSE;
+    do{
+      if(!wcscmp(entry.cFileName,L".")||!wcscmp(entry.cFileName,L".."))continue;
+      if(!active()||(entry.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))goto counted;
+      if(entry.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY){
+        if(++dirs>=i->dir_count)goto counted;
+      }else if(++files>i->count)goto counted;
+    }while(FindNextFileW(find,&entry));
+    ok=GetLastError()==ERROR_NO_MORE_FILES;
+counted:
+    FindClose(find);if(!ok)return FALSE;
+  }
+  return files==i->count&&dirs==i->dir_count-1;
+}
 static BOOL nx_scm_inventory_live(NX_SCM_INVENTORY *i){
   if(!i||!i->held||i->failed||!active()||!i->files||!i->dirs||i->found!=i->count)return FALSE;
   for(DWORD n=0;n<i->dir_count;n++)if(!nx_noninheritable(i->dirs[n].handle)||!nx_no_reparse(i->dirs[n].handle)||
     !nx_clock_same_id(i->dirs[n].handle,&i->dirs[n].id)||!nx_supervisor_protected_file_acl(i->dirs[n].handle))goto fail;
+  if(!nx_scm_inventory_namespace_live(i))goto fail;
   for(DWORD n=0;n<i->count;n++)if(!nx_v6_recheck_file(&i->files[n])||
     !nx_supervisor_protected_file_acl(i->files[n].file))goto fail;
+  if(!nx_scm_inventory_namespace_live(i))goto fail;
   return TRUE;
 fail:
   i->failed=TRUE;return FALSE;

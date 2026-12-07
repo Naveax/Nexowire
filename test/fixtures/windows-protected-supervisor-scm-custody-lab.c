@@ -63,13 +63,19 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
      inventory.bytes!=9||!nx_scm_inventory_live(&inventory))goto done;
   out="INVENTORY_COMPETING_WRITER_NOT_DENIED";
   if(!lab_write_denied(a)||!lab_write_denied(b)||!nx_scm_identity_live(&identity))goto done;
+  out="LIVE_UNLISTED_FILE_SETUP_DENIED";
+  if(!lab_write(extra,"extra"))goto done;
+  out="LIVE_UNLISTED_FILE_ACCEPTED";
+  if(nx_scm_inventory_live(&inventory)||!inventory.failed)goto done;
+  out="LIVE_NAMESPACE_FAILURE_NOT_STICKY";
+  if(!DeleteFileW(extra)||nx_scm_inventory_live(&inventory))goto done;
   nx_scm_inventory_close(&inventory);
   out="UNLISTED_FILE_SETUP_DENIED";
   if(!lab_write(extra,"extra"))goto done;
   out="UNLISTED_FILE_ACCEPTED";
   if(nx_scm_inventory_hold(&second,root,pins,2))goto done;
   DeleteFileW(extra);
-  out="NX_SCM_CUSTODY actual_service_sid_pid_dacl_closed_inventory_and_competing_writer PASS";
+  out="NX_SCM_CUSTODY actual_service_sid_pid_dacl_closed_inventory_competing_writer_and_late_file_sticky_denial PASS";
 done:
   nx_scm_inventory_close(&second);nx_scm_inventory_close(&inventory);nx_scm_identity_close(&identity);
   DeleteFileW(extra);lab_write(result,out);
