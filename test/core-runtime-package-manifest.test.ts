@@ -5,7 +5,7 @@ import {mkdir,mkdtemp,writeFile,readFile,rm,link,symlink,realpath} from 'node:fs
 import path from 'node:path';
 import os from 'node:os';
 import {CoreRuntimeManifestSchema,coreRuntimeManifestBytes,coreRuntimeManifestSigningBytes,
-  verifyCoreRuntimePackageCandidate,type CoreRuntimeManifest,type CoreRuntimeReleaseAnchor}
+  verifyCoreRuntimePackageCandidate,verifyAcceptedCoreRuntimePackage,type CoreRuntimeManifest,type CoreRuntimeReleaseAnchor}
   from '../src/security/core-runtime-package-manifest.js';
 
 // Test-only software signer and fake anchor readback: no production publisher
@@ -168,5 +168,45 @@ test('caller mutation during anchor await cannot replace the captured publisher 
       return original();
     };
     assert.equal((await verifyCoreRuntimePackageCandidate(options)).candidateFilesMatch,true);
+  }finally{await f.close();}
+});
+
+test('startup requires an already accepted exact manifest, not a valid successor or caller flag',async()=>{
+  const f=await fixture();try{
+    assert.equal((await verifyCoreRuntimePackageCandidate(f.options())).candidateFilesMatch,true);
+    const supplied={...f.options(),policy:'CANDIDATE',acceptedReleaseMatches:true};
+    await assert.rejects(verifyAcceptedCoreRuntimePackage(supplied),/CORE_RELEASE_ACCEPTED_RELEASE_REQUIRED/);
+    const digest=createHash('sha256').update(coreRuntimeManifestBytes(f.manifest)).digest('hex');
+    f.setAnchor({...f.anchor(),acceptedSequence:9,acceptedManifestSha256:digest});
+    const evidence=await verifyAcceptedCoreRuntimePackage(f.options());
+    assert.equal(evidence.acceptedReleaseMatches,true);
+    assert.equal(evidence.manifestSha256,digest);
+    assert.equal(Object.isFrozen(evidence),true);
+    assert.equal(evidence.releaseAnchorAdvanced,false);
+    assert.equal(evidence.authenticodePublisherVerified,false);
+    assert.equal(evidence.protectedAclVerified,false);
+    assert.equal(evidence.runtimeInstalled,false);
+    assert.equal(evidence.canAuthorizeCore,false);
+    assert.equal(evidence.productionCore,'NO_GO');
+    await assert.rejects(verifyAcceptedCoreRuntimePackage(f.options({...f.manifest,releaseVersion:'1.0.9'})),/CORE_RELEASE_ACCEPTED_RELEASE_REQUIRED/);
+    await assert.rejects(verifyAcceptedCoreRuntimePackage(f.options({...f.manifest,releaseSequence:10,previousManifestSha256:digest})),/CORE_RELEASE_ACCEPTED_RELEASE_REQUIRED/);
+  }finally{await f.close();}
+});
+
+test('accepted startup rechecks independent anchor and cannot use stale signed bytes',async()=>{
+  const f=await fixture();try{
+    const digest=createHash('sha256').update(coreRuntimeManifestBytes(f.manifest)).digest('hex');
+    f.setAnchor({...f.anchor(),acceptedSequence:9,acceptedManifestSha256:digest});
+    let count=0;
+    await assert.rejects(verifyAcceptedCoreRuntimePackage({...f.options(),readReleaseAnchor:async()=>{
+      if(++count===2)return {...f.anchor(),acceptedSequence:10,acceptedManifestSha256:'f'.repeat(64)};
+      return f.anchor();
+    }}),/CORE_RELEASE_ANCHOR_CHANGED_DURING_VERIFICATION/);
+    assert.equal(count,2);
+    await assert.rejects(verifyAcceptedCoreRuntimePackage({...f.options(),readReleaseAnchor:async()=>undefined}),/CORE_RELEASE_ANCHOR_UNVERIFIED/);
+    const invalid=f.options();invalid.signatureBase64=Buffer.alloc(64).toString('base64');
+    await assert.rejects(verifyAcceptedCoreRuntimePackage(invalid),/CORE_RELEASE_NEXOWIRE_MANIFEST_SIGNATURE_REQUIRED/);
+    await writeFile(path.join(f.payload,'app','dist','cli.js'),'changed after signed acceptance');
+    await assert.rejects(verifyAcceptedCoreRuntimePackage(f.options()),/CORE_RELEASE_PAYLOAD_DIGEST_MISMATCH/);
   }finally{await f.close();}
 });

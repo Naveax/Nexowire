@@ -54,18 +54,35 @@ function samePath(a:string,b:string):boolean{
  * signer and release anchor. This reads files; it does NOT install, elevate,
  * update the anchor, establish Authenticode/ACL or authorize production CORE.
  */
-export async function verifyCoreRuntimePackageCandidate(options:{
+export type CoreRuntimePackageVerificationOptions={
   payloadRoot:string;manifestUtf8:Uint8Array;signatureBase64:string;
   publisherSpkiBase64:string;expectedSourceCommit:string;expectedEntrypoint:string;
   authorityId:string;
   /** Protected authenticated independent readback, not a manifest/UI field. */
   readReleaseAnchor:()=>Promise<CoreRuntimeReleaseAnchor|undefined>;
-}):Promise<{
+};
+export type CoreRuntimePackageCandidateEvidence={
   manifestSha256:string;sourceCommit:string;releaseSequence:number;verifiedFiles:number;
   verifiedPayloadBytes:number;candidateFilesMatch:true;
   releaseAnchorAdvanced:false;authenticodePublisherVerified:false;protectedAclVerified:false;
   runtimeInstalled:false;canAuthorizeCore:false;physicalAcceptance:'NOT_PROVEN';productionCore:'NO_GO';
-}>{
+};
+
+// Fixed entrypoints select the policy; request data cannot toggle it.
+export async function verifyCoreRuntimePackageCandidate(options:CoreRuntimePackageVerificationOptions):Promise<CoreRuntimePackageCandidateEvidence>{
+  return verifyCoreRuntimePackage(options,'CANDIDATE');
+}
+
+/** Read-only startup prerequisite. A valid next release is NOT an accepted
+ * release. The independent anchor must already commit these exact bytes.
+ * This still cannot launch a process, assert native custody or grant CORE.
+ */
+export async function verifyAcceptedCoreRuntimePackage(options:CoreRuntimePackageVerificationOptions):Promise<Readonly<CoreRuntimePackageCandidateEvidence&{acceptedReleaseMatches:true}>>{
+  const evidence=await verifyCoreRuntimePackage(options,'ACCEPTED');
+  return Object.freeze({...evidence,acceptedReleaseMatches:true as const});
+}
+
+async function verifyCoreRuntimePackage(options:CoreRuntimePackageVerificationOptions,policy:'CANDIDATE'|'ACCEPTED'):Promise<CoreRuntimePackageCandidateEvidence>{
   const {payloadRoot,publisherSpkiBase64,expectedSourceCommit,expectedEntrypoint,authorityId,
     readReleaseAnchor,signatureBase64}=options;
   const raw=Buffer.from(options.manifestUtf8);
@@ -96,6 +113,7 @@ export async function verifyCoreRuntimePackageCandidate(options:{
   };
   const anchor=await readAnchor();
   const already=manifest.releaseSequence===anchor.acceptedSequence&&manifestHash===anchor.acceptedManifestSha256;
+  if(policy==='ACCEPTED'&&!already)fail('ACCEPTED_RELEASE_REQUIRED');
   if(!already&&(manifest.releaseSequence!==anchor.acceptedSequence+1||
     manifest.previousManifestSha256!==anchor.acceptedManifestSha256))fail('ROLLBACK_OR_CHAIN_MISMATCH');
 

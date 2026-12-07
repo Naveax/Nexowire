@@ -1,0 +1,35 @@
+name: AI01 accepted runtime manifest prerequisite
+on:
+  push:
+    branches: ['agent/nx-01-r9-scm-runtime-custody-20261207']
+    paths:
+      - 'src/security/core-runtime-package-manifest.ts'
+      - 'test/core-runtime-package-manifest.test.ts'
+      - '.github/workflows/ai01-protected-accepted-runtime-manifest.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai01-accepted-runtime-manifest-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact source
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -cne '${{ github.sha }}') { throw 'HEAD_MISMATCH' }
+          git rev-parse "HEAD:src/security/core-runtime-package-manifest.ts"
+          git rev-parse "HEAD:test/core-runtime-package-manifest.test.ts"
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Signed manifest and accepted anchor source regressions (fixture only)
+        run: node --test --import tsx test/core-runtime-package-manifest.test.ts
