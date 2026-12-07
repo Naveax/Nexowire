@@ -1,114 +1,54 @@
-name: AI05 R9 final owner installer composition
+name: AI05 signed product pre-reservation evidence
 on:
   push:
     branches: ['agent/nx-05-native-installer-20261202']
+    paths:
+      - 'scripts/native-installer-release-review.mjs'
+      - 'test/ai05/native-installer-lifecycle-review.test.mjs'
+      - 'src/security/installer-ordinary-intent.ts'
+      - '.github/workflows/ai05-native-installer-isolated.yml'
 permissions:
   contents: read
 concurrency:
-  group: ai05-installer-r9-${{ github.sha }}
+  group: ai05-installer-product-evidence-${{ github.sha }}
   cancel-in-progress: false
 jobs:
   windows:
     runs-on: windows-2022
-    timeout-minutes: 16
+    timeout-minutes: 14
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          path: candidate
-      - uses: actions/checkout@v4
-        with:
-          ref: 5a1b79efa0c6049e596bc7cb45bf9dd8f28874c7
-          persist-credentials: false
-          path: ai01
-      - uses: actions/checkout@v4
-        with:
-          ref: a92166994b20ce439abe4f21f4be69cc1e2ad064
-          persist-credentials: false
-          path: ai02
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-      - name: Exact AI02 owner client
-        shell: powershell
-        run: |
-          $ErrorActionPreference='Stop'
-          $p=(Resolve-Path ai02).Path
-          if((git -C $p rev-parse HEAD:src/security/recovery-provider-runtime-admission.ts).Trim() -cne '20289d7c60b9d278aef3b7345483bb6b9b3c4934'){throw 'AI02_RUNTIME_PIN'}
-          $candidate=(Resolve-Path candidate).Path
-          if((git -C $candidate rev-parse HEAD:src/security/recovery-provider-runtime-admission.ts).Trim() -cne '20289d7c60b9d278aef3b7345483bb6b9b3c4934'){throw 'CANDIDATE_AI02_PIN'}
-          Copy-Item -LiteralPath 'candidate/test/ai05/r9-installer-ack-client.cjs' -Destination 'ai02/test/ai02/r9-installer-ack-client.cjs'
       - run: npm ci --ignore-scripts
-        working-directory: ai02
-      - run: npm run typecheck
-        working-directory: ai02
-      - name: Build existing precise clock (unsigned LAB)
-        working-directory: ai02
-        shell: powershell
-        run: |
-          npm exec --yes --package=node-gyp@11.5.0 -- node-gyp rebuild --directory native/recovery-precise-clock
-          if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
-          $p=(Resolve-Path 'native/recovery-precise-clock/build/Release/nx_recovery_clock.node').Path
-          "NX_TEST_PRECISE_CLOCK_PATH=$p" >> $env:GITHUB_ENV
-      - run: python -m pip install --disable-pip-version-check cryptography==46.0.4
-      - name: Actual native worker and two-hop provider transport
-        shell: powershell
+      - name: Exact existing verifier pins and only new positive preparation acceptance
+        shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          $candidate=(Resolve-Path candidate).Path
-          $repo=(Resolve-Path ai01).Path
-          $ai02=(Resolve-Path ai02).Path
-          if((git -C $candidate rev-parse HEAD).Trim() -cne '${{ github.sha }}'){throw 'HEAD_MISMATCH'}
-          if((git -C $repo rev-parse HEAD).Trim() -cne '5a1b79efa0c6049e596bc7cb45bf9dd8f28874c7'){throw 'AI01_HEAD_MISMATCH'}
-          if((git -C $ai02 rev-parse HEAD).Trim() -cne 'a92166994b20ce439abe4f21f4be69cc1e2ad064'){throw 'AI02_HEAD_MISMATCH'}
-          if((git -C $ai02 rev-parse HEAD:src/security/installer-ordinary-intent.ts).Trim() -cne '319f8c1be0ad5f6c1dd6865de7fcb790a7add14c'){throw 'AI02_CODEC_PIN_MISMATCH'}
-          if((git -C $candidate rev-parse HEAD:src/security/protected-supervisor-transport.py).Trim() -cne '94a4862dd59a50a334bae8876ac2b702cdf5370d'){throw 'AI01_TRANSPORT_PIN'}
-          if((git -C $candidate rev-parse HEAD:native/windows-protected-supervisor-worker.c).Trim() -cne '2367f12be1fa73b229ab3082244dea8aa1a69d50'){throw 'AI01_WORKER_PIN'}
-          if((git -C $candidate rev-parse HEAD:native/windows-protected-supervisor-worker-launch.h).Trim() -cne '0ee204946bbf96c20069ad01b0d3fc374935012d'){throw 'AI01_LAUNCHER_PIN'}
-          $work=Join-Path $env:RUNNER_TEMP ('nx-supervisor-tls-'+[guid]::NewGuid().ToString('N'))
-          New-Item -ItemType Directory -Path $work | Out-Null
-          try{
-            $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-            $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
-            $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-            $worker=Join-Path $work 'worker.exe'
-            $inspect=Join-Path $work 'inspect.exe'
-            $relay=Join-Path $work 'relay.exe'
-            $batch=Join-Path $work 'build.cmd'
-            $commands=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
-              ('cl.exe /nologo /W4 /WX /wd4505 /O2 /utf-8 /Fo:"'+(Join-Path $work 'worker.obj')+'" /Fe:"'+$worker+'" "'+(Join-Path $candidate 'native/windows-protected-supervisor-worker.c')+'" bcrypt.lib advapi32.lib'),
-              'if errorlevel 1 exit /b 1',
-              ('cl.exe /nologo /W4 /WX /O2 /utf-8 /Fo:"'+(Join-Path $work 'inspect.obj')+'" /Fe:"'+$inspect+'" "'+(Join-Path $repo 'test/fixtures/windows-ordinary-writer-r5-boundary-native.c')+'" bcrypt.lib'),
-              'if errorlevel 1 exit /b 1',
-              ('cl.exe /nologo /W4 /WX /wd4505 /O2 /utf-8 /I"'+(Join-Path $candidate 'native')+'" /I"'+(Join-Path $ai02 'native')+'" /I"'+(Join-Path $repo 'native')+'" /Fo:"'+(Join-Path $work 'relay.obj')+'" /Fe:"'+$relay+'" "'+(Join-Path $repo 'test/fixtures/windows-protected-supervisor-host-relay-lab.c')+'" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib'),
-              'exit /b %errorlevel%')
-            [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
-            & cmd.exe /d /c $batch
-            if($LASTEXITCODE -ne 0){throw 'BUILD_FAILED'}
-            Write-Host "NX_WORKER_SHA256 $((Get-FileHash $worker -Algorithm SHA256).Hash)"
-            & python (Join-Path $repo 'test/ai01/r9-exact-provider.py') $ai02 $work
-            if($LASTEXITCODE -ne 0){throw 'EXACT_PROVIDER_FAILED'}
-            # Shared worker/launcher/transport remain byte-identical to AI01.
-            $installer=Join-Path $work 'Nexowire-Native-Installer.exe'
-            & (Join-Path $candidate 'scripts/build-windows-native-installer.ps1') -OutputPath $installer
-            $env:NX_INSTALLER_LIFECYCLE_EXE=$installer
-            $env:NX_INSTALLER_REPO=$candidate
-            $env:NX_AI02=$ai02
-            $env:NX_REPO=$repo
-            $env:NX_WORKER=$worker
-            $env:NX_INSPECT=$inspect
-            $env:NX_HOST_RELAY=$relay
-            $env:PYTHONPATH=$work
-            $env:TEMP=$work
-            $env:TMP=$work
-            $env:TMPDIR=$work
-            $env:PATH='C:\Program Files\Git\usr\bin;'+$env:PATH
-            & python -u (Join-Path $candidate 'test/ai05/protected-installer-r9-transport.py')
-            if($LASTEXITCODE -ne 0){throw 'SUPERVISOR_TRANSPORT_FAILED'}
-          }finally{
-            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+          if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'EXACT_HEAD_MISMATCH'}
+          $pins=@{
+            'src/security/installer-ordinary-intent.ts'='319f8c1be0ad5f6c1dd6865de7fcb790a7add14c'
+            'src/agent/windows-scheduled-v6-evidence.ts'='7dfb569b7a08917b556ed92a624787359a6e028d'
+            'src/security/core-runtime-package-manifest.ts'='5f432bfe8cfe2f83095c0b4ad1698a0da367e083'
+            'scripts/ai05-signed-sqlite-helper-review.ts'='bc74bfd70cdc6c92c88f992aa2c12775e1c527c1'
+            'scripts/ai02-signed-sqlite-rollback-review.ts'='0be381cafd8c99fbb99e1bb082752b0f0a563bbe'
+            'scripts/ai02-offline-recovery-evidence.ts'='b1633ccab142c9c04e27c709561b5b366f9c1d8e'
           }
+          foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "EXISTING_VERIFIER_PIN $p"}}
+          node --check scripts/native-installer-release-review.mjs
+          if($LASTEXITCODE -ne 0){throw 'SOURCE_PARSE_FAILED'}
+          node --check test/ai05/native-installer-lifecycle-review.test.mjs
+          if($LASTEXITCODE -ne 0){throw 'TEST_PARSE_FAILED'}
+          $work=Join-Path $env:RUNNER_TEMP ('nx-product-evidence-'+[guid]::NewGuid().ToString('N'))
+          [void][IO.Directory]::CreateDirectory($work)
+          try{
+            $exe=Join-Path $work 'Nexowire-Native-Installer.exe'
+            & ./scripts/build-windows-native-installer.ps1 -OutputPath $exe
+            $env:NX_INSTALLER_LIFECYCLE_EXE=$exe
+            node --import tsx --test --test-name-pattern='^P0 product preparation:' test/ai05/native-installer-lifecycle-review.test.mjs
+            if($LASTEXITCODE -ne 0){throw 'PRODUCT_PREPARATION_FIXTURE_FAILED'}
+          }finally{Remove-Item -LiteralPath $work -Recurse -Force}

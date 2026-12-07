@@ -160,7 +160,7 @@ export async function prepareNativeInstallerLifecycleReview(input){
   if(args[1]!==p.installer.artifactSha256||args[6]!==p.target.artifactSha256||args[11]!==p.rollback.artifactSha256||
     args[20]!==p.target.archiveSha256||args[26]!==p.rollback.archiveSha256)deny('POLICY_CHANGED');
   if(input.signal?.aborted)deny('REVIEW_CANCELLED');
-  const archiveReviews=[],heldExtras=[];
+  const archiveReviews=[],heldExtras=[],releaseInventory={};
   for(const slot of ['target','rollback']){
     if(input.signal?.aborted)deny('REVIEW_CANCELLED');
     const base=path.join(input.bundleRoot,slot),file=path.join(base,'archive-inventory.json'),signature=path.join(base,'archive-inventory.sig');
@@ -187,6 +187,7 @@ export async function prepareNativeInstallerLifecycleReview(input){
     if((await stableRead(file,8*1024*1024,false)).sha256!==inv.sha256||(await stableRead(signature,1024,false)).sha256!==sig.sha256)deny('INVENTORY_CHANGED');
     heldExtras.push(file,inv.sha256,signature,sig.sha256);
     archiveReviews.push(Object.freeze({slot,archiveSha256:pin.archiveSha256,inventorySha256:inv.sha256,inventorySignatureSha256:sig.sha256,files:value.files.length}));
+    releaseInventory[slot]=Object.freeze({sourceSha:pin.sourceSha,files:Object.freeze(value.files.map(f=>Object.freeze({...f})))});
   }
   if(input.signal?.aborted)deny('REVIEW_CANCELLED');
   // Recheck original pair after the blocking content observation. Still no
@@ -203,7 +204,8 @@ export async function prepareNativeInstallerLifecycleReview(input){
   const hashes=indexes.map(i=>result.nativeArguments[i]);
   if(hashes.length!==13||!hashes.every(hashPin))deny('INTENT_RELEASE_BINDING_DENIED');
   lifecycleReviewBindings.set(result,Object.freeze({policySha256:input.policySha256,
-    releaseSetSha256:sha(Buffer.concat([Buffer.from('nexowire.installer.release-set.v1\0'),...hashes.map(h=>Buffer.from(h,'hex'))]))}));
+    releaseSetSha256:sha(Buffer.concat([Buffer.from('nexowire.installer.release-set.v1\0'),...hashes.map(h=>Buffer.from(h,'hex'))])),
+    inventories:Object.freeze(releaseInventory)}));
   return result;
 }
 
@@ -212,7 +214,7 @@ const attemptPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const validAttempt=v=>typeof v==='string'&&attemptPattern.test(v)&&v!=='00000000-0000-0000-0000-000000000000';
 const nonzeroHash=v=>hashPin(v)&&v!=='0'.repeat(64);
 const actionCode=Object.freeze({install:1,update:2,uninstall:3});
-const originalIntents=new WeakSet();
+const originalIntents=new WeakMap();
 /** Proposed exact intent codec for the existing ordinary MANUAL writer;
  * no registration, transport, reservation or effect grant is created.
  * Enrollment + ledger evidence must be independently authenticated by the
@@ -223,11 +225,11 @@ export function buildInstallerOriginalIntent(review,input){
   if(!pair||!exact(input,['action','attemptId','operationNonce','registrationSha256','fileIdentitySha256','ledgerEvidenceSha256'])||
     typeof input.action!=='string'||!Object.hasOwn(actionCode,input.action)||!validAttempt(input.attemptId)||
     ![input.operationNonce,input.registrationSha256,input.fileIdentitySha256,input.ledgerEvidenceSha256].every(nonzeroHash))deny('ORIGINAL_INTENT_INPUT_DENIED');
-  const binding=Object.freeze({...input,...pair});
+  const binding=Object.freeze({...input,policySha256:pair.policySha256,releaseSetSha256:pair.releaseSetSha256});
   const result=Object.freeze({binding,intentSha256:sha(Buffer.concat([intentDomain,Buffer.from([actionCode[binding.action]]),
     Buffer.from(binding.attemptId,'ascii'),...['operationNonce','registrationSha256','fileIdentitySha256','ledgerEvidenceSha256','policySha256','releaseSetSha256'].map(k=>Buffer.from(binding[k],'hex'))])),
     writer:'MANUAL',operationId:binding.attemptId,operationNonce:binding.operationNonce,effectAuthorized:false});
-  originalIntents.add(result);return result;
+  originalIntents.set(result,pair);return result;
 }
 
 function validHead(h){return exact(h,['sequence','hash'])&&typeof h.sequence==='string'&&/^(0|[1-9][0-9]{0,18})$/.test(h.sequence)&&BigInt(h.sequence)<=9223372036854775807n&&hashPin(h.hash);}
@@ -252,4 +254,100 @@ export function matchInstallerHistoricalOriginalScope(intent,scope,reservationSh
     scope.fileIdentitySha256!==intent.binding.fileIdentitySha256||
     sha(Buffer.from(JSON.stringify(sortJson(scope))))!==reservationSha256)deny('HISTORICAL_ORIGINAL_INTENT_DENIED');
   return Object.freeze({status:'ORIGINAL_INTENT_MATCHED_STATUS_ONLY',reservationSha256,effectAuthorized:false,rollbackAuthorized:false});
+}
+
+/**
+ * Read-only installer pre-reservation composition. Reuse existing signed
+ * distribution inventory, core-runtime verifier, NWJOB6 forward verifier
+ * and signed SQLite offline review. The protected owner must independently
+ * enroll observations, task/boot identities, release anchor and original
+ * ledger evidence. No effect grant or proof of live writer quiescence.
+ * In particular a core manifest outside the approved ZIP is not sufficient.
+ */
+export async function reviewInstallerProductEvidence(review,intent,input){
+  const pair=lifecycleReviewBindings.get(review);
+  if(!pair||originalIntents.get(intent)!==pair||!['install','update'].includes(intent.binding.action))deny('PRODUCT_REVIEW_CONTEXT_DENIED');
+  const {signal}=input;
+  const check=()=>{if(signal?.aborted)deny('PRODUCT_REVIEW_CANCELLED');};
+  check();
+  // Capture the entire independently enrolled evidence before any await.
+  const operation=structuredClone(input.operation),original=structuredClone(input.original);
+  const scheduled=structuredClone(input.scheduled);
+  const launcherPath=input.target.launcherPath,helperPath=input.target.helperPath;
+  const snapshotCandidate=c=>{
+    const read=c.readReleaseAnchor;
+    return {...c,manifestUtf8:Buffer.from(c.manifestUtf8),readReleaseAnchor:async()=>{
+      check();const a=await read();check();return a;
+    }};
+  };
+  const target={candidate:snapshotCandidate(input.target.candidate),
+    manifestArchivePath:input.target.manifestArchivePath,payloadArchiveRoot:input.target.payloadArchiveRoot};
+  const recovery={...input.recovery,candidate:snapshotCandidate(input.recovery.candidate),
+    reviewedRuntime:Object.freeze({...input.recovery.reviewedRuntime}),
+    reviewedHelper:Object.freeze({path:input.recovery.reviewedHelper.path,pin:Object.freeze({...input.recovery.reviewedHelper.pin})}),
+    approved:Object.freeze({...input.recovery.approved})};
+  const rollback={candidate:recovery.candidate,manifestArchivePath:input.rollback.manifestArchivePath,
+    payloadArchiveRoot:input.rollback.payloadArchiveRoot};
+  const {verifyInstallerOrdinaryIntent}=await import('../src/security/installer-ordinary-intent.js');
+  const {CoreRuntimeManifestSchema,verifyCoreRuntimePackageCandidate}=await import('../src/security/core-runtime-package-manifest.js');
+  const {reviewScheduledAgentV6ForwardEvidence}=await import('../src/agent/windows-scheduled-v6-evidence.js');
+  const {readSqliteHelperRollbackReview}=await import('./ai05-signed-sqlite-helper-review.js');
+  verifyInstallerOrdinaryIntent(intent.binding,operation,original);
+  check();
+  const membership=(slot,item)=>{
+    const inventory=pair.inventories[slot],raw=item.candidate.manifestUtf8;
+    if(!inventoryPath(item.manifestArchivePath)||typeof item.payloadArchiveRoot!=='string'||
+      !inventoryPath(item.payloadArchiveRoot+'/x'))deny('PRODUCT_RUNTIME_INVENTORY_DENIED');
+    const core=CoreRuntimeManifestSchema.parse(parseJson(raw));
+    if(core.sourceCommit!==inventory.sourceSha||item.candidate.expectedSourceCommit!==inventory.sourceSha)
+      deny('PRODUCT_RUNTIME_INVENTORY_DENIED');
+    const byPath=new Map(inventory.files.map(f=>[f.path,f]));
+    const match=(name,bytes,digest)=>{
+      const f=byPath.get(name);
+      if(!f||f.bytes!==bytes||f.sha256!==digest)deny('PRODUCT_RUNTIME_INVENTORY_DENIED');
+    };
+    match(item.manifestArchivePath,raw.length,sha(raw));
+    for(const f of core.files)match(item.payloadArchiveRoot+'/'+f.path,f.bytes,f.sha256);
+    return core;
+  };
+  const manifest=membership('target',target);
+  membership('rollback',rollback);
+  const observed=scheduled.observed;
+  const launcher=manifest.files.find(f=>f.path===launcherPath),helper=manifest.files.find(f=>f.path===helperPath);
+  if(!observed||!launcher||!helper||launcherPath===helperPath||
+    observed.attemptId!==intent.operationId||observed.sourceCommit!==manifest.sourceCommit||
+    observed.runtimeManifestSha256!==sha(target.candidate.manifestUtf8)||
+    observed.launcherSha256!==launcher.sha256||observed.helperSha256!==helper.sha256||
+    !['Nexowire Prelogin Agent','Nexowire Native Agent'].includes(observed.taskName))
+    deny('PRODUCT_SCHEDULED_BINDING_DENIED');
+  const started=Date.now(),mono=process.hrtime.bigint();
+  const forward=reviewScheduledAgentV6ForwardEvidence({...scheduled,nowMs:started});
+  const fresh=()=>{
+    check();const now=Date.now();
+    if(now<started||now>=forward.forwardExpiresAtMs||
+      process.hrtime.bigint()-mono>=BigInt(forward.forwardExpiresAtMs-started)*1000000n)
+      deny('PRODUCT_SCHEDULED_REVIEW_EXPIRED');
+  };
+  let verifiedTarget;
+  try{verifiedTarget=await verifyCoreRuntimePackageCandidate(target.candidate);}catch(error){check();throw error;}
+  fresh();
+  if(verifiedTarget.manifestSha256!==observed.runtimeManifestSha256||
+    verifiedTarget.sourceCommit!==observed.sourceCommit)deny('PRODUCT_SCHEDULED_BINDING_DENIED');
+  let sqlite;
+  try{sqlite=await readSqliteHelperRollbackReview(recovery);}catch(error){check();throw error;}
+  fresh();
+  // Revalidate the same signed forward envelope, without renewing expiry.
+  reviewScheduledAgentV6ForwardEvidence({...scheduled,nowMs:Date.now()});
+  fresh();
+  return Object.freeze({status:'INSTALLER_PRODUCT_EVIDENCE_REVIEWED_STATUS_ONLY',
+    attemptId:intent.operationId,intentSha256:intent.intentSha256,
+    releaseSetSha256:intent.binding.releaseSetSha256,policySha256:intent.binding.policySha256,
+    // The enrolled ledger digest and offline baseline are separate domains.
+    // An independent live observer must establish their correspondence.
+    ledgerEvidenceSha256:intent.binding.ledgerEvidenceSha256,sqliteBaselineSha256:sqlite.treeSha256,
+    targetRuntimeManifestSha256:verifiedTarget.manifestSha256,
+    rollbackRuntimeManifestSha256:sqlite.manifestSha256,
+    scheduledForwardSha256:forward.forwardSha256,scheduledForwardExpiresAtMs:forward.forwardExpiresAtMs,
+    reservationStarted:false,activationAuthorized:false,rollbackAuthorized:false,effectAuthorized:false,
+    writerQuiescenceVerified:false,productionApproved:false});
 }
