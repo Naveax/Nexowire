@@ -4,12 +4,14 @@
  */
 #ifndef NX_PROTECTED_SUPERVISOR_WORKER_LAUNCH_H
 #define NX_PROTECTED_SUPERVISOR_WORKER_LAUNCH_H
+#include "windows-protected-supervisor-service-custody.h"
 typedef struct NX_WORKER_IMAGE_ENROLLMENT {
   FILE_ID_INFO image_id,parent_id;
   publisher_pin publisher;
 } NX_WORKER_IMAGE_ENROLLMENT;
 typedef struct NX_WORKER_LAUNCH {
   NX_HELD_FILE image;
+  NX_SCM_RUNTIME_OWNER *scm_owner;
   HANDLE parent_acl,job,process;
   NX_PRIVATE_CHANNEL input,output,errors;
   FILE_ID_INFO parent_id;
@@ -49,14 +51,20 @@ static void nx_worker_hex(const BYTE *b,size_t n,wchar_t *out){
   for(size_t i=0;i<n;++i){out[2*i]=digits[b[i]>>4];out[2*i+1]=digits[b[i]&15];}out[2*n]=0;
 }
 static BOOL nx_worker_image_live(NX_WORKER_LAUNCH *s){
-  return s&&!s->unknown&&active()&&nx_v6_recheck_file(&s->image)&&
+  return s&&!s->unknown&&active()&&(!s->scm_owner||nx_scm_runtime_owner_live(s->scm_owner))&&nx_v6_recheck_file(&s->image)&&
     s->image.ancestor_count&&nx_clock_same_id(s->parent_acl,&s->parent_id)&&
     nx_clock_same_id(s->image.ancestors[s->image.ancestor_count-1],&s->parent_id)&&
     nx_supervisor_protected_file_acl(s->image.file)&&nx_supervisor_protected_file_acl(s->parent_acl);
 }
+static BOOL nx_worker_attach_scm_owner(NX_WORKER_LAUNCH *s,NX_SCM_RUNTIME_OWNER *owner){
+  if(!s||s->started||s->unknown||s->image.file||s->scm_owner||!nx_scm_runtime_owner_live(owner))return nx_worker_launch_fail(s);
+  s->scm_owner=owner;return TRUE;
+}
 static BOOL nx_worker_hold_signed_image(NX_WORKER_LAUNCH *s,const wchar_t *path,
     const NX_WORKER_IMAGE_ENROLLMENT *e){
-  if(!s||s->unknown||s->image.file||!e||!active()||!valid_pin(e->publisher)||!plain_path(path))return nx_worker_launch_fail(s);
+  if(!s||s->unknown||s->image.file||!e||!nx_scm_runtime_owner_live(s->scm_owner)||
+     !nx_r6_archive_same_id(&s->scm_owner->worker_id,&e->image_id)||!equal_hex(s->scm_owner->worker_sha,32,e->publisher.sha)||
+     !active()||!valid_pin(e->publisher)||!plain_path(path))return nx_worker_launch_fail(s);
   wchar_t dir[PATH_CAP];BYTE digest[32];
   if(wcscpy_s(dir,PATH_CAP,path)||wcscpy_s(s->path,PATH_CAP,path))return nx_worker_launch_fail(s);
   wchar_t *slash=wcsrchr(dir,L'\\');

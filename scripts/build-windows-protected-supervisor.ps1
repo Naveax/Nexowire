@@ -14,7 +14,7 @@ Check-Exact $installer 'native/windows-native-installer.c' '198dec88934eb265f182
 Check-Exact $clock 'native/windows-recovery-precise-clock-load-custody.h' '907dd155901d9edb63891714d17d1df8a410a8ab'
 $head=(& git -C $repo rev-parse HEAD).Trim()
 if($head -cnotmatch '^[0-9a-f]{40}$'){throw 'SOURCE_HEAD_INVALID'}
-foreach($p in @('native/windows-protected-supervisor-worker.c','native/windows-protected-supervisor-worker-launch.h','src/security/protected-supervisor-transport.py')){
+foreach($p in @('native/windows-protected-supervisor-worker.c','native/windows-protected-supervisor-worker-launch.h','native/windows-protected-supervisor-service-custody.h','src/security/protected-supervisor-transport.py')){
  Check-Exact $repo $p ((& git -C $repo rev-parse "HEAD:$p").Trim())
 }
 $out=[IO.Path]::GetFullPath($OutputDirectory)
@@ -36,7 +36,7 @@ try{
  '#include "windows-native-installer.c"',
  '#undef wmain',
  '#include "windows-recovery-precise-clock-load-custody.h"',
- '#include "windows-protected-supervisor-worker-launch.h"'
+ ('#include "'+(Join-Path $repo 'native/windows-protected-supervisor-worker-launch.h')+'"')
  ),[Text.Encoding]::ASCII)
  $batch=Join-Path $work 'build.cmd'
  $commands=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
@@ -49,12 +49,13 @@ try{
  if($LASTEXITCODE -ne 0){throw 'SUPERVISOR_NATIVE_BUILD_FAILED'}
  Copy-Item -LiteralPath (Join-Path $repo 'src/security/protected-supervisor-transport.py') -Destination $payload
  Copy-Item -LiteralPath (Join-Path $repo 'native/windows-protected-supervisor-worker-launch.h') -Destination $payload
+ Copy-Item -LiteralPath (Join-Path $repo 'native/windows-protected-supervisor-service-custody.h') -Destination $payload
  $files=@(Get-ChildItem -LiteralPath $payload -File | Sort-Object Name | ForEach-Object {
   [ordered]@{name=$_.Name;length=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
  })
- if($files.Count -ne 3){throw 'PACKAGE_INVENTORY_MISMATCH'}
+ if($files.Count -ne 4){throw 'PACKAGE_INVENTORY_MISMATCH'}
  $manifest=[ordered]@{domain='nexowire.protected-supervisor.staging.v1';sourceSha=$head;runtimeAuthorized=$false;effectAuthorized=$false;productionReady=$false;
-  required=@('independent signed worker publisher enrollment','protected native service host and private process binding','signed complete Python and dependency inventory','independent effect issuer and durable consumption');files=$files}
+  required=@('independent signed worker publisher enrollment','actual protected SCM identity and signed native runtime inventory custody','protected Node/Python process binding and independently verified manifest signature/anchor','signed complete Python and dependency inventory','independent effect issuer and durable consumption');files=$files}
  [IO.File]::WriteAllText((Join-Path $payload 'supervisor-staging-manifest.json'),($manifest|ConvertTo-Json -Depth 8 -Compress),[Text.UTF8Encoding]::new($false))
  Move-Item -LiteralPath $payload -Destination $out
  foreach($f in $files){if((Get-FileHash -LiteralPath (Join-Path $out $f.name) -Algorithm SHA256).Hash.ToLowerInvariant() -cne $f.sha256){throw 'PACKAGE_COPY_MISMATCH'}}
