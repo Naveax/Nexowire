@@ -1,0 +1,83 @@
+/* Acceptance-only disposable SCM process. Tests native service identity and
+ * complete real held inventory, NOT signed product runtime or product effect. */
+#define wmain nx_installer_review_entry_not_called
+#include "windows-native-installer.c"
+#undef wmain
+#include "windows-recovery-precise-clock-load-custody.h"
+#include "../../native/windows-protected-supervisor-worker-launch.h"
+static wchar_t service_name[]=L"NexowireProtectedSupervisorLab";
+static SERVICE_STATUS_HANDLE status_handle;
+static SERVICE_STATUS service_status={0};
+static void report_status(DWORD state,DWORD error){
+  service_status.dwServiceType=SERVICE_WIN32_OWN_PROCESS;
+  service_status.dwCurrentState=state;service_status.dwWin32ExitCode=error;
+  service_status.dwControlsAccepted=state==SERVICE_RUNNING?SERVICE_ACCEPT_STOP:0;
+  service_status.dwWaitHint=state==SERVICE_START_PENDING?3000:0;
+  service_status.dwCheckPoint=state==SERVICE_START_PENDING?1:0;
+  SetServiceStatus(status_handle,&service_status);
+}
+static DWORD WINAPI control_handler(DWORD ctl,DWORD event,LPVOID data,LPVOID context){
+  (void)event;(void)data;(void)context;
+  if(ctl==SERVICE_CONTROL_STOP){InterlockedExchange(&cancelled,1);return NO_ERROR;}
+  return ctl==SERVICE_CONTROL_INTERROGATE?NO_ERROR:ERROR_CALL_NOT_IMPLEMENTED;
+}
+static BOOL lab_pin(NX_SCM_FILE_PIN *p,const wchar_t *path,const char *expected){
+  p->path=path;HANDLE h=CreateFileW(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,0,NULL);
+  if(h==INVALID_HANDLE_VALUE)return FALSE;
+  BOOL ok=GetFileInformationByHandleEx(h,FileIdInfo,&p->id,sizeof(p->id))&&
+    nx_installer_sha256((const BYTE*)expected,(DWORD)strlen(expected),p->sha256);
+  CloseHandle(h);return ok;
+}
+static BOOL lab_write_denied(const wchar_t *path){
+  HANDLE h=CreateFileW(path,GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,0,NULL);
+  if(h==INVALID_HANDLE_VALUE)return GetLastError()==ERROR_SHARING_VIOLATION;
+  CloseHandle(h);return FALSE;
+}
+static BOOL lab_write(const wchar_t *path,const char *data){
+  HANDLE h=CreateFileW(path,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
+  if(h==INVALID_HANDLE_VALUE)return FALSE;
+  DWORD size=(DWORD)strlen(data),written=0;
+  BOOL ok=WriteFile(h,data,size,&written,NULL)&&written==size&&FlushFileBuffers(h);
+  CloseHandle(h);return ok;
+}
+static void WINAPI service_main(DWORD argc,LPWSTR *argv){
+  (void)argc;(void)argv;
+  deadline=GetTickCount64()+60000;
+  status_handle=RegisterServiceCtrlHandlerExW(service_name,control_handler,NULL);if(!status_handle)return;
+  report_status(SERVICE_START_PENDING,0);
+  wchar_t image[PATH_CAP],parent[PATH_CAP],root[PATH_CAP],a[PATH_CAP],b[PATH_CAP],extra[PATH_CAP],result[PATH_CAP];
+  DWORD n=GetModuleFileNameW(NULL,image,PATH_CAP);
+  if(!n||n>=PATH_CAP||wcscpy_s(parent,PATH_CAP,image)){report_status(SERVICE_STOPPED,ERROR_INVALID_DATA);return;}
+  wchar_t *slash=wcsrchr(parent,L'\\');if(!slash){report_status(SERVICE_STOPPED,ERROR_INVALID_DATA);return;}*slash=0;
+  if(swprintf_s(root,PATH_CAP,L"%ls\\payload",parent)<0||swprintf_s(a,PATH_CAP,L"%ls\\alpha.bin",root)<0||
+     swprintf_s(b,PATH_CAP,L"%ls\\sub\\beta.bin",root)<0||swprintf_s(extra,PATH_CAP,L"%ls\\extra.bin",root)<0||
+     swprintf_s(result,PATH_CAP,L"%ls\\result.txt",parent)<0){report_status(SERVICE_STOPPED,ERROR_INVALID_DATA);return;}
+  report_status(SERVICE_RUNNING,0);
+  NX_SCM_IDENTITY identity={0};NX_SCM_INVENTORY inventory={0},second={0};NX_SCM_FILE_PIN pins[2]={0};
+  const char *out="SCM_IDENTITY_DENIED";
+  if(!nx_scm_identity_open(&identity,service_name,image)||!nx_scm_identity_live(&identity))goto done;
+  out="INVENTORY_PIN_DENIED";
+  if(!lab_pin(&pins[0],a,"alpha")||!lab_pin(&pins[1],b,"beta"))goto done;
+  out="INVENTORY_HOLD_DENIED";
+  if(!nx_scm_inventory_hold(&inventory,root,pins,2)||inventory.found!=2||inventory.dir_count!=2||
+     inventory.bytes!=9||!nx_scm_inventory_live(&inventory))goto done;
+  out="INVENTORY_COMPETING_WRITER_NOT_DENIED";
+  if(!lab_write_denied(a)||!lab_write_denied(b)||!nx_scm_identity_live(&identity))goto done;
+  nx_scm_inventory_close(&inventory);
+  out="UNLISTED_FILE_SETUP_DENIED";
+  if(!lab_write(extra,"extra"))goto done;
+  out="UNLISTED_FILE_ACCEPTED";
+  if(nx_scm_inventory_hold(&second,root,pins,2))goto done;
+  DeleteFileW(extra);
+  out="NX_SCM_CUSTODY actual_service_sid_pid_dacl_closed_inventory_and_competing_writer PASS";
+done:
+  nx_scm_inventory_close(&second);nx_scm_inventory_close(&inventory);nx_scm_identity_close(&identity);
+  DeleteFileW(extra);lab_write(result,out);
+  Sleep(200);
+  report_status(SERVICE_STOPPED,!strncmp(out,"NX_SCM_CUSTODY ",15)?0:ERROR_INVALID_DATA);
+}
+int wmain(int argc,wchar_t **argv){
+  (void)argv;if(argc!=1)return 64;
+  SERVICE_TABLE_ENTRYW dispatch[]={{service_name,service_main},{NULL,NULL}};
+  return StartServiceCtrlDispatcherW(dispatch)?0:65;
+}

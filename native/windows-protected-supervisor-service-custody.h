@@ -83,7 +83,7 @@ static BOOL nx_scm_service_acl(SC_HANDLE service){
 done:
   HeapFree(GetProcessHeap(),0,sd);return ok;
 }
-static BOOL nx_scm_identity_live(NX_SCM_IDENTITY *s){
+static BOOL nx_scm_identity_check(NX_SCM_IDENTITY *s){
   if(!s||!s->active||!active()||!s->manager||!s->service||s->pid!=GetCurrentProcessId())return FALSE;
   SERVICE_STATUS_PROCESS status={0};DWORD got=0;
   FILETIME c={0},e={0},k={0},u={0};wchar_t image[PATH_CAP],quoted[PATH_CAP+2];DWORD len=PATH_CAP;
@@ -105,6 +105,10 @@ static BOOL nx_scm_identity_live(NX_SCM_IDENTITY *s){
     cfg->lpBinaryPathName&&!_wcsicmp(cfg->lpBinaryPathName,quoted)&&cfg->lpServiceStartName&&
     (!_wcsicmp(cfg->lpServiceStartName,L"LocalSystem")||!_wcsicmp(cfg->lpServiceStartName,L"NT AUTHORITY\\SYSTEM"));
   HeapFree(GetProcessHeap(),0,cfg);return ok;
+}
+static BOOL nx_scm_identity_live(NX_SCM_IDENTITY *s){
+  if(nx_scm_identity_check(s))return TRUE;
+  if(s)s->active=FALSE;return FALSE;
 }
 static BOOL nx_scm_identity_open(NX_SCM_IDENTITY *s,const wchar_t *name,const wchar_t *image){
   FILETIME c={0},e={0},k={0},u={0};
@@ -144,10 +148,12 @@ static void nx_scm_inventory_close(NX_SCM_INVENTORY *i){
 static BOOL nx_scm_inventory_live(NX_SCM_INVENTORY *i){
   if(!i||!i->held||i->failed||!active()||!i->files||!i->dirs||i->found!=i->count)return FALSE;
   for(DWORD n=0;n<i->dir_count;n++)if(!nx_noninheritable(i->dirs[n].handle)||!nx_no_reparse(i->dirs[n].handle)||
-    !nx_clock_same_id(i->dirs[n].handle,&i->dirs[n].id)||!nx_supervisor_protected_file_acl(i->dirs[n].handle))return FALSE;
+    !nx_clock_same_id(i->dirs[n].handle,&i->dirs[n].id)||!nx_supervisor_protected_file_acl(i->dirs[n].handle))goto fail;
   for(DWORD n=0;n<i->count;n++)if(!nx_v6_recheck_file(&i->files[n])||
-    !nx_supervisor_protected_file_acl(i->files[n].file))return FALSE;
+    !nx_supervisor_protected_file_acl(i->files[n].file))goto fail;
   return TRUE;
+fail:
+  i->failed=TRUE;return FALSE;
 }
 static BOOL nx_scm_inventory_dir(NX_SCM_INVENTORY *i,const wchar_t *path){
   if(i->dir_count>=NX_SCM_DIRS_MAX)return FALSE;
@@ -231,15 +237,17 @@ typedef struct NX_SCM_RUNTIME_OWNER {
   HANDLE manifest_handle,signature_handle;
   FILE_ID_INFO manifest_id,signature_id,worker_id;
   BYTE manifest_sha[32],signature_sha[32],worker_sha[32];
-  BOOL attached;
+  BOOL attached,failed;
 } NX_SCM_RUNTIME_OWNER;
 static BOOL nx_scm_runtime_owner_live(NX_SCM_RUNTIME_OWNER *o){
-  return o&&o->attached&&nx_scm_identity_live(o->identity)&&nx_scm_inventory_live(o->inventory)&&
+  BOOL ok=o&&o->attached&&!o->failed&&nx_scm_identity_live(o->identity)&&nx_scm_inventory_live(o->inventory)&&
     nx_clock_load_live(o->clock)&&o->manifest&&o->signature&&o->manifest->file==o->manifest_handle&&
     o->signature->file==o->signature_handle&&nx_r6_archive_same_id(&o->manifest->id,&o->manifest_id)&&
     nx_r6_archive_same_id(&o->signature->id,&o->signature_id)&&!memcmp(o->manifest->sha256,o->manifest_sha,32)&&
     !memcmp(o->signature->sha256,o->signature_sha,32)&&nx_v6_recheck_file(o->manifest)&&nx_v6_recheck_file(o->signature)&&
     nx_supervisor_protected_file_acl(o->manifest->file)&&nx_supervisor_protected_file_acl(o->signature->file);
+  if(!ok&&o)o->failed=TRUE;
+  return ok;
 }
 /* This source only joins actual SCM identity, the retained closed inventory,
  * the exact signed native executables, signed clock preload, and previously
@@ -248,7 +256,7 @@ static BOOL nx_scm_runtime_owner_live(NX_SCM_RUNTIME_OWNER *o){
 static BOOL nx_scm_runtime_owner_attach(NX_SCM_RUNTIME_OWNER *o,NX_SCM_IDENTITY *identity,
     NX_SCM_INVENTORY *inventory,NX_CLOCK_LOAD_CUSTODY *clock,NX_HELD_FILE *manifest,NX_HELD_FILE *signature,
     const NX_SCM_FILE_PIN *pins,const DWORD indices[7],const publisher_pin publishers[4]){
-  if(!o||o->attached||!pins||!indices||!publishers||!manifest||!signature||
+  if(!o||o->attached||o->failed||!pins||!indices||!publishers||!manifest||!signature||
      !nx_scm_identity_live(identity)||!nx_scm_inventory_live(inventory)||!nx_clock_load_live(clock)||
      !nx_v6_recheck_file(manifest)||!nx_v6_recheck_file(signature)||nx_r6_archive_same_id(&manifest->id,&signature->id))return FALSE;
   /* Seven exact roles: host, Node, Python, worker, clock, Python transport,
@@ -259,7 +267,14 @@ static BOOL nx_scm_runtime_owner_attach(NX_SCM_RUNTIME_OWNER *o,NX_SCM_IDENTITY 
        memcmp(pins[j].sha256,inventory->files[j].sha256,32))return FALSE;
     for(DWORD k=0;k<n;k++)if(indices[k]==j)return FALSE;
   }
-  if(_wcsicmp(pins[indices[0]].path,identity->image)||
+  static const wchar_t *const names[]={L"node.exe",L"python.exe",L"windows-protected-supervisor-worker.exe",NULL,L"protected-supervisor-transport.py",L"recovery-provider-runtime-admission.js"};
+  for(DWORD n=1;n<7;n++){
+    const wchar_t *path=pins[indices[n]].path,*slash=wcsrchr(path,L'\\');
+    if(!slash||(names[n-1]&&_wcsicmp(slash+1,names[n-1])))return FALSE;
+  }
+  for(DWORD n=0;n<inventory->count;n++)if(nx_r6_archive_same_id(&inventory->files[n].id,&manifest->id)||
+     nx_r6_archive_same_id(&inventory->files[n].id,&signature->id))return FALSE;
+  if(_wcsicmp(pins[indices[0]].path,identity->image)||_wcsicmp(pins[indices[4]].path,clock->path)||
      !nx_r6_archive_same_id(&inventory->files[indices[4]].id,&clock->module.id)||
      memcmp(inventory->files[indices[4]].sha256,clock->module.sha256,32))return FALSE;
   for(DWORD n=0;n<4;n++)if(!nx_scm_inventory_pe(inventory,indices[n],pins[indices[n]].path,publishers[n],FALSE))return FALSE;
@@ -268,6 +283,6 @@ static BOOL nx_scm_runtime_owner_attach(NX_SCM_RUNTIME_OWNER *o,NX_SCM_IDENTITY 
   o->worker_id=inventory->files[indices[3]].id;memcpy(o->worker_sha,inventory->files[indices[3]].sha256,32);
   memcpy(o->manifest_sha,manifest->sha256,32);memcpy(o->signature_sha,signature->sha256,32);o->attached=TRUE;
   if(nx_scm_runtime_owner_live(o))return TRUE;
-  SecureZeroMemory(o,sizeof(*o));return FALSE;
+  SecureZeroMemory(o,sizeof(*o));o->failed=TRUE;return FALSE;
 }
 #endif
