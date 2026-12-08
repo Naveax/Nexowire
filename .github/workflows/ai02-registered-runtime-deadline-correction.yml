@@ -1,0 +1,43 @@
+name: AI02 registered runtime deadline acceptance correction only
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - '.github/workflows/ai02-registered-runtime-deadline-correction.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-registered-runtime-deadline-correction-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  deadline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: carrier
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 23f76751f281c29d178205ba1d9b9a8520e84784
+          path: consumer
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 68104216e64831311e3c97a5218021da94de9284
+          path: ai01
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: npm ci --ignore-scripts
+        working-directory: consumer
+      - run: npm run typecheck
+        working-directory: consumer
+      - run: python -m pip install --disable-pip-version-check cryptography==46.0.4
+      - name: New registered runtime exact deadline server (one case)
+        run: python -u carrier/test/ai02/registered-runtime-deadline-consumer.py "$PWD/carrier" "$PWD/ai01" "$PWD/consumer"

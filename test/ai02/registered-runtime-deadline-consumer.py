@@ -59,8 +59,9 @@ with tempfile.TemporaryDirectory(prefix='nx-deadline-exact-') as d:
     p=latest/'test_observer_writer_wire.py'
     raw=p.read_bytes()
     assert raw.count(b'e0f2384da3a9345cec02105d1259efa8e1cdba39')==1
-    p.write_bytes(raw.replace(b'e0f2384da3a9345cec02105d1259efa8e1cdba39',b'23f76751f281c29d178205ba1d9b9a8520e84784'))
-    print('NX_CARRIER_HEAD_PIN_ONLY e0f2384d -> 23f76751',flush=True)
+    assert raw.count(b'9e7c69f8476b6e13c5f8df37e580570a2c54e0a7')==1
+    p.write_bytes(raw.replace(b'e0f2384da3a9345cec02105d1259efa8e1cdba39',b'23f76751f281c29d178205ba1d9b9a8520e84784').replace(b'9e7c69f8476b6e13c5f8df37e580570a2c54e0a7',b'797169eeaceb78c8e94ac7e65be597cd5105cb3e'))
+    print('NX_CARRIER_HEAD_AND_RUNTIME_PIN_ONLY e0f2384d -> 23f76751 / 9e7c69f8 -> 797169ee',flush=True)
     env={**os.environ,'PYTHONPATH':os.pathsep.join(map(str,[latest,overlay,base])),'NX_EXACT_CHECKOUT':str(consumer)}
     print('NX_DEADLINE_OVERLAY_EXACT_6_FILES_PLUS_UNCHANGED_NODE PASS',flush=True)
     subprocess.run([sys.executable,str(p),'test_new_wire_node_actual_server'],env=env,check=True)
