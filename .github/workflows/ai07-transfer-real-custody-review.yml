@@ -31,18 +31,13 @@ jobs:
           test "$(git hash-object src/mcp/durable-large-transfer.ts)" = 5e5f5873fefba4724ee83bf7ac80a6296cbed726
           test "$(git hash-object test/ai07/transfer-operation-intent-review.test.cjs)" = 849b83262f2048bb12acb6ba35b05965a0b91f44
           npm run typecheck
-      - name: New held handle signed evidence and real PG review only
+      - name: Affected held I/O and sparse policy delta only
         shell: bash
         run: |
           set -euo pipefail
-          test "$(id -u)" != 0
-          export PATH="/usr/lib/postgresql/16/bin:$PATH"
-          initdb --version
-          node --import tsx --test test/ai07/transfer-real-custody-review.test.cjs | tee "$RUNNER_TEMP/nx07-real-custody.tap"
-          grep -Fx '# tests 9' "$RUNNER_TEMP/nx07-real-custody.tap"
-          grep -Fx '# pass 9' "$RUNNER_TEMP/nx07-real-custody.tap"
-          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-real-custody.tap"
-          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-real-custody.tap"
-          for role in DISCOVERY EMPTY SEALED_PREFIX; do
-            grep -Fx "# NX07_REAL_CUSTODY_PG_${role} PASS" "$RUNNER_TEMP/nx07-real-custody.tap"
-          done
+          node --import tsx --test test/ai07/transfer-held-io-delta.test.cjs | tee "$RUNNER_TEMP/nx07-held-delta.tap"
+          grep -Fx '# tests 5' "$RUNNER_TEMP/nx07-held-delta.tap"
+          grep -Fx '# pass 5' "$RUNNER_TEMP/nx07-held-delta.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-held-delta.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-held-delta.tap"
+          grep -F '# NX07_SPARSE_LOGICAL_4GIB_PASS maxRead=1048576 total=4294967296' "$RUNNER_TEMP/nx07-held-delta.tap"

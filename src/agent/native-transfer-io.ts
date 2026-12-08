@@ -37,11 +37,13 @@ async function pinned<T>(target:string,run:(file:FileHandle,size:number,stat:Big
     return result;
   }finally{await file.close();}
 }
-async function fill(file:FileHandle,buffer:Buffer,offset:number,length:number):Promise<void>{
+async function fill(file:FileHandle,buffer:Buffer,offset:number,length:number,signal?:AbortSignal):Promise<void>{
   let done=0;
   while(done<length){
+    signal?.throwIfAborted();
     const result=await file.read(buffer,done,length-done,offset+done);
-    if(result.bytesRead<=0)throw Error('File truncated during bounded read.');
+    signal?.throwIfAborted();
+    if(!Number.isSafeInteger(result.bytesRead)||result.bytesRead<=0||result.bytesRead>length-done)throw Error('File truncated during bounded read.');
     done+=result.bytesRead;
   }
 }
@@ -104,6 +106,10 @@ function version(s:BigIntStats){
 export async function inspectHeldTransferSource(file:FileHandle,target:string,request:HeldTransferRead,policyBytes=nativeHashPolicy(),signal?:AbortSignal){
  signal?.throwIfAborted();
  if(!heldSize(policyBytes)||policyBytes<1||typeof target!=='string'||!target||typeof file?.stat!=='function'||typeof file.read!=='function')return heldDeny();
+ // Snapshot the exact request, including its pending range, before the first
+ // await. The authenticated operation must not drift during a delayed stat.
+ if(!request||typeof request!=='object'||Array.isArray(request))return heldDeny();
+ const req=Object.freeze({...request,...(request.kind==='RECOVERY_PREFIX'?{pending:request.pending&&Object.freeze({...request.pending})}:{})}) as HeldTransferRead;
  // Owner retains the actual namespace exclusion. A realpath comparison is
  // additional defense only; never infer live custody from successful stat.
  const checkPath=async(s:BigIntStats)=>{
@@ -114,7 +120,7 @@ export async function inspectHeldTransferSource(file:FileHandle,target:string,re
  const initial=await file.stat({bigint:true});
  if(!initial.isFile()||initial.size<0n||initial.size>BigInt(policyBytes)||initial.nlink!==1n)return heldDeny();
  await checkPath(initial);
- const size=Number(initial.size),v=version(initial),req=Object.freeze({...request,...(request.kind==='RECOVERY_PREFIX'?{pending:request.pending&&Object.freeze({...request.pending})}:{})}) as HeldTransferRead;
+ const size=Number(initial.size),v=version(initial);
  const keys=(expected:readonly string[])=>{if(Object.keys(req).length!==expected.length||!expected.every(k=>Object.hasOwn(req,k)))heldDeny();};
  if(req.kind==='DISCOVERY'){
   keys(['kind','maxHashBytes']);
@@ -124,7 +130,7 @@ export async function inspectHeldTransferSource(file:FileHandle,target:string,re
  if(req.kind==='RANGE'){
   keys(['kind','size','versionSha256','offset','length']);
   if(!heldSize(req.offset)||!heldSize(req.length)||req.length<1||req.length>65536||req.offset>size||req.length>size-req.offset)return heldDeny();
-  const bytes=Buffer.alloc(req.length);await fill(file,bytes,req.offset,req.length);
+  const bytes=Buffer.alloc(req.length);await fill(file,bytes,req.offset,req.length,signal);
   result={kind:req.kind,size,versionSha256:v,offset:req.offset,length:req.length,sha256:heldDigest(bytes),prefixSha256:null,pendingSha256:null,content:bytes};
  }else{
   if(req.kind==='VERIFY'||req.kind==='EMPTY'){
@@ -140,7 +146,7 @@ export async function inspectHeldTransferSource(file:FileHandle,target:string,re
   const hash=createHash('sha256'),prefix=createHash('sha256'),pending=createHash('sha256'),buf=Buffer.alloc(Math.min(HASH_BUFFER_BYTES,size));
   for(let at=0;at<size;){
    signal?.throwIfAborted();
-   const n=Math.min(buf.length,size-at);await fill(file,buf,at,n);hash.update(buf.subarray(0,n));
+   const n=Math.min(buf.length,size-at);await fill(file,buf,at,n,signal);hash.update(buf.subarray(0,n));
    if(req.kind==='RECOVERY_PREFIX'){
     const pn=Math.max(0,Math.min(n,req.extent-at));if(pn)prefix.update(buf.subarray(0,pn));
     if(req.pending){const lo=Math.max(at,req.pending.offset),hi=Math.min(at+n,req.pending.offset+req.pending.length);if(hi>lo)pending.update(buf.subarray(lo-at,hi-at));}
@@ -156,4 +162,24 @@ export async function inspectHeldTransferSource(file:FileHandle,target:string,re
  if(!sameRegular(initial,after)||version(after)!==v)return heldDeny();
  await checkPath(after);signal?.throwIfAborted();
  return Object.freeze(result);
+}
+
+/** Existing TARGET stage readback, not a stage creator or publisher. The
+ * native namespace owner supplies the already-held stage and retains it
+ * through authenticated signing/finish. Node version is NOT the native
+ * stage identity; never substitute it for the original stage identity.
+ * No path reopen, close, flush, receipt creation or authorization. */
+export async function inspectHeldTransferTargetStage(file:FileHandle,stage:string,
+ expected:Readonly<{extent:number;sha256:string}>,policyBytes=nativeHashPolicy(),signal?:AbortSignal){
+ signal?.throwIfAborted();
+ if(!expected||typeof expected!=='object'||Array.isArray(expected))return heldDeny();
+ const e=Object.freeze({...expected});
+ if(Object.keys(e).length!==2||!Object.hasOwn(e,'extent')||!Object.hasOwn(e,'sha256')||
+    !heldSize(policyBytes)||policyBytes<1||!heldSize(e.extent)||e.extent>policyBytes||!heldHex(e.sha256)||
+    e.extent===0&&e.sha256!==heldDigest(''))return heldDeny();
+ const result=await inspectHeldTransferSource(file,stage,{kind:'DISCOVERY',maxHashBytes:Math.max(1,e.extent)},policyBytes,signal);
+ if(result.size!==e.extent||result.sha256!==e.sha256)return heldDeny();
+ signal?.throwIfAborted();
+ return Object.freeze({status:'TRANSFER_HELD_STAGE_READBACK_ONLY' as const,extent:result.size,sha256:result.sha256,
+   fileVersionSha256:result.versionSha256,nativeCustodyVerified:false as const,effectAuthorized:false as const,settlementAuthorized:false as const});
 }
