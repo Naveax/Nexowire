@@ -14,6 +14,14 @@ function exactSelectionIdentity(row:Record<string,unknown>|undefined,s:HelperAut
   return !!row&&row.owner_id===s.ownerId&&row.device_epoch===s.deviceEpoch&&row.session_epoch===s.sessionEpoch&&
     number(row.owner_epoch)===s.ownerEpoch&&number(row.generation)===s.generation&&row.broker_id===s.brokerId;
 }
+// Same readback rows, no new signed encoding or lock. The original
+// CORE revoke transaction remains the only authority-lock owner.
+const grantFields=['authority_id','device_id','owner_id','device_epoch','session_epoch','owner_epoch','generation','broker_id','state','core_enabled','root_expires_ms'] as const;
+const selectionFields=['authority_id','device_id','owner_id','device_epoch','session_epoch','owner_epoch','generation','broker_id','revision','sha256','signer_sha256'] as const;
+const leaseFields=['id','request_id','authority_id','device_id','kind','request_hash','expected_revision','committed_revision','state'] as const;
+function sameReadbackRows(a:readonly Record<string,unknown>[],b:readonly Record<string,unknown>[],fields:readonly string[]){
+  return a.length===b.length&&a.every((row,i)=>fields.every(k=>Object.hasOwn(row,k)&&Object.hasOwn(b[i]!,k)&&Object.is(row[k],b[i]![k])));
+}
 function selected(row:Record<string,unknown>):HelperSelection{
   const value=z.strictObject({revision:uuid,pin:z.strictObject({sha256:hex,signerSha256:hex}).nullable()}).parse({
     revision:row.revision,pin:row.sha256===null&&row.signer_sha256===null?null:{sha256:row.sha256,signerSha256:row.signer_sha256}});
@@ -40,7 +48,8 @@ export function composeHelperSelectionRevokeDrain(config:{
   const verify=createSignedHelperSelectionEvidenceVerifier(config.nativeEvidence);
   if(typeof config.pool?.connect!=='function'||typeof config.verifyExistingNativeDrain!=='function')throw Error('HELPER_DRAIN_CONFIG_INVALID');
   const pool=config.pool,existing=config.verifyExistingNativeDrain;
-  return async(req:DispatchRevokeRequest,signal?:AbortSignal):Promise<boolean>=>{
+  return async(input:DispatchRevokeRequest,signal?:AbortSignal):Promise<boolean>=>{
+    const req=Object.freeze({...input});
     if(signal?.aborted)return false;
     if(!uuid.safeParse(req?.deviceId).success||!uuid.safeParse(req?.ownerId).success||
        !uuid.safeParse(req?.deviceEpoch).success||!uuid.safeParse(req?.sessionEpoch).success||
@@ -51,24 +60,35 @@ export function composeHelperSelectionRevokeDrain(config:{
       if(signal?.aborted)return false;
       // Bound read-only SQL on a separate connection. The existing CORE
       // transaction holds the authority lock; these queries never lock rows.
-      await db.query('BEGIN READ ONLY');opened=true;
+      await db.query('BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY');opened=true;
       await db.query("SET LOCAL statement_timeout='2000ms'");
       await db.query("SET LOCAL lock_timeout='1000ms'");
       const args=[scope.authorityId,req.deviceId];
-      const grant=(await db.query('SELECT * FROM core_dispatch.grants WHERE authority_id=$1 AND device_id=$2',args)).rows[0];
-      if(!grant||grant.state!=='REVOKING'||grant.owner_id!==req.ownerId||grant.device_epoch!==req.deviceEpoch||
+      const grantQuery='SELECT * FROM core_dispatch.grants WHERE authority_id=$1 AND device_id=$2';
+      const selectionQuery='SELECT * FROM helper_selection.selections WHERE authority_id=$1 AND device_id=$2';
+      const leaseQuery="SELECT * FROM helper_selection.leases WHERE authority_id=$1 AND device_id=$2 AND state<>'RELEASED'";
+      const grants=(await db.query(grantQuery,args)).rows,grant=grants[0];
+      if(grants.length!==1||!grant||grant.state!=='REVOKING'||grant.core_enabled!==false||grant.root_expires_ms!==null||
+         grant.owner_id!==req.ownerId||grant.device_epoch!==req.deviceEpoch||
          grant.session_epoch!==req.sessionEpoch||number(grant.generation)!==req.expectedGeneration+1)return false;
-      const rows=(await db.query('SELECT * FROM helper_selection.selections WHERE authority_id=$1 AND device_id=$2',args)).rows;
+      const rows=(await db.query(selectionQuery,args)).rows;
+      const unchanged=async(slots?:readonly Record<string,unknown>[])=>{
+        if(signal?.aborted)return false;
+        if(!sameReadbackRows(grants,(await db!.query(grantQuery,args)).rows,grantFields)||
+           !sameReadbackRows(rows,(await db!.query(selectionQuery,args)).rows,selectionFields))return false;
+        if(slots!==undefined&&!sameReadbackRows(slots,(await db!.query(leaseQuery,args)).rows,leaseFields))return false;
+        return !signal?.aborted;
+      };
       if(rows.length>1)return false;
       // Other devices without any helper enrollment still require the existing
       // native drain. Never treat a different managed scope as un-enrolled.
-      if(req.deviceId!==scope.deviceId)return rows.length===0&&await runCancellableReadOnlyObservation(active=>existing(req,active),3500,signal)===true&&!signal?.aborted;
+      if(req.deviceId!==scope.deviceId)return rows.length===0&&await runCancellableReadOnlyObservation(active=>existing(req,active),3500,signal)===true&&await unchanged();
       const row=rows[0];
       if(!row||!exactSelectionIdentity(row,scope)||req.ownerId!==scope.ownerId||req.deviceEpoch!==scope.deviceEpoch||
          req.sessionEpoch!==scope.sessionEpoch||req.expectedGeneration!==scope.generation||number(grant.owner_epoch)!==scope.ownerEpoch||
          grant.broker_id!==scope.brokerId)return false;
       const current=selected(row);
-      const slots=(await db.query("SELECT * FROM helper_selection.leases WHERE authority_id=$1 AND device_id=$2 AND state<>'RELEASED'",args)).rows;
+      const slots=(await db.query(leaseQuery,args)).rows;
       if(slots.length>1)return false;
       if(slots[0]){
         const active=lease(slots[0],current);
@@ -76,9 +96,9 @@ export function composeHelperSelectionRevokeDrain(config:{
           verify(Object.freeze({phase:'RELEASE',scope,lease:active,selection:current}),signal),
           runCancellableReadOnlyObservation(active=>existing(req,active),3500,signal),
         ]);
-        return helperDrained===true&&coreDrained===true&&!signal?.aborted;
+        return helperDrained===true&&coreDrained===true&&await unchanged(slots);
       }
-      return await runCancellableReadOnlyObservation(active=>existing(req,active),3500,signal)===true&&!signal?.aborted;
+      return await runCancellableReadOnlyObservation(active=>existing(req,active),3500,signal)===true&&await unchanged(slots);
     }catch{destroy=true;return false;}
     finally{
       if(db){

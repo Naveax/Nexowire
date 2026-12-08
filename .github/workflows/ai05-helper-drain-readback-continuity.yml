@@ -1,0 +1,53 @@
+name: AI05 coordinated helper drain readback continuity
+on:
+  push:
+    branches: ['agent/nx-05-native-installer-20261202']
+    paths:
+      - 'src/security/protected-helper-services-startup.ts'
+      - 'test/ai05/helper-drain-readback-continuity.test.mjs'
+      - '.github/workflows/ai05-helper-drain-readback-continuity.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai05-helper-drain-readback-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: nexowire_helper_ci
+          POSTGRES_USER: nexowire_helper_ci
+          POSTGRES_PASSWORD: fixture-only-not-production
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U nexowire_helper_ci -d nexowire_helper_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Exact existing signed observers and read-only original row continuity
+        shell: bash
+        env:
+          NX_AI05_DRAIN_CONTINUITY_LAB: '1'
+          NEXOWIRE_HELPER_SELECTION_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:src/agent/protected-native-completion-reader.ts)" = "4077add7a27ca9d3eaf6f4e431a01ea4de76efeb"
+          test "$(git rev-parse HEAD:src/security/signed-helper-selection-evidence.ts)" = "5f94a5655e31eb63fb03ee1db2cb27e7b6dafbcf"
+          test "$(git rev-parse HEAD:src/security/protected-helper-rollback-guard.ts)" = "4465600818391506ae740aefc75d2d698c6cfdb1"
+          node --import tsx --test test/ai05/helper-drain-readback-continuity.test.mjs
