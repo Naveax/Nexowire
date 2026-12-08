@@ -56,7 +56,9 @@ test('actual isolated NWJOB6 assignment between durable forward and release burn
  // payload effect is an inert sentinel inside the disposable LAB directory.
  const child=spawn(helper,['--status',assignedFile,'--cwd',root,'--parent',String(process.pid),'--release',gate,
   '--lifecycle-v6','30000','--',process.execPath,'-e','require("fs").writeFileSync(process.argv[1],"ran")',sentinel],
-  {shell:false,windowsHide:true,stdio:['ignore','pipe','pipe']});
+  {shell:false,windowsHide:true,stdio:['pipe','pipe','pipe']});
+ // Exact managed guardian contract requires three FILE_TYPE_PIPE handles.
+ // Retain stdin until the guardian exits; it receives no commands.
  child.stdout.resume();let stderr='';child.stderr.on('data',v=>{stderr=(stderr+v.toString()).slice(-1024);});
  let error,exited=false;
  const done=new Promise(resolve=>{child.once('error',e=>{error=e;exited=true;resolve({error:e.message});});child.once('exit',(code,signal)=>{exited=true;resolve({code,signal});});});
