@@ -31,7 +31,7 @@ test('actual disposable disabled Task Scheduler COM definition binds reviewed di
     assert.equal(trace.stderrOther,'redacted');
     assert.ok(trace.elapsedMs>0&&trace.elapsedMs<=31000);
     const stages=trace.stages.map(v=>v.stage);
-    for(const name of ['SHELL_ENTER','COM_CREATE_BEGIN','COM_CONNECT_END','COM_LOOKUP_END','COM_DEFINITION_END','COM_XML_END','COM_HISTORY_END','SHELL_DONE'])
+    for(const name of ['SHELL_ENTER','COM_CREATE_BEGIN','COM_PROGID_BEGIN','COM_PROGID_END','COM_ACTIVATOR_BEGIN','COM_ACTIVATOR_END','JSON_BEGIN','JSON_END','COM_CONNECT_END','COM_LOOKUP_END','COM_DEFINITION_END','COM_XML_END','COM_HISTORY_END','SHELL_DONE'])
       assert.ok(stages.includes(name),name);
     assert.ok(stages.every(v=>!v.startsWith('CIM_')));
     assert.equal(stages.filter(v=>v==='COM_LOOKUP_END').length,2);
