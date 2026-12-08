@@ -1,0 +1,57 @@
+name: AI05 scheduled installed post-readback freshness
+on:
+  push:
+    branches: ['agent/nx-05-native-installer-20261202']
+    paths:
+      - 'test/ai05/scheduled-v6-post-readback-freshness.test.mjs'
+      - 'test/ai05/scheduled-v6-post-readback-lab.ps1'
+      - '.github/workflows/ai05-scheduled-v6-post-readback-freshness.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai05-post-readback-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Build existing exact native helpers
+        shell: powershell
+        run: |
+          npm exec --yes --package=node-gyp@11.5.0 -- node-gyp rebuild --directory native/recovery-precise-clock
+          if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
+          $p=(Resolve-Path 'native/recovery-precise-clock/build/Release/nx_recovery_clock.node').Path
+          "NX_TEST_PRECISE_CLOCK_PATH=$p" >> $env:GITHUB_ENV
+          $exe=Join-Path $env:RUNNER_TEMP 'windows-job-owner.exe'
+          & ./scripts/build-windows-job-owner.ps1 -OutputPath $exe
+          if($LASTEXITCODE -ne 0){throw 'JOB_BUILD_FAILED'}
+          "NX_AI05_JOB_HELPER_EXE=$exe" >> $env:GITHUB_ENV
+      - name: Actual installed review with expired-after-readback signatures
+        shell: powershell
+        timeout-minutes: 8
+        env:
+          NX_AI05_DISPOSABLE_SCHEDULER_LAB: '1'
+        run: |
+          if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_MISMATCH'}
+          $pins=@{
+            'src/agent/windows-prelogin-lifecycle.ts'='97df4ff53a97af965d301170c0c4941d4c193e7b'
+            'src/agent/windows-scheduled-v6-provider-review.ts'='c4face81329298b75f77ea6213dccd54ddaa8154'
+            'src/agent/windows-scheduled-v6-registered-use.ts'='9ebd4e49b02e0bf55cbd0bf9d44363d4fd151e4e'
+            'src/agent/windows-scheduled-v6-evidence.ts'='7dfb569b7a08917b556ed92a624787359a6e028d'
+            'src/agent/windows-job-owner.ts'='1267f9ba98809d23562b4ca3987d0286a22deb59'
+            'src/security/recovery-provider-runtime-admission.ts'='f9ae948336ba49916e166f3c44ebf9a943538b23'
+            'native/windows-job-owner.c'='40253fe28df06001a4db8c841e794d40f95aab33'
+          }
+          foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "POST_READBACK_PIN $p"}}
+          $env:PATH='C:\Program Files\Git\usr\bin;'+$env:PATH
+          & ./test/ai05/scheduled-v6-post-readback-lab.ps1
