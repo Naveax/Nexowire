@@ -1,0 +1,45 @@
+name: AI02 exact deadline server and TS consumer joint LAB
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - 'test/ai02/exact-deadline-consumer.py'
+      - 'test/ai02/fixtures/ai03-deadline-exact/**'
+      - '.github/workflows/ai02-exact-deadline-server-client.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-ai03-deadline-exact-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  joint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: carrier
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: e0f2384da3a9345cec02105d1259efa8e1cdba39
+          path: consumer
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 6907cf97b6a32671d93b4029987d6204c679ecbd
+          path: ai01
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: npm ci --ignore-scripts
+        working-directory: consumer
+      - run: npm run typecheck
+        working-directory: consumer
+      - run: python -m pip install --disable-pip-version-check cryptography==46.0.4
+      - name: Single exact deadline server + TS consumer case only
+        run: python -u carrier/test/ai02/exact-deadline-consumer.py "$PWD/carrier" "$PWD/ai01" "$PWD/consumer"
