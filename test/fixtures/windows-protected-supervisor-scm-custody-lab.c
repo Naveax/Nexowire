@@ -5,7 +5,6 @@
 #undef wmain
 #include "windows-recovery-precise-clock-load-custody.h"
 #include "../../native/windows-protected-supervisor-worker-launch.h"
-typedef char nx_observer_five_stage_contract[(NX_OBSERVER_STAGE_COUNT==5&&NX_OBSERVER_AFTER_OUTER_SIGN==4)?1:-1];
 static wchar_t service_name[]=L"NexowireProtectedSupervisorLab";
 static SERVICE_STATUS_HANDLE status_handle;
 static SERVICE_STATUS service_status={0};
@@ -41,6 +40,49 @@ static BOOL lab_write(const wchar_t *path,const char *data){
   BOOL ok=WriteFile(h,data,size,&written,NULL)&&written==size&&FlushFileBuffers(h);
   CloseHandle(h);return ok;
 }
+/* Positive LOCAL hold over real SCM, inventory, 13 artifacts, ledger and
+ * manifest/signature fixture bytes. Never forge a signed runtime owner. */
+static BOOL lab_observer_files(NX_SCM_IDENTITY *identity,const wchar_t *root,const wchar_t *parent,
+    NX_SCM_FILE_PIN *pins){
+  NX_SCM_INVENTORY inv={0};NX_INSTALLER_RELEASE_CUSTODY artifacts={0};
+  NX_HELD_FILE *files=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,16*sizeof(NX_HELD_FILE));
+  NX_HELD_FILE *refs[13]={0};NX_WORKER_LAUNCH owner={0},bad_owner={0};
+  NX_INSTALLER_OBSERVER_HOLD hold={0},bad={0};NX_INSTALLER_LOCAL_HELD_MEASUREMENT value={0};
+  wchar_t file[PATH_CAP];BYTE digest[32];BOOL ok=FALSE;
+  if(!files||!nx_scm_inventory_hold(&inv,root,pins,2))goto done;
+  for(DWORD n=0;n<16;n++){
+    char raw[32];int len=sprintf_s(raw,sizeof(raw),"observer-fixture-%lu",(unsigned long)n);
+    if(len<=0||swprintf_s(file,PATH_CAP,L"%ls\\obs%02lu.bin",parent,(unsigned long)n)<0||
+       !nx_installer_sha256((const BYTE*)raw,(DWORD)len,digest)||!nx_v6_hold_file(file,digest,&files[n]))goto done;
+    if(n<13)refs[n]=&files[n];
+  }
+  if(!nx_installer_release_attach(&artifacts,refs))goto done;
+  NX_INSTALLER_ORIGINAL_INTENT intent={0};NX_ORDINARY_BINDING binding={0};
+  intent.action=2;strcpy_s(intent.attempt_id,sizeof(intent.attempt_id),"12345678-1234-1234-1234-123456789abc");
+  memset(intent.nonce,1,32);memset(intent.registration,2,32);memset(intent.file_identity,3,32);
+  memset(intent.ledger_evidence,4,32);memset(intent.policy,5,32);memset(binding.scope,6,32);
+  memcpy(binding.operation_nonce,intent.nonce,32);
+  if(!nx_installer_release_digest(&artifacts,intent.release_set)||!nx_installer_intent_digest(&intent,binding.intent)||
+     !nx_worker_attach_installer(&owner,&artifacts,&intent,&binding)||
+     !nx_installer_observer_hold_begin_files(&hold,&owner,&files[13],identity,&inv,&files[14],&files[15],2500))goto done;
+  if(!memcmp(intent.ledger_evidence,hold.baseline.ledger_sha,32))goto done;
+  for(DWORD stage=0;stage<NX_OBSERVER_STAGE_COUNT;stage++){
+    if(!owner.observer_active||!nx_installer_observer_hold_stage_files(&hold,(NX_INSTALLER_OBSERVER_STAGE)stage,&value)||
+       memcmp(value.ledger_sha,files[13].sha256,32)||memcmp(value.release_set,intent.release_set,32))goto done;
+  }
+  if(!owner.observer_active||!nx_installer_observer_hold_finish_files(&hold)||owner.observer_active||!hold.finished)goto done;
+  /* New hold: early exit after inner sign is denied, cannot return a fifth stage. */
+  if(!nx_worker_attach_installer(&bad_owner,&artifacts,&intent,&binding)||
+     !nx_installer_observer_hold_begin_files(&bad,&bad_owner,&files[13],identity,&inv,&files[14],&files[15],2500))goto done;
+  for(DWORD stage=0;stage<NX_OBSERVER_AFTER_OUTER_SIGN;stage++)
+    if(!nx_installer_observer_hold_stage_files(&bad,(NX_INSTALLER_OBSERVER_STAGE)stage,&value))goto done;
+  if(nx_installer_observer_hold_finish_files(&bad)||!bad.failed||
+     nx_installer_observer_hold_stage_files(&bad,NX_OBSERVER_AFTER_OUTER_SIGN,&value)||nx_ordinary_nonzero(value.ledger_sha))goto done;
+  ok=TRUE;
+done:
+  if(files){for(DWORD n=0;n<16;n++)nx_v6_close_file(&files[n]);HeapFree(GetProcessHeap(),0,files);}
+  nx_scm_inventory_close(&inv);return ok;
+}
 static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   (void)argc;(void)argv;
   deadline=GetTickCount64()+60000;
@@ -60,6 +102,16 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   if(!nx_scm_identity_open(&identity,service_name,image)||!nx_scm_identity_live(&identity))goto done;
   out="INVENTORY_PIN_DENIED";
   if(!lab_pin(&pins[0],a,"alpha")||!lab_pin(&pins[1],b,"beta"))goto done;
+  /* The new exact workflow runs only the new positive observer case.
+   * Old namespace fixture stays available for future inventory changes. */
+  wchar_t marker[PATH_CAP];
+  if(swprintf_s(marker,PATH_CAP,L"%ls\\observer-only",parent)<0)goto done;
+  if(GetFileAttributesW(marker)!=INVALID_FILE_ATTRIBUTES){
+    out="OBSERVER_FIVE_STAGE_LOCAL_HOLD_DENIED";
+    if(!lab_observer_files(&identity,root,parent,pins))goto done;
+    out="NX_SCM_CUSTODY observer_five_stage_local_hold_distinct_raw_codec_and_early_exit_denial PASS";
+    goto done;
+  }
   out="INVENTORY_HOLD_DENIED";
   if(!nx_scm_inventory_hold(&inventory,root,pins,2)||inventory.found!=2||inventory.dir_count!=2||
      inventory.bytes!=9||!nx_scm_inventory_live(&inventory))goto done;
@@ -98,14 +150,7 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   if(nx_installer_observer_hold_begin(&hold,&owner,&ledger,2500)||!hold.failed||
      nx_installer_observer_hold_stage(&hold,NX_OBSERVER_BEFORE_MEASUREMENT,&local)||
      nx_ordinary_nonzero(local.ledger_sha))goto done;
-  out="OBSERVER_FIVE_STAGE_CONTRACT_DENIED";
-  NX_INSTALLER_OBSERVER_HOLD premature={0};
-  premature.attached=TRUE;premature.until=GetTickCount64()+1000;
-  premature.next_stage=NX_OBSERVER_AFTER_OUTER_SIGN;
-  if(nx_installer_observer_hold_complete(&premature)||!premature.failed)goto done;
-  if(nx_installer_observer_hold_stage(&hold,NX_OBSERVER_AFTER_OUTER_SIGN,&local)||
-     nx_installer_observer_hold_complete(&hold)||nx_ordinary_nonzero(local.ledger_sha))goto done;
-  out="NX_SCM_CUSTODY measurement_namespace_five_stage_premature_completion_and_unprovisioned_denial PASS";
+  out="NX_SCM_CUSTODY measurement_late_file_late_subdirectory_sticky_and_unprovisioned_observer_denial PASS";
 done:
   nx_scm_inventory_close(&third);nx_scm_inventory_close(&second);nx_scm_inventory_close(&inventory);nx_scm_identity_close(&identity);
   RemoveDirectoryW(late);DeleteFileW(extra);lab_write(result,out);

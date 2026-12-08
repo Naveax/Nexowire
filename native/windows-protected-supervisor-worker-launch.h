@@ -18,7 +18,7 @@ typedef struct NX_WORKER_LAUNCH {
   wchar_t path[PATH_CAP];
   DWORD pid;
   ULONGLONG creation;
-  BOOL started,unknown,signature_verified,ready,slot_taken;
+  BOOL started,unknown,signature_verified,ready,slot_taken,observer_active;
   NX_ORDINARY_BINDING launch_binding;
   BYTE launch_registration[32],launch_descriptor[32];
   NX_SUPERVISOR_WRITER launch_role;
@@ -145,11 +145,10 @@ static BOOL nx_worker_attach_installer(NX_WORKER_LAUNCH *s,
   s->installer=c;s->installer_intent=*intent;s->installer_binding=*binding;
   return TRUE;
 }
-/* Existing host-only readback; the four AI03 stages do not enter an
- * effect/rollback lane. Original ledger evidence is a separately held
- * file, never the current rollback ledger or a caller-provided digest.
- * This is a local projection only. External anchor, SQLite, full scope,
- * peer/session and permanent fence authentication remain mandatory. */
+/* Five local AI03 observation stages, not an effect or rollback lane.
+ * Raw ledger bytes are independent of the production evidence codec.
+ * The private owner must authenticate the existing codec, session, peer,
+ * anchor and permanent fence before exposing any observer result. */
 typedef enum NX_INSTALLER_OBSERVER_STAGE {
   NX_OBSERVER_BEFORE_MEASUREMENT=0,NX_OBSERVER_AFTER_MEASUREMENT,
   NX_OBSERVER_BEFORE_SIGN,NX_OBSERVER_AFTER_SIGN,NX_OBSERVER_AFTER_OUTER_SIGN,
@@ -161,94 +160,159 @@ typedef struct NX_INSTALLER_LOCAL_HELD_MEASUREMENT {
 } NX_INSTALLER_LOCAL_HELD_MEASUREMENT;
 typedef struct NX_INSTALLER_OBSERVER_HOLD {
   NX_WORKER_LAUNCH *owner;
-  NX_HELD_FILE *ledger;
-  HANDLE ledger_handle;
-  FILE_ID_INFO ledger_id;
+  NX_SCM_RUNTIME_OWNER *runtime_owner;
+  NX_SCM_IDENTITY *identity;
+  NX_SCM_INVENTORY *inventory;
+  NX_INSTALLER_RELEASE_CUSTODY *artifacts;
+  NX_HELD_FILE *ledger,*manifest,*signature;
+  HANDLE ledger_handle,manifest_handle,signature_handle;
+  FILE_ID_INFO ledger_id,manifest_id,signature_id;
+  NX_INSTALLER_ORIGINAL_INTENT intent;
+  NX_ORDINARY_BINDING binding;
   NX_INSTALLER_LOCAL_HELD_MEASUREMENT baseline;
   DWORD next_stage;
   ULONGLONG until;
-  BOOL attached,failed;
+  BOOL attached,failed,finished;
 } NX_INSTALLER_OBSERVER_HOLD;
-static BOOL nx_installer_observer_local_measure(NX_WORKER_LAUNCH *s,NX_HELD_FILE *ledger,
+/* Local file projection uses actual SCM and retained handles, not a digest
+ * passed by a request. It does NOT check signed executable/anchor provenance.
+ * Only the production wrapper below may join it to the signed owner. */
+static BOOL nx_installer_observer_local_measure(NX_INSTALLER_OBSERVER_HOLD *h,
     NX_INSTALLER_LOCAL_HELD_MEASUREMENT *out){
   if(!out)return FALSE;
   SecureZeroMemory(out,sizeof(*out));
-  if(!s||!ledger||s->started||s->unknown||s->rollback_only||!s->installer||
-     !nx_worker_installer_live(s)||!nx_scm_runtime_owner_live(s->scm_owner)||
-     !nx_v6_recheck_file(ledger)||!nx_supervisor_protected_file_acl(ledger->file)||
-     memcmp(ledger->sha256,s->installer_intent.ledger_evidence,32))return FALSE;
+  if(!h||!h->owner||!h->ledger||!h->manifest||!h->signature||
+     !h->owner->observer_active||h->owner->started||h->owner->unknown||h->owner->rollback_only||
+     h->owner->installer!=h->artifacts||!nx_worker_installer_live(h->owner)||
+     memcmp(&h->intent,&h->owner->installer_intent,sizeof(h->intent))||
+     memcmp(&h->binding,&h->owner->installer_binding,sizeof(h->binding))||
+     !nx_scm_identity_live(h->identity)||!nx_scm_inventory_live(h->inventory)||
+     h->ledger->file!=h->ledger_handle||h->manifest->file!=h->manifest_handle||h->signature->file!=h->signature_handle||
+     !nx_r6_archive_same_id(&h->ledger->id,&h->ledger_id)||
+     !nx_r6_archive_same_id(&h->manifest->id,&h->manifest_id)||
+     !nx_r6_archive_same_id(&h->signature->id,&h->signature_id)||
+     nx_r6_archive_same_id(&h->manifest_id,&h->signature_id)||
+     nx_r6_archive_same_id(&h->ledger_id,&h->manifest_id)||nx_r6_archive_same_id(&h->ledger_id,&h->signature_id)||
+     !nx_v6_recheck_file(h->ledger)||!nx_v6_recheck_file(h->manifest)||!nx_v6_recheck_file(h->signature)||
+     !nx_supervisor_protected_file_acl(h->ledger->file)||!nx_supervisor_protected_file_acl(h->manifest->file)||
+     !nx_supervisor_protected_file_acl(h->signature->file))return FALSE;
   LARGE_INTEGER size={0};
-  if(!GetFileSizeEx(ledger->file,&size)||size.QuadPart<=0||size.QuadPart>8*1024*1024)return FALSE;
-  if(nx_r6_archive_same_id(&ledger->id,&s->scm_owner->manifest_id)||
-     nx_r6_archive_same_id(&ledger->id,&s->scm_owner->signature_id))return FALSE;
-  for(DWORD n=0;n<s->scm_owner->inventory->count;n++)
-    if(nx_r6_archive_same_id(&ledger->id,&s->scm_owner->inventory->files[n].id))return FALSE;
+  if(!GetFileSizeEx(h->ledger->file,&size)||size.QuadPart<=0||size.QuadPart>8*1024*1024)return FALSE;
+  for(DWORD n=0;n<h->inventory->count;n++){
+    FILE_ID_INFO *id=&h->inventory->files[n].id;
+    if(nx_r6_archive_same_id(&h->ledger_id,id)||nx_r6_archive_same_id(&h->manifest_id,id)||
+       nx_r6_archive_same_id(&h->signature_id,id))return FALSE;
+  }
   for(DWORD n=0;n<NX_INSTALLER_RELEASE_FILES;n++){
-    if(nx_r6_archive_same_id(&ledger->id,&s->installer->identities[n])||
-       !nx_supervisor_protected_file_acl(s->installer->files[n]->file))return FALSE;
+    if(nx_r6_archive_same_id(&h->ledger_id,&h->artifacts->identities[n])||
+       !nx_supervisor_protected_file_acl(h->artifacts->files[n]->file))return FALSE;
   }
   NX_INSTALLER_LOCAL_HELD_MEASUREMENT next={0};
-  wchar_t fid[33];char raw[160];nx_worker_hex(ledger->id.FileId.Identifier,16,fid);
+  wchar_t fid[33];char raw[160];nx_worker_hex(h->ledger_id.FileId.Identifier,16,fid);
   int n=sprintf_s(raw,sizeof(raw),"[\"nexowire.installer.ntfs-identity.v1\",\"%016llx\",\"%ls\"]",
-    (unsigned long long)ledger->id.VolumeSerialNumber,fid);
+    (unsigned long long)h->ledger_id.VolumeSerialNumber,fid);
   if(n<0||!nx_installer_sha256((const BYTE*)raw,(DWORD)n,next.ledger_identity)||
-     !nx_worker_held_artifacts(s->installer,next.held_artifacts)||
-     !nx_installer_release_digest(s->installer,next.release_set)||
-     !nx_scm_runtime_owner_measure(s->scm_owner,&next.runtime)||
-     !nx_v6_recheck_file(ledger)||!nx_worker_installer_live(s))return FALSE;
-  memcpy(next.ledger_sha,ledger->sha256,32);
+     !nx_worker_held_artifacts(h->artifacts,next.held_artifacts)||
+     !nx_installer_release_digest(h->artifacts,next.release_set)||
+     !nx_scm_inventory_measure(h->inventory,next.runtime.inventory_sha)||
+     !nx_v6_recheck_file(h->ledger)||!nx_v6_recheck_file(h->manifest)||!nx_v6_recheck_file(h->signature)||
+     !nx_worker_installer_live(h->owner)||!nx_scm_identity_live(h->identity))return FALSE;
+  memcpy(next.runtime.manifest_sha,h->manifest->sha256,32);
+  memcpy(next.runtime.signature_file_sha,h->signature->sha256,32);
+  next.runtime.files=h->inventory->count;next.runtime.payload_bytes=h->inventory->bytes;
+  /* Raw file digest only. Never equate to installer_intent.ledger_evidence. */
+  memcpy(next.ledger_sha,h->ledger->sha256,32);
   *out=next;return TRUE;
 }
-/* A single short observation on the existing serialized owner, no new
- * lock or reusable permit. Native monotonic deadline is local; do not
- * transfer a Python/Node monotonic timestamp as an absolute deadline. */
+static BOOL nx_installer_observer_fail(NX_INSTALLER_OBSERVER_HOLD *h){
+  if(h){
+    h->failed=TRUE;
+    if(h->owner){h->owner->observer_active=FALSE;h->owner->unknown=TRUE;}
+  }return FALSE;
+}
+/* Same local file hold used by the signed-owner wrapper and isolated LAB.
+ * No positive admission path calls this helper as authority. */
+static BOOL nx_installer_observer_hold_begin_files(NX_INSTALLER_OBSERVER_HOLD *h,
+    NX_WORKER_LAUNCH *s,NX_HELD_FILE *ledger,NX_SCM_IDENTITY *identity,NX_SCM_INVENTORY *inventory,
+    NX_HELD_FILE *manifest,NX_HELD_FILE *signature,DWORD remaining_ms){
+  if(!h||h->attached||h->failed||h->finished||!s||s->observer_active||
+     !ledger||!identity||!inventory||!manifest||!signature||!remaining_ms||remaining_ms>2500)
+    return nx_installer_observer_fail(h);
+  h->until=GetTickCount64()+remaining_ms;h->owner=s;h->identity=identity;h->inventory=inventory;
+  h->artifacts=s->installer;h->ledger=ledger;h->manifest=manifest;h->signature=signature;
+  h->ledger_handle=ledger->file;h->ledger_id=ledger->id;h->manifest_handle=manifest->file;h->manifest_id=manifest->id;
+  h->signature_handle=signature->file;h->signature_id=signature->id;
+  h->intent=s->installer_intent;h->binding=s->installer_binding;s->observer_active=TRUE;
+  if(!nx_installer_observer_local_measure(h,&h->baseline)||GetTickCount64()>=h->until)
+    return nx_installer_observer_fail(h);
+  h->attached=TRUE;return TRUE;
+}
+static BOOL nx_installer_observer_measurement_equal(const NX_INSTALLER_LOCAL_HELD_MEASUREMENT *a,
+    const NX_INSTALLER_LOCAL_HELD_MEASUREMENT *b){
+  return !memcmp(a->runtime.manifest_sha,b->runtime.manifest_sha,32)&&
+    !memcmp(a->runtime.signature_file_sha,b->runtime.signature_file_sha,32)&&
+    !memcmp(a->runtime.inventory_sha,b->runtime.inventory_sha,32)&&
+    a->runtime.files==b->runtime.files&&a->runtime.payload_bytes==b->runtime.payload_bytes&&
+    !memcmp(a->ledger_sha,b->ledger_sha,32)&&!memcmp(a->ledger_identity,b->ledger_identity,32)&&
+    !memcmp(a->held_artifacts,b->held_artifacts,32)&&!memcmp(a->release_set,b->release_set,32);
+}
+static BOOL nx_installer_observer_hold_stage_files(NX_INSTALLER_OBSERVER_HOLD *h,
+    NX_INSTALLER_OBSERVER_STAGE stage,NX_INSTALLER_LOCAL_HELD_MEASUREMENT *out){
+  if(out)SecureZeroMemory(out,sizeof(*out));
+  NX_INSTALLER_LOCAL_HELD_MEASUREMENT next={0};
+  if(!h||!out||!h->attached||h->failed||h->finished||h->next_stage>=NX_OBSERVER_STAGE_COUNT||
+     (DWORD)stage!=h->next_stage||GetTickCount64()>=h->until||
+     !nx_installer_observer_local_measure(h,&next)||GetTickCount64()>=h->until||
+     !nx_installer_observer_measurement_equal(&next,&h->baseline))return nx_installer_observer_fail(h);
+  h->next_stage++;*out=next;return TRUE;
+}
+/* Full production native prerequisite, not a release or execution permit.
+ * No alternate unsigned owner, callback or caller-controlled measurement. */
+static BOOL nx_installer_observer_runtime_live(NX_INSTALLER_OBSERVER_HOLD *h){
+  return h&&h->owner&&h->runtime_owner&&h->owner->scm_owner==h->runtime_owner&&
+    h->identity==h->runtime_owner->identity&&h->inventory==h->runtime_owner->inventory&&
+    h->manifest==h->runtime_owner->manifest&&h->signature==h->runtime_owner->signature&&
+    nx_scm_runtime_owner_live(h->runtime_owner);
+}
 static BOOL nx_installer_observer_hold_begin(NX_INSTALLER_OBSERVER_HOLD *h,
     NX_WORKER_LAUNCH *s,NX_HELD_FILE *ledger,DWORD remaining_ms){
-  if(!h||h->attached||h->failed||!remaining_ms||remaining_ms>2500)return FALSE;
-  h->until=GetTickCount64()+remaining_ms;
-  if(!nx_installer_observer_local_measure(s,ledger,&h->baseline)||GetTickCount64()>=h->until){
-    h->failed=TRUE;return FALSE;
-  }
-  h->owner=s;h->ledger=ledger;h->ledger_handle=ledger->file;h->ledger_id=ledger->id;
-  h->attached=TRUE;return TRUE;
+  if(!h||!s||!nx_scm_runtime_owner_live(s->scm_owner))return nx_installer_observer_fail(h);
+  NX_SCM_RUNTIME_OWNER *o=s->scm_owner;
+  if(!nx_installer_observer_hold_begin_files(h,s,ledger,o->identity,o->inventory,o->manifest,o->signature,remaining_ms))
+    return FALSE;
+  h->runtime_owner=o;
+  return nx_installer_observer_runtime_live(h)&&GetTickCount64()<h->until?TRUE:nx_installer_observer_fail(h);
 }
 static BOOL nx_installer_observer_hold_stage(NX_INSTALLER_OBSERVER_HOLD *h,
     NX_INSTALLER_OBSERVER_STAGE stage,NX_INSTALLER_LOCAL_HELD_MEASUREMENT *out){
   if(out)SecureZeroMemory(out,sizeof(*out));
   NX_INSTALLER_LOCAL_HELD_MEASUREMENT next={0};
-  if(!h||!out||!h->attached||h->failed||h->next_stage>=NX_OBSERVER_STAGE_COUNT||
-     (DWORD)stage!=h->next_stage||GetTickCount64()>=h->until||
-     !h->ledger||h->ledger->file!=h->ledger_handle||
-     !nx_r6_archive_same_id(&h->ledger->id,&h->ledger_id)||
-     !nx_installer_observer_local_measure(h->owner,h->ledger,&next)||
-     GetTickCount64()>=h->until||
-     memcmp(&next.runtime.manifest_sha,&h->baseline.runtime.manifest_sha,32)||
-     memcmp(next.runtime.signature_file_sha,h->baseline.runtime.signature_file_sha,32)||
-     memcmp(next.runtime.inventory_sha,h->baseline.runtime.inventory_sha,32)||
-     next.runtime.files!=h->baseline.runtime.files||next.runtime.payload_bytes!=h->baseline.runtime.payload_bytes||
-     memcmp(next.ledger_sha,h->baseline.ledger_sha,32)||memcmp(next.ledger_identity,h->baseline.ledger_identity,32)||
-     memcmp(next.held_artifacts,h->baseline.held_artifacts,32)||memcmp(next.release_set,h->baseline.release_set,32)){
-    if(h)h->failed=TRUE;return FALSE;
-  }
-  h->next_stage++;*out=next;return TRUE;
+  if(!out||!nx_installer_observer_runtime_live(h)||!nx_installer_observer_hold_stage_files(h,stage,&next)||
+     !nx_installer_observer_runtime_live(h)||GetTickCount64()>=h->until)return nx_installer_observer_fail(h);
+  *out=next;return TRUE;
 }
-/* The existing observer owner must withhold even read-only signed status
- * until the fifth post-outer-sign stage succeeds. No permit, signer, pipe,
- * or claim of socket delivery atomicity. This predicate does not attach a
- * production observer; external anchor/fence/peer authentication still applies. */
-static BOOL nx_installer_observer_hold_complete(NX_INSTALLER_OBSERVER_HOLD *h){
-  if(!h||!h->attached||h->failed||h->next_stage!=NX_OBSERVER_STAGE_COUNT||GetTickCount64()>=h->until){
-    if(h)h->failed=TRUE;
-    return FALSE;
-  }
-  h->attached=FALSE;return TRUE;
+/* Hold exit must occur only after AFTER_OUTER_SIGN. A local stage result
+ * cannot prove signing happened; the existing observer owns that sequence.
+ * Keep the owner active until final readback and explicit successful exit. */
+static BOOL nx_installer_observer_hold_finish_files(NX_INSTALLER_OBSERVER_HOLD *h){
+  NX_INSTALLER_LOCAL_HELD_MEASUREMENT next={0};
+  if(!h||h->failed||h->finished||!h->attached||h->next_stage!=NX_OBSERVER_STAGE_COUNT||
+     GetTickCount64()>=h->until||!nx_installer_observer_local_measure(h,&next)||
+     GetTickCount64()>=h->until||!nx_installer_observer_measurement_equal(&next,&h->baseline))
+    return nx_installer_observer_fail(h);
+  h->finished=TRUE;h->owner->observer_active=FALSE;return TRUE;
+}
+static BOOL nx_installer_observer_hold_finish(NX_INSTALLER_OBSERVER_HOLD *h){
+  if(!nx_installer_observer_runtime_live(h)||!nx_installer_observer_hold_finish_files(h)||
+     !nx_installer_observer_runtime_live(h)||GetTickCount64()>=h->until)return nx_installer_observer_fail(h);
+  return TRUE;
 }
 /* Only a fresh installer owner may attach rollback custody. Forward
  * archive and current ledger are held independently and cannot alias any
  * release artifact. This does not prove consent, signature or permanence. */
 static BOOL nx_worker_attach_rollback(NX_WORKER_LAUNCH *s,NX_HELD_FILE *ledger,NX_HELD_FILE *archive,
     const BYTE forward[32]){
-  if(!s||!s->installer||s->started||s->unknown||s->rollback_only||s->installer_intent.action>2||
+  if(!s||!s->installer||s->started||s->unknown||s->observer_active||s->rollback_only||s->installer_intent.action>2||
      !ledger||!archive||!forward||!nx_ordinary_nonzero(forward)||
      !nx_v6_recheck_file(ledger)||!nx_v6_recheck_file(archive)||
      nx_r6_archive_same_id(&ledger->id,&archive->id))return nx_worker_launch_fail(s);
@@ -269,7 +333,7 @@ static BOOL nx_worker_attach_rollback(NX_WORKER_LAUNCH *s,NX_HELD_FILE *ledger,N
  * The pinned independent signer and provider verify contents, not this flag. */
 static BOOL nx_worker_attach_rollback_settlement(NX_WORKER_LAUNCH *s,NX_HELD_FILE *terminal,
     const BYTE consumed[32],const BYTE session[32],NX_ORDINARY_OUTCOME outcome){
-  if(!s||!s->rollback_only||s->started||s->unknown||s->rollback_settlement||
+  if(!s||!s->rollback_only||s->started||s->unknown||s->observer_active||s->rollback_settlement||
      !terminal||!consumed||!session||!nx_ordinary_nonzero(consumed)||!nx_ordinary_nonzero(session)||
      !memcmp(consumed,s->forward_consumption,32)||
      (outcome!=NX_ORDINARY_APPLIED&&outcome!=NX_ORDINARY_NO_EFFECT)||
@@ -324,7 +388,7 @@ static BOOL nx_worker_await_ready(NX_WORKER_LAUNCH *s){
 /* Private fixed worker launch; both command builders are closed schemas.
  * Job containment is not evidence of permanent quiescence. */
 static BOOL nx_worker_start_fixed(NX_WORKER_LAUNCH *s,wchar_t *command){
-  if(!s||!s->signature_verified||s->started||!nx_worker_image_live(s))return nx_worker_launch_fail(s);
+  if(!s||!s->signature_verified||s->started||s->observer_active||!nx_worker_image_live(s))return nx_worker_launch_fail(s);
   PROCESS_INFORMATION pi={0};STARTUPINFOEXW si={0};SIZE_T bytes=0;BOOL attrs=FALSE,ok=FALSE;
   LPPROC_THREAD_ATTRIBUTE_LIST list=NULL;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
   wchar_t system[PATH_CAP],windows[PATH_CAP],env[PATH_CAP*3];
