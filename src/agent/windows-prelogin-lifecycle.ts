@@ -219,12 +219,25 @@ const TASK_READBACK_STAGES=new Set([
   'COM_DEFINITION_BEGIN','COM_DEFINITION_END','COM_XML_BEGIN','COM_XML_END',
   'COM_HISTORY_BEGIN','COM_HISTORY_END','SHELL_DONE',
 ]);
+type TaskStageTiming=Readonly<{stage:string;elapsedMs:number}>;
+type TaskShellDiagnostics=Readonly<{spawn:string;exit:string;signal:string;stderrBytes:number;
+  elapsedMs:number;stages:readonly TaskStageTiming[];stderrOther:'redacted'}>;
+const TASK_READBACK_DENIALS=new Set([
+  'PRELOGIN_AGENT_TASK_MARKER_MISMATCH','PRELOGIN_AGENT_V6_TASK_DEFINITION_ABSENT',
+  'PRELOGIN_AGENT_TASK_VISIBILITY_UNVERIFIED','PRELOGIN_AGENT_FOREIGN_PRINCIPAL',
+  'PRELOGIN_AGENT_FOREIGN_LOGON_TYPE','PRELOGIN_AGENT_FOREIGN_TRIGGER','PRELOGIN_AGENT_FOREIGN_ACTION',
+  'PRELOGIN_AGENT_TASK_STATE_UNKNOWN','PRELOGIN_AGENT_TASK_COM_IDENTITY_UNVERIFIED',
+  'PRELOGIN_AGENT_TASK_COM_PRINCIPAL_UNVERIFIED','PRELOGIN_AGENT_TASK_COM_TRIGGER_UNVERIFIED',
+  'PRELOGIN_AGENT_TASK_COM_ACTION_UNVERIFIED','PRELOGIN_AGENT_TASK_DEFINITION_UNVERIFIED',
+  'PRELOGIN_AGENT_TASK_HISTORY_UNVERIFIED',
+]);
 function taskStage(stage:string):string{
   if(!TASK_READBACK_STAGES.has(stage))throw Error('PRELOGIN_AGENT_DIAGNOSTIC_STAGE_INVALID');
-  return "[Console]::Error.WriteLine('NX_TASK_STAGE:"+stage+"')";
+  return "[Console]::Error.WriteLine(('NX_TASK_STAGE:"+stage+":{0}' -f $nxTaskClock.ElapsedMilliseconds))";
 }
-function taskShell(script:string):unknown{
-  const encoded=Buffer.from([taskStage('SHELL_ENTER'),script,taskStage('SHELL_DONE')].join('\n'),'utf16le').toString('base64');
+function taskShell(script:string,diagnostics?:TaskShellDiagnostics[]):unknown{
+  const started=process.hrtime.bigint();
+  const encoded=Buffer.from(["$nxTaskClock=[Diagnostics.Stopwatch]::StartNew()",taskStage('SHELL_ENTER'),script,taskStage('SHELL_DONE')].join('\n'),'utf16le').toString('base64');
   const result=spawnSync(POWERSHELL,['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',encoded],{
     cwd:SYSTEM32,windowsHide:true,shell:false,timeout:30_000,
     encoding:'utf8',maxBuffer:256*1024,stdio:['ignore','pipe','pipe'],
@@ -235,20 +248,29 @@ function taskShell(script:string):unknown{
       PSModulePath:'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules',
     },
   });
+  const stderr=result.stderr??'';
+  const stages=Object.freeze(stderr.split(/\r?\n/).flatMap(line=>{
+    const m=/^NX_TASK_STAGE:([A-Z_]+)(?::([0-9]{1,5}))?$/.exec(line);
+    return m&&TASK_READBACK_STAGES.has(m[1]!)&&m[2]!==undefined?
+      [Object.freeze({stage:m[1]!,elapsedMs:Number(m[2])})]:[];
+  }).slice(-64));
+  const rawCode=(result.error as NodeJS.ErrnoException|undefined)?.code;
+  const code=rawCode===undefined?'none':/^(ETIMEDOUT|ENOBUFS|ENOENT|EACCES|EPERM|EINVAL|EIO|UNKNOWN)$/.test(rawCode)?rawCode:'other';
+  const sig=result.signal===null?'none':/^(SIGTERM|SIGKILL|SIGINT|SIGBREAK)$/.test(result.signal)?result.signal:'other';
+  const status=Number.isSafeInteger(result.status)?String(result.status):'none';
+  const trace=Object.freeze({spawn:code,exit:status,signal:sig,stderrBytes:Buffer.byteLength(stderr),
+    elapsedMs:Number((process.hrtime.bigint()-started)/1000000n),stages,stderrOther:'redacted' as const});
   if(result.error||result.status!==0){
-    const stderr=result.stderr??'';
-    const stages=stderr.split(/\r?\n/).flatMap(line=>{
-      const m=/^NX_TASK_STAGE:([A-Z_]+)$/.exec(line);
-      return m&&TASK_READBACK_STAGES.has(m[1]!)?[m[1]!]:[];
-    }).slice(-24);
-    const rawCode=(result.error as NodeJS.ErrnoException|undefined)?.code;
-    const code=rawCode===undefined?'none':/^(ETIMEDOUT|ENOBUFS|ENOENT|EACCES|EPERM|EINVAL|EIO|UNKNOWN)$/.test(rawCode)?rawCode:'other';
-    const sig=result.signal===null?'none':/^(SIGTERM|SIGKILL|SIGINT|SIGBREAK)$/.test(result.signal)?result.signal:'other';
-    const status=Number.isSafeInteger(result.status)?String(result.status):'none';
+    const denial=stderr.split(/\r?\n/).flatMap(line=>{
+      const m=/^NX_TASK_DENIAL:([A-Z_]+)$/.exec(line);
+      return m&&TASK_READBACK_DENIALS.has(m[1]!)?[m[1]!]:[];
+    }).slice(-1)[0];
     throw new Error('PRELOGIN_AGENT_TASK_OPERATION_FAILED: spawn='+code+
-      '; exit='+status+'; signal='+sig+'; stderr_bytes='+Buffer.byteLength(stderr)+
-      '; stages='+stages.join('>')+'; stderr_other=redacted');
+      '; exit='+status+'; signal='+sig+'; stderr_bytes='+trace.stderrBytes+
+      '; elapsed_ms='+trace.elapsedMs+'; stages='+stages.map(v=>v.stage+'@'+v.elapsedMs).join('>')+
+      '; stderr_other=redacted'+(denial?'; denial='+denial:''));
   }
+  diagnostics?.push(trace);
   try{return JSON.parse(result.stdout.trim()) as unknown}
   catch{throw new Error('PRELOGIN_AGENT_TASK_RESULT_INVALID')}
 }
@@ -542,10 +564,7 @@ async function assertInertInstallStage(plan:SystemAgentPreloginPlan,original:Sta
 function ownedTaskScript(expected:string):string[]{
   return [
     "$name="+ps(TASK),"$expected="+ps(expected),
-    "function Read-OwnedPreloginTask {",
-    taskStage('CIM_OWNED_BEGIN'),
-    "  $t=Get-ScheduledTask -TaskPath '\\' -TaskName $name -ErrorAction Stop",
-    taskStage('CIM_OWNED_END'),
+    "function Assert-OwnedPreloginTask($t) {",
     "  if(@($t).Count -ne 1 -or ([string]$t.TaskPath) -cne '\\' -or ([string]$t.TaskName) -cne $name -or ([string]$t.Description) -cne $expected){throw 'PRELOGIN_AGENT_TASK_MARKER_MISMATCH'}",
     "  $principal=[string]$t.Principal.UserId",
     "  try{$principal=(New-Object System.Security.Principal.NTAccount($principal)).Translate([System.Security.Principal.SecurityIdentifier]).Value}catch{}",
@@ -556,8 +575,17 @@ function ownedTaskScript(expected:string):string[]{
     "  if(@('Ready','Running','Queued','Disabled') -cnotcontains ([string]$t.State)){throw 'PRELOGIN_AGENT_TASK_STATE_UNKNOWN'}",
     "  return $t",
     "}",
+    "function Read-OwnedPreloginTask {",
+    taskStage('CIM_OWNED_BEGIN'),
+    "  $t=Get-ScheduledTask -TaskPath '\\' -TaskName $name -ErrorAction Stop",
+    taskStage('CIM_OWNED_END'),
+    "  return (Assert-OwnedPreloginTask $t)",
+    "}",
     "function Read-PreloginRegistration {",
     "  $t=Read-OwnedPreloginTask",
+    "  return (Read-PreloginComRegistration)",
+    "}",
+    "function Read-PreloginComRegistration {",
     taskStage('COM_CREATE_BEGIN'),
     "  $service=New-Object -ComObject 'Schedule.Service' -ErrorAction Stop",
     taskStage('COM_CREATE_END'),taskStage('COM_CONNECT_BEGIN'),
@@ -609,18 +637,50 @@ export function reviewSystemAgentV6TaskDefinition(stageMarker:string,expectedSha
      !ATTEMPT_UUID.test(stageMarker.slice(MARKER_PREFIX.length))||
      typeof expectedSha256!=='string'||!/^[a-f0-9]{64}$/.test(expectedSha256)||expectedSha256==='0'.repeat(64))
     throw Error('PRELOGIN_AGENT_V6_TASK_DEFINITION_PIN_REQUIRED');
-  const before=queryTaskState(),marker=reviewPreloginContainmentTask(before,stageMarker);
+  // Only this task is relevant to a signed definition check. Keep the
+  // legacy broad status/mutation readback intact. A single bounded child
+  // reuses the existing CIM and COM identity checks and exact XML hash;
+  // neither a missing CIM row nor a changed marker becomes permission.
+  const diagnostics:TaskShellDiagnostics[]=[];
+  const raw=taskShell([
+    "$ErrorActionPreference='Stop'",...ownedTaskScript(stageMarker),PRELOGIN_AGENT_TASK_VISIBILITY_PS,
+    "try {",
+    taskStage('CIM_PRELOGIN_BEGIN'),
+    "  $t=Get-ScheduledTask -TaskPath '\\' -TaskName $name -ErrorAction SilentlyContinue",
+    taskStage('CIM_PRELOGIN_END'),
+    "  if($null -eq $t){if((Read-PreloginTaskVisibility) -ceq 'not-installed'){throw 'PRELOGIN_AGENT_V6_TASK_DEFINITION_ABSENT'};throw 'PRELOGIN_AGENT_TASK_VISIBILITY_UNVERIFIED'}",
+    "  $actual=[string]$t.Description;$prefix=$expected+"+ps(ATTEMPT_SEPARATOR),
+    "  if($actual -cne $expected -and (-not $actual.StartsWith($prefix,[StringComparison]::Ordinal) -or $actual.Substring($prefix.Length) -cnotmatch '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$')){throw 'PRELOGIN_AGENT_TASK_MARKER_MISMATCH'}",
+    "  $expected=$actual",
+    "  $first=Assert-OwnedPreloginTask $t",
+    "  $before=[pscustomobject]@{installed=$true;identityVerified=$true;state=[string]$first.State;description=[string]$first.Description}",
+    "  $r=Read-PreloginComRegistration",
+    "  $initial=Read-PreloginRegistrationReceipt $r",
+    "  $last=Read-OwnedPreloginTask",
+    "  $after=[pscustomobject]@{installed=$true;identityVerified=$true;state=[string]$last.State;description=[string]$last.Description}",
+    "  $final=Read-PreloginRegistrationReceipt (Read-PreloginComRegistration)",
+    "  [pscustomobject]@{before=$before;after=$after;initial=$initial;final=$final}|ConvertTo-Json -Depth 4 -Compress",
+    "}catch{",
+    "  $why=[string]$_.Exception.Message",
+    "  if(@("+[...TASK_READBACK_DENIALS].map(ps).join(',')+") -ccontains $why){[Console]::Error.WriteLine('NX_TASK_DENIAL:'+$why)}",
+    "  throw",
+    "}",
+  ].join('\n'),diagnostics) as {before:CleanupTaskObservation;after:CleanupTaskObservation;initial:unknown;final:unknown}|null;
+  if(!raw||!raw.before||!raw.after||
+     raw.before.installed!==true||raw.after.installed!==true||
+     raw.before.identityVerified!==true||raw.after.identityVerified!==true||
+     typeof raw.before.description!=='string'||typeof raw.after.description!=='string'||
+     typeof raw.before.state!=='string'||typeof raw.after.state!=='string')
+    throw Error('PRELOGIN_AGENT_TASK_READBACK_INVALID');
+  const marker=reviewPreloginContainmentTask(raw.before,stageMarker);
   if(marker===null)throw Error('PRELOGIN_AGENT_V6_TASK_DEFINITION_ABSENT');
-  const receipt=parseDisabledRegistrationReceipt(taskShell([
-    "$ErrorActionPreference='Stop'",...ownedTaskScript(marker),
-    "Read-PreloginRegistrationReceipt (Read-PreloginRegistration)|ConvertTo-Json -Compress",
-  ].join('\n')),marker);
-  const after=queryTaskState();
-  if(reviewPreloginContainmentTask(after,stageMarker)!==marker||before.state!==after.state||
+  const initial=parseDisabledRegistrationReceipt(raw.initial,marker),receipt=parseDisabledRegistrationReceipt(raw.final,marker);
+  if(reviewPreloginContainmentTask(raw.after,stageMarker)!==marker||raw.before.state!==raw.after.state||
+     initial.definitionSha256!==receipt.definitionSha256||initial.lastRunTimeTicks!==receipt.lastRunTimeTicks||
      receipt.definitionSha256!==expectedSha256)
     throw Error('PRELOGIN_AGENT_V6_TASK_DEFINITION_MISMATCH');
   return Object.freeze({status:'PRELOGIN_AGENT_V6_TASK_DEFINITION_MATCHED_STATUS_ONLY' as const,
-    ...receipt,taskState:after.state,taskDefinitionMatched:true as const,
+    ...receipt,taskState:raw.after.state,readbackDiagnostics:Object.freeze(diagnostics),taskDefinitionMatched:true as const,
     nativeCustodyVerified:false as const,activationAuthorized:false as const,releaseAuthorized:false as const});
 }
 

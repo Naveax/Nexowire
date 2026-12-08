@@ -25,6 +25,20 @@ test('actual disposable disabled Task Scheduler COM definition binds reviewed di
     assert.equal(result.nativeCustodyVerified,false);
     assert.equal(result.activationAuthorized,false);
     assert.equal(result.releaseAuthorized,false);
+    assert.equal(result.readbackDiagnostics.length,1);
+    const trace=result.readbackDiagnostics[0]!;
+    assert.equal(trace.spawn,'none');assert.equal(trace.exit,'0');assert.equal(trace.signal,'none');
+    assert.equal(trace.stderrOther,'redacted');
+    assert.ok(trace.elapsedMs>0&&trace.elapsedMs<=31000);
+    const stages=trace.stages.map(v=>v.stage);
+    for(const name of ['SHELL_ENTER','CIM_PRELOGIN_BEGIN','CIM_PRELOGIN_END','CIM_OWNED_BEGIN','CIM_OWNED_END',
+      'COM_CREATE_BEGIN','COM_CONNECT_END','COM_LOOKUP_END','COM_DEFINITION_END','COM_XML_END','COM_HISTORY_END','SHELL_DONE'])
+      assert.ok(stages.includes(name),name);
+    assert.ok(!stages.includes('CIM_HUB_BEGIN')&&!stages.includes('CIM_OWNER_BEGIN'));
+    assert.equal(stages.filter(v=>v==='COM_XML_END').length,2);
+    assert.equal(stages.filter(v=>v==='COM_HISTORY_END').length,2);
+    for(let i=1;i<trace.stages.length;i++)assert.ok(trace.stages[i]!.elapsedMs>=trace.stages[i-1]!.elapsedMs);
+    t.diagnostic('AI05_TASK_READBACK_TRACE '+JSON.stringify(trace));
     const wrong=(expected[0]==='a'?'b':'a')+expected.slice(1);
     assert.throws(()=>reviewSystemAgentV6TaskDefinition(marker,wrong),/TASK_DEFINITION_MISMATCH/);
     assert.throws(()=>reviewSystemAgentV6TaskDefinition('Nexowire controlled prelogin agent v1 '+randomUUID(),expected),/MARKER_MISMATCH/);
