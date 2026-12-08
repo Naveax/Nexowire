@@ -2,7 +2,7 @@
 No previous suite or residual replay test runs. Reuse existing pinned base
 extraction and byte checks from old exact joint scope; new server is not old.
 """
-import hashlib,os,pathlib,subprocess,sys,shutil,tempfile
+import hashlib,os,pathlib,re,subprocess,sys,shutil,tempfile
 root=pathlib.Path(sys.argv[1]).resolve();owner=pathlib.Path(sys.argv[2]).resolve()
 consumer=pathlib.Path(sys.argv[3]).resolve()
 fixtures=root/'test/ai02/fixtures'
@@ -15,7 +15,19 @@ for path,pin in [('src/security/recovery-provider-runtime-admission.ts','9e7c69f
 with tempfile.TemporaryDirectory(prefix='nx-deadline-exact-') as d:
     work=pathlib.Path(d);base=work/'r9';base.mkdir();overlay=work/'wire';overlay.mkdir();latest=work/'deadline';latest.mkdir()
     subprocess.run([sys.executable,str(owner/'test/ai01/r9-rollback-exact-provider.py'),str(consumer),str(base)],check=True)
-    pins=dict((name,digest) for digest,name in (wire/'BASE-R9-PYTHON-SHA256.txt').read_text().splitlines())
+    # Read the exact previously accepted manifest from the pinned consumer
+    # Git object, not a runner workspace text projection.
+    pin_path='test/ai02/fixtures/ai03-writer-evidence-exact/BASE-R9-PYTHON-SHA256.txt'
+    assert git('rev-parse','HEAD:'+pin_path)=='74e9b8f4df2be5964b09fc62af6bf95fb11f73c6'
+    raw=subprocess.check_output(['git','-C',str(consumer),'cat-file','blob','74e9b8f4df2be5964b09fc62af6bf95fb11f73c6'])
+    pins={}
+    for line in raw.splitlines():
+        m=re.fullmatch(rb'([0-9a-f]{64})\s+([a-z0-9_]+\.py)',line.strip())
+        assert m,repr(line)
+        digest,name=(x.decode('ascii') for x in m.groups())
+        assert name not in pins,name
+        pins[name]=digest
+    assert len(pins)==38
     existing=list(base.glob('*.py'))
     for f in existing:assert f.name in pins and sha(f)==pins[f.name],f.name
     print(f'NX_BASE_R9_EXTRACTED_PYTHON_ZIP_MATCH {len(existing)}/{len(existing)} PASS',flush=True)
