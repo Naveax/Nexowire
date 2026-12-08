@@ -36,9 +36,9 @@ jobs:
           if((git -C $repo rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_MISMATCH'}
           $pins=@{
             'native/windows-protected-supervisor-service-custody.h'='99cfa0c44e957bbbe4ebb4cdb176f1e44c31bdf8'
-            'test/fixtures/windows-protected-supervisor-scm-custody-lab.c'='035328ceb5be567550f7ed9b44aed6673c144350'
-            'test/ai01/protected-supervisor-scm-custody.py'='37a3887aa9b48176877660d2f20b2b51900973fa'
-            'native/windows-protected-supervisor-worker-launch.h'='426a3960c0957ad71630057bf114cb5daccc8b09'
+            'test/fixtures/windows-protected-supervisor-scm-custody-lab.c'='8af18f5af98dfb7f2f79d25677ac1925a45b9b12'
+            'test/ai01/protected-supervisor-scm-custody.py'='ebb09eefdaa259a99301aaaf95b016bd0ae7ce27'
+            'native/windows-protected-supervisor-worker-launch.h'='dafcfdd4967f7b1cb232b80bebb9c3be5bca36e0'
             'native/windows-protected-supervisor-worker.c'='ffcbf9d3abe509c27dd61b7d42e2c8cf16249f9b'
             'native/windows-recovery-precise-clock-load-custody.h'='907dd155901d9edb63891714d17d1df8a410a8ab'
             'native/windows-native-installer.c'='198dec88934eb265f1827ae7d49c46b4e27f3e43'

@@ -152,7 +152,8 @@ static BOOL nx_worker_attach_installer(NX_WORKER_LAUNCH *s,
  * peer/session and permanent fence authentication remain mandatory. */
 typedef enum NX_INSTALLER_OBSERVER_STAGE {
   NX_OBSERVER_BEFORE_MEASUREMENT=0,NX_OBSERVER_AFTER_MEASUREMENT,
-  NX_OBSERVER_BEFORE_SIGN,NX_OBSERVER_AFTER_SIGN,NX_OBSERVER_STAGE_COUNT
+  NX_OBSERVER_BEFORE_SIGN,NX_OBSERVER_AFTER_SIGN,NX_OBSERVER_AFTER_OUTER_SIGN,
+  NX_OBSERVER_STAGE_COUNT
 } NX_INSTALLER_OBSERVER_STAGE;
 typedef struct NX_INSTALLER_LOCAL_HELD_MEASUREMENT {
   NX_SCM_RUNTIME_MEASUREMENT runtime;
@@ -230,6 +231,17 @@ static BOOL nx_installer_observer_hold_stage(NX_INSTALLER_OBSERVER_HOLD *h,
     if(h)h->failed=TRUE;return FALSE;
   }
   h->next_stage++;*out=next;return TRUE;
+}
+/* The existing observer owner must withhold even read-only signed status
+ * until the fifth post-outer-sign stage succeeds. No permit, signer, pipe,
+ * or claim of socket delivery atomicity. This predicate does not attach a
+ * production observer; external anchor/fence/peer authentication still applies. */
+static BOOL nx_installer_observer_hold_complete(NX_INSTALLER_OBSERVER_HOLD *h){
+  if(!h||!h->attached||h->failed||h->next_stage!=NX_OBSERVER_STAGE_COUNT||GetTickCount64()>=h->until){
+    if(h)h->failed=TRUE;
+    return FALSE;
+  }
+  h->attached=FALSE;return TRUE;
 }
 /* Only a fresh installer owner may attach rollback custody. Forward
  * archive and current ledger are held independently and cannot alias any

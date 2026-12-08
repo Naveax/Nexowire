@@ -97,7 +97,15 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   if(nx_installer_observer_hold_begin(&hold,&owner,&ledger,2500)||!hold.failed||
      nx_installer_observer_hold_stage(&hold,NX_OBSERVER_BEFORE_MEASUREMENT,&local)||
      nx_ordinary_nonzero(local.ledger_sha))goto done;
-  out="NX_SCM_CUSTODY measurement_late_file_late_subdirectory_sticky_and_unprovisioned_observer_denial PASS";
+  out="OBSERVER_FIVE_STAGE_CONTRACT_DENIED";
+  if(NX_OBSERVER_STAGE_COUNT!=5||NX_OBSERVER_AFTER_OUTER_SIGN!=4)goto done;
+  NX_INSTALLER_OBSERVER_HOLD premature={0};
+  premature.attached=TRUE;premature.until=GetTickCount64()+1000;
+  premature.next_stage=NX_OBSERVER_AFTER_OUTER_SIGN;
+  if(nx_installer_observer_hold_complete(&premature)||!premature.failed)goto done;
+  if(nx_installer_observer_hold_stage(&hold,NX_OBSERVER_AFTER_OUTER_SIGN,&local)||
+     nx_installer_observer_hold_complete(&hold)||nx_ordinary_nonzero(local.ledger_sha))goto done;
+  out="NX_SCM_CUSTODY measurement_namespace_five_stage_premature_completion_and_unprovisioned_denial PASS";
 done:
   nx_scm_inventory_close(&third);nx_scm_inventory_close(&second);nx_scm_inventory_close(&inventory);nx_scm_identity_close(&identity);
   RemoveDirectoryW(late);DeleteFileW(extra);lab_write(result,out);

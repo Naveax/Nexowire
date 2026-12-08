@@ -40,7 +40,7 @@ def main():
                     raise RuntimeError(('LAB_RESULT_READBACK_TIMEOUT',start.stdout,start.stderr,q.stdout))
                 time.sleep(.05)
             out=result.read_text(encoding='ascii');print(out,flush=True)
-            assert out=='NX_SCM_CUSTODY measurement_late_file_late_subdirectory_sticky_and_unprovisioned_observer_denial PASS'
+            assert out=='NX_SCM_CUSTODY measurement_namespace_five_stage_premature_completion_and_unprovisioned_denial PASS'
         finally:
             if created:
                 run(SC,'stop',SERVICE,check=False)
