@@ -586,6 +586,9 @@ function ownedTaskScript(expected:string):string[]{
     "  return (Read-PreloginComRegistration)",
     "}",
     "function Read-PreloginComRegistration {",
+    "  return (Assert-OwnedPreloginComRegistration (Read-PreloginComTask))",
+    "}",
+    "function Read-PreloginComTask {",
     taskStage('COM_CREATE_BEGIN'),
     "  $service=New-Object -ComObject 'Schedule.Service' -ErrorAction Stop",
     taskStage('COM_CREATE_END'),taskStage('COM_CONNECT_BEGIN'),
@@ -593,8 +596,13 @@ function ownedTaskScript(expected:string):string[]{
     taskStage('COM_CONNECT_END'),taskStage('COM_FOLDER_BEGIN'),
     "  $folder=$service.GetFolder('\\')",
     taskStage('COM_FOLDER_END'),taskStage('COM_LOOKUP_BEGIN'),
-    "  $r=$folder.GetTask($name)",
-    taskStage('COM_LOOKUP_END'),taskStage('COM_DEFINITION_BEGIN'),
+    "  try{$r=$folder.GetTask($name)}catch{$e=$_.Exception;while($null -ne $e.InnerException){$e=$e.InnerException};if([int]$e.HResult -eq -2147024894){throw 'PRELOGIN_AGENT_V6_TASK_DEFINITION_ABSENT'};throw}",
+    taskStage('COM_LOOKUP_END'),
+    "  if($null -eq $r -or ([string]$r.Path) -cne ('\\'+$name) -or ([string]$r.Name) -cne $name){throw 'PRELOGIN_AGENT_TASK_COM_IDENTITY_UNVERIFIED'}",
+    "  return $r",
+    "}",
+    "function Assert-OwnedPreloginComRegistration($r) {",
+    taskStage('COM_DEFINITION_BEGIN'),
     "  if($null -eq $r -or ([string]$r.Path) -cne ('\\'+$name) -or ([string]$r.Definition.RegistrationInfo.Description) -cne $expected){throw 'PRELOGIN_AGENT_TASK_COM_IDENTITY_UNVERIFIED'}",
     "  $d=$r.Definition",
     "  $principal=[string]$d.Principal.UserId",
@@ -604,6 +612,11 @@ function ownedTaskScript(expected:string):string[]{
     "  if([int]($d.Actions.Count) -ne 1 -or [int]($d.Actions.Item(1).Type) -ne 0 -or ([string]$d.Actions.Item(1).Path) -ine "+ps(POWERSHELL)+" -or ([string]$d.Actions.Item(1).Arguments) -cne "+ps(LAUNCH_ARGS)+"){throw 'PRELOGIN_AGENT_TASK_COM_ACTION_UNVERIFIED'}",
     taskStage('COM_DEFINITION_END'),
     "  return $r",
+    "}",
+    "function Read-PreloginComObservation($r) {",
+    "  $state=switch([int]$r.State){1{'Disabled'};2{'Queued'};3{'Ready'};4{'Running'};default{throw 'PRELOGIN_AGENT_TASK_STATE_UNKNOWN'}}",
+    "  if($r.Enabled -isnot [bool] -or ($state -ceq 'Disabled') -ne (-not $r.Enabled)){throw 'PRELOGIN_AGENT_TASK_STATE_UNKNOWN'}",
+    "  [pscustomobject]@{installed=$true;identityVerified=$true;state=$state;description=[string]$r.Definition.RegistrationInfo.Description}",
     "}",
     "function Read-PreloginRegistrationReceipt($r) {",
     taskStage('COM_XML_BEGIN'),
@@ -637,28 +650,26 @@ export function reviewSystemAgentV6TaskDefinition(stageMarker:string,expectedSha
      !ATTEMPT_UUID.test(stageMarker.slice(MARKER_PREFIX.length))||
      typeof expectedSha256!=='string'||!/^[a-f0-9]{64}$/.test(expectedSha256)||expectedSha256==='0'.repeat(64))
     throw Error('PRELOGIN_AGENT_V6_TASK_DEFINITION_PIN_REQUIRED');
-  // Only this task is relevant to a signed definition check. Keep the
-  // legacy broad status/mutation readback intact. A single bounded child
-  // reuses the existing CIM and COM identity checks and exact XML hash;
-  // neither a missing CIM row nor a changed marker becomes permission.
+  // Signed readback has no need for CIM enumeration or other tasks.
+  // Get-ScheduledTask blocked at CIM_PRELOGIN_BEGIN on hosted Windows.
+  // Use the existing direct Scheduler COM identity checks twice instead:
+  // exact root path/name, marker, principal, trigger, action, XML and history.
+  // This is not a timeout fallback or a mutation grant; the general legacy
+  // status and containment paths retain their existing CIM + COM checks.
   const diagnostics:TaskShellDiagnostics[]=[];
   const raw=taskShell([
-    "$ErrorActionPreference='Stop'",...ownedTaskScript(stageMarker),PRELOGIN_AGENT_TASK_VISIBILITY_PS,
+    "$ErrorActionPreference='Stop'",...ownedTaskScript(stageMarker),
     "try {",
-    taskStage('CIM_PRELOGIN_BEGIN'),
-    "  $t=Get-ScheduledTask -TaskPath '\\' -TaskName $name -ErrorAction SilentlyContinue",
-    taskStage('CIM_PRELOGIN_END'),
-    "  if($null -eq $t){if((Read-PreloginTaskVisibility) -ceq 'not-installed'){throw 'PRELOGIN_AGENT_V6_TASK_DEFINITION_ABSENT'};throw 'PRELOGIN_AGENT_TASK_VISIBILITY_UNVERIFIED'}",
-    "  $actual=[string]$t.Description;$prefix=$expected+"+ps(ATTEMPT_SEPARATOR),
+    "  $r=Read-PreloginComTask",
+    "  $actual=[string]$r.Definition.RegistrationInfo.Description;$prefix=$expected+"+ps(ATTEMPT_SEPARATOR),
     "  if($actual -cne $expected -and (-not $actual.StartsWith($prefix,[StringComparison]::Ordinal) -or $actual.Substring($prefix.Length) -cnotmatch '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$')){throw 'PRELOGIN_AGENT_TASK_MARKER_MISMATCH'}",
     "  $expected=$actual",
-    "  $first=Assert-OwnedPreloginTask $t",
-    "  $before=[pscustomobject]@{installed=$true;identityVerified=$true;state=[string]$first.State;description=[string]$first.Description}",
-    "  $r=Read-PreloginComRegistration",
-    "  $initial=Read-PreloginRegistrationReceipt $r",
-    "  $last=Read-OwnedPreloginTask",
-    "  $after=[pscustomobject]@{installed=$true;identityVerified=$true;state=[string]$last.State;description=[string]$last.Description}",
-    "  $final=Read-PreloginRegistrationReceipt (Read-PreloginComRegistration)",
+    "  $first=Assert-OwnedPreloginComRegistration $r",
+    "  $before=Read-PreloginComObservation $first",
+    "  $initial=Read-PreloginRegistrationReceipt $first",
+    "  $last=Read-PreloginComRegistration",
+    "  $after=Read-PreloginComObservation $last",
+    "  $final=Read-PreloginRegistrationReceipt $last",
     "  [pscustomobject]@{before=$before;after=$after;initial=$initial;final=$final}|ConvertTo-Json -Depth 4 -Compress",
     "}catch{",
     "  $why=[string]$_.Exception.Message",

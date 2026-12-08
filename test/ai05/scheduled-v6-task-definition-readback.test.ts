@@ -31,10 +31,11 @@ test('actual disposable disabled Task Scheduler COM definition binds reviewed di
     assert.equal(trace.stderrOther,'redacted');
     assert.ok(trace.elapsedMs>0&&trace.elapsedMs<=31000);
     const stages=trace.stages.map(v=>v.stage);
-    for(const name of ['SHELL_ENTER','CIM_PRELOGIN_BEGIN','CIM_PRELOGIN_END','CIM_OWNED_BEGIN','CIM_OWNED_END',
-      'COM_CREATE_BEGIN','COM_CONNECT_END','COM_LOOKUP_END','COM_DEFINITION_END','COM_XML_END','COM_HISTORY_END','SHELL_DONE'])
+    for(const name of ['SHELL_ENTER','COM_CREATE_BEGIN','COM_CONNECT_END','COM_LOOKUP_END','COM_DEFINITION_END','COM_XML_END','COM_HISTORY_END','SHELL_DONE'])
       assert.ok(stages.includes(name),name);
-    assert.ok(!stages.includes('CIM_HUB_BEGIN')&&!stages.includes('CIM_OWNER_BEGIN'));
+    assert.ok(stages.every(v=>!v.startsWith('CIM_')));
+    assert.equal(stages.filter(v=>v==='COM_LOOKUP_END').length,2);
+    assert.equal(stages.filter(v=>v==='COM_DEFINITION_END').length,2);
     assert.equal(stages.filter(v=>v==='COM_XML_END').length,2);
     assert.equal(stages.filter(v=>v==='COM_HISTORY_END').length,2);
     for(let i=1;i<trace.stages.length;i++)assert.ok(trace.stages[i]!.elapsedMs>=trace.stages[i-1]!.elapsedMs);
