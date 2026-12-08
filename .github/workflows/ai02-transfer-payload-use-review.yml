@@ -1,0 +1,45 @@
+name: AI02 latest Transfer immutable payload use review (Linux only)
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - '.github/workflows/ai02-transfer-payload-use-review.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-transfer-payload-use-review-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  payload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact source join, no native Transfer acceptance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD:src/security/recovery-provider-runtime-admission.ts)" = f9ae948336ba49916e166f3c44ebf9a943538b23
+          test "$(git rev-parse HEAD:src/security/transfer-operation-intent.ts)" = de933a2910cda0f66ec11a03a30a98700536b5ee
+          test "$(git rev-parse HEAD:src/security/transfer-custody-evidence.ts)" = b5b635578652fe2ec76cb582974d1e87a1636f0e
+          test "$(git rev-parse HEAD:src/agent/native-transfer-io.ts)" = e4a73df499a2a59e85408cd4e2e03c2acc58539b
+          test "$(git rev-parse HEAD:src/mcp/durable-large-transfer.ts)" = 887840030626e812aec2f540e2ab35e5a1ae90c3
+          test "$(git rev-parse HEAD:src/agent/native-transfer-publisher.ts)" = 78356fc96902ada0587298ca13e3eae7f6d1c6b5
+          test "$(git rev-parse HEAD:src/security/protected-transfer-authority.ts)" = e29326753647380b0e619ca45d7d3c0ae7423731
+          test "$(git rev-parse HEAD:src/security/postgres-protected-transfer-authority.ts)" = 5afae558de545593b85a26069676e4c3b19a9ab9
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Actual original PG claim and publisher payload seam only
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          node --import tsx --test test/ai02/transfer-payload-use-review.test.mjs | tee "$RUNNER_TEMP/nx02-payload.tap"
+          grep -Fx '# pass 1' "$RUNNER_TEMP/nx02-payload.tap"
+          grep -Fx '# NX02_TARGET_PAYLOAD_RANGE_HOLD PASS' "$RUNNER_TEMP/nx02-payload.tap"
+          grep -Fx '# NX02_TARGET_PAYLOAD_EMPTY_HOLD PASS' "$RUNNER_TEMP/nx02-payload.tap"
