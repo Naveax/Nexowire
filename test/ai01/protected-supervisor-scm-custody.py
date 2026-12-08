@@ -20,13 +20,14 @@ def main():
         root=Path(tmp);exe=root/'nx-scm-lab.exe';shutil.copyfile(sys.argv[1],exe)
         payload=root/'payload';payload.mkdir();sub=payload/'sub';sub.mkdir()
         (payload/'alpha.bin').write_bytes(b'alpha');(sub/'beta.bin').write_bytes(b'beta')
-        observer=len(sys.argv)==3 and sys.argv[2]=='observer-only'
+        observer=len(sys.argv)==3 and sys.argv[2] in ('observer-only','ledger-view-only')
+        ledger_view=observer and sys.argv[2]=='ledger-view-only'
         if observer:
-            (root/'observer-only').write_bytes(b'local fixture only')
+            (root/('ledger-view-only' if ledger_view else 'observer-only')).write_bytes(b'local fixture only')
             for n in range(16):(root/f'obs{n:02}.bin').write_bytes(f'observer-fixture-{n}'.encode('ascii'))
         for d in (root,payload,sub):acl(d,True)
         if observer:
-            for f in [root/'observer-only',*(root.glob('obs*.bin'))]:acl(f)
+            for f in [root/('ledger-view-only' if ledger_view else 'observer-only'),*(root.glob('obs*.bin'))]:acl(f)
         for f in (exe,payload/'alpha.bin',sub/'beta.bin'):acl(f)
         created=False
         try:
@@ -36,8 +37,8 @@ def main():
             run(SC,'sdset',SERVICE,'D:(A;;GA;;;SY)(A;;GA;;;BA)')
             start=run(SC,'start',SERVICE,check=False)
             result=root/'result.txt';end=time.monotonic()+15
-            # Preserve the accepted AI05 STOPPED-before-read barrier. The
-            # native fixture publishes using an exclusive result HANDLE.
+            # Keep the accepted AI05 STOPPED-before-read barrier; native
+            # fixture publishes through an exclusive result HANDLE.
             while True:
                 q=run(SC,'query',SERVICE)
                 if 'STOPPED' in q.stdout:break
@@ -46,6 +47,7 @@ def main():
                 time.sleep(.05)
             out=result.read_text(encoding='ascii');print(out,flush=True)
             expected=('NX_SCM_CUSTODY observer_five_stage_local_hold_distinct_raw_codec_and_early_exit_denial PASS' if observer else 'NX_SCM_CUSTODY measurement_late_file_late_subdirectory_sticky_and_unprovisioned_observer_denial PASS')
+            if ledger_view:expected='NX_SCM_CUSTODY ledger_crt_duplicate_raw_identity_substitution_and_owner_lifetime PASS'
             assert out==expected
         finally:
             if created:
