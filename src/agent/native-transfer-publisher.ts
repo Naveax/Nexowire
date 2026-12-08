@@ -9,7 +9,7 @@ import type {LargeTransferBinding,LargeTransferLease,LargeTransferIntent,LargeTr
 // exclusive protection of the two canonical paths from other mutations for
 // the entire callback. Local locks, an ACK, or Hub checks cannot implement it.
 export interface NativeTransferAdmission {
-  admit(binding:Readonly<LargeTransferBinding>,lease:Readonly<LargeTransferLease>,intent:Readonly<LargeTransferIntent>,effect:()=>Promise<void>):Promise<void>;
+  admit(binding:Readonly<LargeTransferBinding>,lease:Readonly<LargeTransferLease>,intent:Readonly<LargeTransferIntent>,effect:()=>Promise<void>,contentBase64?:string):Promise<void>;
   resolveProtectedPaths(binding:Readonly<LargeTransferBinding>):Promise<{stage:string;target:string}>;
   // OS-specific durable namespace flush (including Windows); no best-effort fallback.
   flushDirectory(directory:string):Promise<void>;
@@ -37,7 +37,7 @@ export class NativeTransferPublisher {
   private validate(b:Readonly<LargeTransferBinding>,l:Readonly<LargeTransferLease>,p:Readonly<LargeTransferIntent>,kind:'write'|'publish'){
     if(!b||!l||!p||b.targetDeviceId!==this.deviceId||b.sourceDeviceId===b.targetDeviceId||!uuid.test(b.id)||!uuid.test(p.requestId)||!safe(b.size)||b.size>nativeHashPolicy()||!hex.test(b.sha256)||!safe(l.epoch)||l.epoch<1||typeof l.token!=='string'||l.token.length<32||l.token.length>256||p.epoch!==l.epoch||p.kind!==kind||p.dispatched!==true||!safe(p.offset)||p.offset>b.size||!safe(p.length)||p.length>65536||p.length>b.size-p.offset||!hex.test(p.sha256)||b.stagePath!==b.targetPath+'.nexowire-upload-'+b.id+'.part')deny('NATIVE_TRANSFER_INTENT_INVALID');
   }
-  private async execute<T>(b:Readonly<LargeTransferBinding>,l:Readonly<LargeTransferLease>,p:Readonly<LargeTransferIntent>,effect:(stage:string,target:string)=>Promise<T>):Promise<T>{
+  private async execute<T>(b:Readonly<LargeTransferBinding>,l:Readonly<LargeTransferLease>,p:Readonly<LargeTransferIntent>,effect:(stage:string,target:string)=>Promise<T>,contentBase64?:string):Promise<T>{
     let active=true,called=false,done=false,result!:T;
     try{
       await this.admission.admit(b,l,p,async()=>{
@@ -45,7 +45,7 @@ export class NativeTransferPublisher {
         const paths=await this.admission.resolveProtectedPaths(b);
         if(!active||!path.isAbsolute(paths.stage)||!path.isAbsolute(paths.target)||paths.stage!==path.resolve(b.stagePath)||paths.target!==path.resolve(b.targetPath)||path.dirname(paths.stage)!==path.dirname(paths.target)||paths.stage===paths.target)deny('NATIVE_TRANSFER_PATH_DENIED');
         result=await effect(paths.stage,paths.target);done=true;
-      });
+      },contentBase64);
       if(!called||!done)deny('NATIVE_TRANSFER_EFFECT_UNCONFIRMED');
       return result;
     }finally{active=false;}
@@ -84,7 +84,7 @@ export class NativeTransferPublisher {
            start.nlink!==1n||after.nlink!==1n||current.nlink!==1n)deny('NATIVE_TRANSFER_STAGE_CHANGED');
       }finally{await fd.close();}
       return {requestId:p.requestId,epoch:p.epoch,offset:p.offset,length:p.length,sha256:p.sha256};
-    });
+    },base64);
   }
   async publishFenced(binding:Readonly<LargeTransferBinding>,lease:Readonly<LargeTransferLease>,intent:Readonly<LargeTransferIntent>):Promise<LargeTransferFinalReceipt>{
     const b=Object.freeze({...binding}),l=Object.freeze({...lease}),p=Object.freeze({...intent});

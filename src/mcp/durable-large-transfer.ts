@@ -73,8 +73,32 @@ function valid(job:Job,id:string,revision:number){
     (!['VERIFIED','COMPLETE','PUBLISHING'].includes(job.state)||(job.offset===b.size&&job.stageCreated))&&
     (job.state!=='VERIFIED'||!p)&&(job.state!=='COMPLETE'||(p?.kind==='publish'&&p.dispatched&&typeof job.commitId==='string'&&job.commitId.length>=32));
 }
-function receiptMatches(job:Job,receipt:LargeTransferFinalReceipt){const p=job.intent,b=job.binding;return !!p&&p.kind==='publish'&&p.dispatched&&receipt.jobId===b.id&&receipt.requestId===p.requestId&&receipt.epoch===p.epoch&&receipt.targetDeviceId===b.targetDeviceId&&receipt.targetPath===b.targetPath&&receipt.size===b.size&&receipt.sha256===b.sha256&&typeof receipt.proof==='string'&&receipt.proof.length>=32;}
-function commitMatches(job:Job,commit:LargeTransferCommit){const p=job.intent;return !!p&&p.kind==='publish'&&p.dispatched&&commit.jobId===job.binding.id&&commit.requestId===p.requestId&&commit.epoch===p.epoch&&commit.sha256===job.binding.sha256&&typeof commit.commitId==='string'&&commit.commitId.length>=32&&commit.commitId.length<=256;}
+// Copy only original scalar data fields at the provider return boundary.
+// Never execute getters, retain provider object identity or spread arbitrary
+// extra fields. A snapshot is not signature verification or authority.
+function publicationData(raw:unknown,keys:readonly string[],code:string):Record<string,unknown>{
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))return deny(code);
+  const copy:Record<string,unknown>=Object.create(null);
+  for(const key of keys){
+    const d=Object.getOwnPropertyDescriptor(raw,key);
+    if(!d||!Object.hasOwn(d,'value'))return deny(code);
+    copy[key]=d.value;
+  }
+  return copy;
+}
+function snapshotReceipt(raw:unknown):Readonly<LargeTransferFinalReceipt>{
+  const code='TRANSFER_FINAL_RECEIPT_INVALID',r=publicationData(raw,['jobId','requestId','epoch','targetDeviceId','targetPath','size','sha256','proof'],code);
+  if(typeof r.jobId!=='string'||typeof r.requestId!=='string'||typeof r.epoch!=='number'||!safe(r.epoch)||typeof r.targetDeviceId!=='string'||
+     typeof r.targetPath!=='string'||typeof r.size!=='number'||!safe(r.size)||typeof r.sha256!=='string'||typeof r.proof!=='string')return deny(code);
+  return Object.freeze({jobId:r.jobId,requestId:r.requestId,epoch:r.epoch,targetDeviceId:r.targetDeviceId,targetPath:r.targetPath,size:r.size,sha256:r.sha256,proof:r.proof});
+}
+function snapshotCommit(raw:unknown):Readonly<LargeTransferCommit>{
+  const code='TRANSFER_EXTERNAL_COMMIT_INVALID',c=publicationData(raw,['jobId','requestId','epoch','sha256','commitId'],code);
+  if(typeof c.jobId!=='string'||typeof c.requestId!=='string'||typeof c.epoch!=='number'||!safe(c.epoch)||typeof c.sha256!=='string'||typeof c.commitId!=='string')return deny(code);
+  return Object.freeze({jobId:c.jobId,requestId:c.requestId,epoch:c.epoch,sha256:c.sha256,commitId:c.commitId});
+}
+function receiptMatches(job:Job,receipt:Readonly<LargeTransferFinalReceipt>){const p=job.intent,b=job.binding;return !!p&&p.kind==='publish'&&p.dispatched&&receipt.jobId===b.id&&receipt.requestId===p.requestId&&receipt.epoch===p.epoch&&receipt.targetDeviceId===b.targetDeviceId&&receipt.targetPath===b.targetPath&&receipt.size===b.size&&receipt.sha256===b.sha256&&typeof receipt.proof==='string'&&receipt.proof.length>=32;}
+function commitMatches(job:Job,commit:Readonly<LargeTransferCommit>){const p=job.intent;return !!p&&p.kind==='publish'&&p.dispatched&&commit.jobId===job.binding.id&&commit.requestId===p.requestId&&commit.epoch===p.epoch&&commit.sha256===job.binding.sha256&&typeof commit.commitId==='string'&&commit.commitId.length>=32&&commit.commitId.length<=256;}
 function view(j:Job){return {id:j.binding.id,state:j.state,bytesTotal:j.binding.size,bytesConfirmed:j.offset,sha256:j.binding.sha256,revision:j.revision};}
 
 export class DurableLargeTransfer {
@@ -179,46 +203,54 @@ export class DurableLargeTransfer {
     }catch{return this.uncertain(reserved);}
   }
   private async publish(j:Job){
-    const b=j.binding;
+    // Keep publication binding/lease/intent stable across provider awaits.
+    const b=Object.freeze({...j.binding}),l=Object.freeze({...j.lease});
+    j={...j,binding:b,lease:l};
     await this.verifyFile(b.sourceDeviceId,b.sourcePath,b.size,b.sha256);
     await this.verifyFile(b.targetDeviceId,b.stagePath,b.size,b.sha256);
-    const p:LargeTransferIntent={kind:'publish',requestId:randomUUID(),epoch:j.lease.epoch,offset:b.size,length:0,sha256:b.sha256,dispatched:false};
+    const p:LargeTransferIntent=Object.freeze({kind:'publish',requestId:randomUUID(),epoch:l.epoch,offset:b.size,length:0,sha256:b.sha256,dispatched:false});
     let reserved=this.cas(j,{...j,state:'PUBLISHING',intent:p});
     try{
       await this.current(reserved);
-      reserved=this.cas(reserved,{...reserved,intent:{...p,dispatched:true}});
-      const r=await this.remote.publishFenced(b,j.lease,{...p,dispatched:true});
-      if(!receiptMatches(reserved,r)||!await this.authority.verifyFinal(b,r))deny('TRANSFER_FINAL_RECEIPT_INVALID');
+      const dispatched=Object.freeze({...p,dispatched:true});
+      reserved=this.cas(reserved,{...reserved,intent:dispatched});
+      const r=snapshotReceipt(await this.remote.publishFenced(b,l,dispatched));
+      if(!receiptMatches(reserved,r)||await this.authority.verifyFinal(b,r)!==true)deny('TRANSFER_FINAL_RECEIPT_INVALID');
       await this.verifyFile(b.targetDeviceId,b.targetPath,b.size,b.sha256);
       await this.current(reserved);
-      const commit=await this.authority.commitPublished(b,j.lease,r);
+      const commit=snapshotCommit(await this.authority.commitPublished(b,l,r));
       if(!commitMatches(reserved,commit))deny('TRANSFER_EXTERNAL_COMMIT_INVALID');
       return view(this.cas(reserved,{...reserved,state:'COMPLETE',commitId:commit.commitId}));
     }catch{return this.uncertain(reserved);}
   }
   async recover(id:string,scope:LargeTransferScope){
-    const j=this.load(id,scope),b=j.binding;
+    const j=this.load(id,scope),b=j.intent?.kind==='publish'?Object.freeze({...j.binding}):j.binding;
     await this.authority.assertGrant(b);
     if(j.state==='COMPLETE'||j.state==='CANCELLED')return view(j);
     if(j.cancelRequested)return deny('TRANSFER_CANCELLED_UNRESOLVED');
     if(j.intent?.kind==='publish'){
       if(!j.intent.dispatched)return deny('TRANSFER_PUBLICATION_UNRESOLVED');
-      const proof=await this.authority.recoverPublished(b,j.intent);
-      if(proof){
-        if(!receiptMatches(j,proof.receipt)||!commitMatches(j,proof.commit)||!await this.authority.verifyFinal(b,proof.receipt))return deny('TRANSFER_PUBLICATION_UNRESOLVED');
+      const intent=Object.freeze({...j.intent});
+      const proof=await this.authority.recoverPublished(b,intent);
+      if(proof!==undefined){
+        const pair=publicationData(proof,['receipt','commit'],'TRANSFER_PUBLICATION_UNRESOLVED');
+        const receipt=snapshotReceipt(pair.receipt),commit=snapshotCommit(pair.commit);
+        if(!receiptMatches(j,receipt)||!commitMatches(j,commit)||await this.authority.verifyFinal(b,receipt)!==true)return deny('TRANSFER_PUBLICATION_UNRESOLVED');
         await this.verifyFile(b.targetDeviceId,b.targetPath,b.size,b.sha256);
         await this.authority.assertGrant(b);
-        return view(this.cas(j,{...j,state:'COMPLETE',commitId:proof.commit.commitId}));
+        return view(this.cas(j,{...j,state:'COMPLETE',commitId:commit.commitId}));
       }
       // A persisted signed Native receipt may survive the ACK but precede the
       // external commit. Only the independent authority can commit that exact
       // historical intent under a CURRENT grant. Never call publishFenced again.
       if(!this.authority.recoverNativeReceipt||!this.authority.commitRecoveredPublication)return deny('TRANSFER_PUBLICATION_UNRESOLVED');
-      const receipt=await this.authority.recoverNativeReceipt(b,j.intent);
-      if(!receipt||!receiptMatches(j,receipt)||!await this.authority.verifyFinal(b,receipt))return deny('TRANSFER_PUBLICATION_UNRESOLVED');
+      const raw=await this.authority.recoverNativeReceipt(b,intent);
+      if(raw===undefined)return deny('TRANSFER_PUBLICATION_UNRESOLVED');
+      const receipt=snapshotReceipt(raw);
+      if(!receiptMatches(j,receipt)||await this.authority.verifyFinal(b,receipt)!==true)return deny('TRANSFER_PUBLICATION_UNRESOLVED');
       await this.verifyFile(b.targetDeviceId,b.targetPath,b.size,b.sha256);
       await this.authority.assertGrant(b);
-      const commit=await this.authority.commitRecoveredPublication(b,j.intent,receipt);
+      const commit=snapshotCommit(await this.authority.commitRecoveredPublication(b,intent,receipt));
       if(!commitMatches(j,commit))return deny('TRANSFER_EXTERNAL_COMMIT_INVALID');
       await this.authority.assertGrant(b);
       return view(this.cas(j,{...j,state:'COMPLETE',commitId:commit.commitId}));
