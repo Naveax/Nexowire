@@ -54,21 +54,35 @@ export class NativeTransferPublisher {
     const b=Object.freeze({...binding}),l=Object.freeze({...lease}),p=Object.freeze({...intent});
     this.validate(b,l,p,'write');
     if(typeof first!=='boolean'||first!==(p.offset===0)||p.length===0&&(b.size!==0||!first)||typeof base64!=='string'||base64.length!==4*Math.ceil(p.length/3))deny('NATIVE_TRANSFER_CHUNK_INVALID');
-    const bytes=Buffer.from(base64,'base64');
-    if(bytes.length!==p.length||bytes.toString('base64')!==base64||digest(bytes)!==p.sha256)deny('NATIVE_TRANSFER_CHUNK_INVALID');
+    const checked=Buffer.from(base64,'base64');
+    if(checked.length!==p.length||checked.toString('base64')!==base64||digest(checked)!==p.sha256)deny('NATIVE_TRANSFER_CHUNK_INVALID');
     return this.execute(b,l,p,async stage=>{
+      // Reconstruct the private bytes at the actual admitted use boundary
+      // from the same immutable payload and original frozen claim intent.
+      const bytes=Buffer.from(base64,'base64');
+      if(bytes.length!==p.length||digest(bytes)!==p.sha256)deny('NATIVE_TRANSFER_CHUNK_INVALID');
       const before=first?undefined:await fs.lstat(stage,{bigint:true});
       if(before&&(!before.isFile()||before.size!==BigInt(p.offset)||before.nlink!==1n))deny('NATIVE_TRANSFER_OFFSET_MISMATCH');
-      const fd=await fs.open(stage,first?'wx':'r+',0o600);
+      const fd=await fs.open(stage,first?'wx+':'r+',0o600);
       try{
         const opened=await fd.stat({bigint:true});
         if(!opened.isFile()||opened.size!==BigInt(p.offset)||opened.nlink!==1n||before&&(before.dev!==opened.dev||before.ino!==opened.ino))deny('NATIVE_TRANSFER_OFFSET_MISMATCH');
-        for(let n=0;n<bytes.length;){const r=await fd.write(bytes,n,bytes.length-n,p.offset+n);if(r.bytesWritten<=0)deny('NATIVE_TRANSFER_SHORT_WRITE');n+=r.bytesWritten;}
+        for(let n=0;n<bytes.length;){const r=await fd.write(bytes,n,bytes.length-n,p.offset+n);if(!safe(r.bytesWritten)||r.bytesWritten<=0||r.bytesWritten>bytes.length-n)deny('NATIVE_TRANSFER_SHORT_WRITE');n+=r.bytesWritten;}
         await fd.sync();
+        if(first)await this.admission.flushDirectory(path.dirname(stage));
+        // Read exactly the written range from the SAME still-open descriptor.
+        // No path reopen or stage identity claim from Node metadata. Admission
+        // must independently hold native namespace exclusion; this check alone
+        // does not establish that, or a retained HANDLE through settlement.
+        const start=await fd.stat({bigint:true}),readback=Buffer.alloc(p.length);
+        for(let n=0;n<readback.length;){const r=await fd.read(readback,n,readback.length-n,p.offset+n);if(!safe(r.bytesRead)||r.bytesRead<=0||r.bytesRead>readback.length-n)deny('NATIVE_TRANSFER_SHORT_READBACK');n+=r.bytesRead;}
         const after=await fd.stat({bigint:true}),current=await fs.lstat(stage,{bigint:true});
-        if(after.size!==BigInt(p.offset+p.length)||after.dev!==current.dev||after.ino!==current.ino||after.nlink!==1n||current.nlink!==1n)deny('NATIVE_TRANSFER_STAGE_CHANGED');
+        if(!start.isFile()||!after.isFile()||!current.isFile()||digest(readback)!==p.sha256||
+           after.size!==BigInt(p.offset+p.length)||start.size!==after.size||opened.dev!==after.dev||opened.ino!==after.ino||
+           start.dev!==after.dev||start.ino!==after.ino||start.mtimeNs!==after.mtimeNs||start.ctimeNs!==after.ctimeNs||
+           after.dev!==current.dev||after.ino!==current.ino||after.size!==current.size||after.mtimeNs!==current.mtimeNs||after.ctimeNs!==current.ctimeNs||
+           start.nlink!==1n||after.nlink!==1n||current.nlink!==1n)deny('NATIVE_TRANSFER_STAGE_CHANGED');
       }finally{await fd.close();}
-      if(first)await this.admission.flushDirectory(path.dirname(stage));
       return {requestId:p.requestId,epoch:p.epoch,offset:p.offset,length:p.length,sha256:p.sha256};
     });
   }

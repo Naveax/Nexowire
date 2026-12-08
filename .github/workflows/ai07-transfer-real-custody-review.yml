@@ -27,17 +27,16 @@ jobs:
           test "$(git hash-object src/security/protected-transfer-authority.ts)" = 7296d6f9c415aa18b735bbf01b95fb6daf52168d
           test "$(git hash-object src/security/recovery-provider-runtime-admission.ts)" = 9e7c69f8476b6e13c5f8df37e580570a2c54e0a7
           test "$(git hash-object src/security/protected-transfer-services-startup.ts)" = f0887b0c00d08de7ded2af950f3d45e82f31671a
-          test "$(git hash-object src/agent/native-transfer-publisher.ts)" = e920d8a736aacc81882baefea156329b9d580ec5
-          test "$(git hash-object src/mcp/durable-large-transfer.ts)" = 5e5f5873fefba4724ee83bf7ac80a6296cbed726
           test "$(git hash-object test/ai07/transfer-operation-intent-review.test.cjs)" = 849b83262f2048bb12acb6ba35b05965a0b91f44
+          test "$(git hash-object src/agent/native-transfer-io.ts)" = e4a73df499a2a59e85408cd4e2e03c2acc58539b
+          test "$(git hash-object src/security/transfer-operation-intent.ts)" = de933a2910cda0f66ec11a03a30a98700536b5ee
           npm run typecheck
-      - name: Affected held I/O and sparse policy delta only
+      - name: Affected worker and publisher delta only
         shell: bash
         run: |
           set -euo pipefail
-          node --import tsx --test test/ai07/transfer-held-io-delta.test.cjs | tee "$RUNNER_TEMP/nx07-held-delta.tap"
-          grep -Fx '# tests 5' "$RUNNER_TEMP/nx07-held-delta.tap"
-          grep -Fx '# pass 5' "$RUNNER_TEMP/nx07-held-delta.tap"
-          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-held-delta.tap"
-          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-held-delta.tap"
-          grep -F '# NX07_SPARSE_LOGICAL_4GIB_PASS maxRead=1048576 total=4294967296' "$RUNNER_TEMP/nx07-held-delta.tap"
+          node --import tsx --test test/ai07/transfer-worker-attachment-delta.test.cjs | tee "$RUNNER_TEMP/nx07-worker-delta.tap"
+          grep -Fx '# tests 5' "$RUNNER_TEMP/nx07-worker-delta.tap"
+          grep -Fx '# pass 5' "$RUNNER_TEMP/nx07-worker-delta.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-worker-delta.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-worker-delta.tap"

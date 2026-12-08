@@ -118,7 +118,7 @@ export function verifyTransferPublicationEvidence(e:Envelope,s:Signer,receiptSig
  * the independently retained source operation, then match the same job,
  * current lease and exact target bytes. Same-head only: crossing an anchor
  * transition requires owner-verified history, not an inequality on sequence. */
-export function verifyTransferTargetSourceEvidence(e:Envelope,s:Signer,source:SourceExpectation,targetInput:TargetExpectation,now:number){
+export function verifyTransferTargetSourceEvidence(e:Envelope,s:Signer,source:SourceExpectation,targetInput:TargetExpectation,now:number,contentBase64?:string){
  const x=targetInput,b=x.binding,p=x.intent,l=x.lease;
  if(source.scope.authorityId!==x.scope.authorityId||source.scope.storeId!==x.scope.storeId||source.scope.tenantId!==x.scope.tenantId||
  source.scope.head.sequence!==x.scope.head.sequence||source.scope.head.hash!==x.scope.head.hash||
@@ -132,7 +132,15 @@ export function verifyTransferTargetSourceEvidence(e:Envelope,s:Signer,source:So
  }else if(p.kind!=='publish'||source.kind!=='VERIFY'||source.offset!==0||source.length!==b.size||source.sha256!==b.sha256)return deny();
  const v=verifyTransferSourceEvidence(e,s,source,now);
  if(v.evidenceSha256!==x.sourceEvidenceSha256)return deny();
- return v;
+ // A signed digest alone is not proof of the bytes used by the writer.
+ // The exact immutable transport value may be checked here; old review-only
+ // callers without payload remain status-only, never payload-verified.
+ if(contentBase64!==undefined){
+  if(p.kind!=='write'||typeof contentBase64!=='string'||contentBase64.length!==4*Math.ceil(p.length/3))return deny();
+  const bytes=Buffer.from(contentBase64,'base64');
+  if(bytes.length!==p.length||bytes.toString('base64')!==contentBase64||sha(bytes)!==source.sha256||sha(bytes)!==p.sha256)return deny();
+ }
+ return Object.freeze({...v,rangePayloadVerified:p.kind==='write'&&contentBase64!==undefined});
 }
 
 export type StageReadbackExpectation=Readonly<{
@@ -169,9 +177,9 @@ export function verifyTransferTargetWriteEvidence(e:Envelope,s:Signer,x:TargetEx
 export function verifyTransferTargetBeforeBundle(input:Readonly<{
  target:TargetExpectation;targetSigner:Signer;before:Envelope;source:SourceExpectation;sourceSigner:Signer;sourceEvidence:Envelope;
  stage:null|Readonly<{expected:StageReadbackExpectation;evidence:Envelope}>;
-}>,now:number){
+}>,now:number,contentBase64?:string){
  const {target:x,targetSigner:s,source,sourceSigner,sourceEvidence,stage}=input;
- const v=verifyTransferTargetSourceEvidence(sourceEvidence,sourceSigner,source,x,now);
+ const v=verifyTransferTargetSourceEvidence(sourceEvidence,sourceSigner,source,x,now,contentBase64);
  if(x.intent.kind==='publish'){
   if(stage===null)return deny();
   const t=stage.expected,b=x.binding;
@@ -184,7 +192,7 @@ export function verifyTransferTargetBeforeBundle(input:Readonly<{
  }else if(stage!==null)return deny();
  const before=verifyTransferTargetBefore(input.before,s,x,now);
  return Object.freeze({status:'TRANSFER_TARGET_BUNDLE_MATCHED_ONLY' as const,sourceEvidenceSha256:v.evidenceSha256,
- targetBeforeSha256:before.evidenceSha256,effectAuthorized:false as const,settlementAuthorized:false as const});
+ targetBeforeSha256:before.evidenceSha256,rangePayloadVerified:v.rangePayloadVerified,effectAuthorized:false as const,settlementAuthorized:false as const});
 }
 
 
