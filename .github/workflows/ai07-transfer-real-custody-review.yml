@@ -28,22 +28,25 @@ jobs:
           test "$(git hash-object src/security/recovery-provider-runtime-admission.ts)" = 9e7c69f8476b6e13c5f8df37e580570a2c54e0a7
           test "$(git hash-object src/security/protected-transfer-services-startup.ts)" = f0887b0c00d08de7ded2af950f3d45e82f31671a
           test "$(git hash-object test/ai07/transfer-operation-intent-review.test.cjs)" = 849b83262f2048bb12acb6ba35b05965a0b91f44
-          test "$(git hash-object src/agent/native-transfer-io.ts)" = e4a73df499a2a59e85408cd4e2e03c2acc58539b
+          test "$(git hash-object src/mcp/durable-large-transfer.ts)" = 7bef73c8a76cd4c450977627c2d61f0697c276ec
+          test "$(git hash-object test/ai07/transfer-ambiguous-write-recovery.test.cjs)" = d53f225bf56e489d5e20da76b27044b2b662a5bf
           test "$(git hash-object src/security/transfer-operation-intent.ts)" = de933a2910cda0f66ec11a03a30a98700536b5ee
           test "$(git hash-object src/agent/native-transfer-publisher.ts)" = 4bebf6914bd4dde5aeeb6d892acba600cfae003c
           test "$(git hash-object src/security/transfer-custody-evidence.ts)" = b5b635578652fe2ec76cb582974d1e87a1636f0e
           npm run typecheck
-      - name: Affected ambiguous write recovery on real isolated PG only
+      - name: Borrowed receiver type-only delta; emitted JavaScript equality
         shell: bash
+        env:
+          PRIOR_IO_BLOB: e4a73df499a2a59e85408cd4e2e03c2acc58539b
         run: |
           set -euo pipefail
-          export PATH="/usr/lib/postgresql/16/bin:$PATH"
-          initdb --version
-          node --import tsx --test test/ai07/transfer-ambiguous-write-recovery.test.cjs | tee "$RUNNER_TEMP/nx07-ambiguous.tap"
-          grep -Fx '# tests 5' "$RUNNER_TEMP/nx07-ambiguous.tap"
-          grep -Fx '# pass 5' "$RUNNER_TEMP/nx07-ambiguous.tap"
-          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-ambiguous.tap"
-          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-ambiguous.tap"
-          for case in LOST_RECEIPT EMPTY_UNKNOWN RECEIPT_NOT_APPLIED TWO_CHUNKS EXPLICIT_NO_EFFECT; do
-            grep -Fx "# NX07_REAL_PG_${case} PASS" "$RUNNER_TEMP/nx07-ambiguous.tap"
-          done
+          git fetch --no-tags --depth=1 origin da7915d76e248ee53eaf3883c8c76d128bcf5573
+          test "$(git rev-parse da7915d76e248ee53eaf3883c8c76d128bcf5573:src/agent/native-transfer-io.ts)" = "$PRIOR_IO_BLOB"
+          git cat-file blob "$PRIOR_IO_BLOB" > "$RUNNER_TEMP/nx07-prior-io.ts"
+          node - <<'NODE'
+          const assert=require('node:assert/strict'),fs=require('node:fs'),ts=require('typescript');
+          const options={target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext,removeComments:true};
+          const emit=p=>ts.transpileModule(fs.readFileSync(p,'utf8'),{compilerOptions:options}).outputText;
+          assert.equal(emit('src/agent/native-transfer-io.ts'),emit(process.env.RUNNER_TEMP+'/nx07-prior-io.ts'));
+          console.log('NX07_BORROWED_RECEIVER_TYPE_ONLY_JS_IDENTICAL PASS');
+          NODE

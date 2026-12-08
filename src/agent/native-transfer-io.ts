@@ -37,7 +37,15 @@ async function pinned<T>(target:string,run:(file:FileHandle,size:number,stat:Big
     return result;
   }finally{await file.close();}
 }
-async function fill(file:FileHandle,buffer:Buffer,offset:number,length:number,signal?:AbortSignal):Promise<void>{
+/** Borrowed read-only receiver view. The authenticated native owner must
+ * supply the actual adopted descriptor in this receiving process; a numeric
+ * HANDLE/FD, path or structural type match is not custody. No close or write
+ * capability is required or used by the held reader. */
+export interface BorrowedTransferRead {
+  stat(options:{bigint:true}):Promise<BigIntStats>;
+  read(buffer:Buffer,offset:number,length:number,position:number):Promise<{bytesRead:number}>;
+}
+async function fill(file:BorrowedTransferRead,buffer:Buffer,offset:number,length:number,signal?:AbortSignal):Promise<void>{
   let done=0;
   while(done<length){
     signal?.throwIfAborted();
@@ -103,7 +111,7 @@ const heldDigest=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex')
 function version(s:BigIntStats){
  return heldDigest(JSON.stringify(['nexowire.transfer.held-file-version.v1',s.dev.toString(),s.ino.toString(),s.size.toString(),s.mtimeNs.toString(),s.ctimeNs.toString(),s.nlink.toString()]));
 }
-export async function inspectHeldTransferSource(file:FileHandle,target:string,request:HeldTransferRead,policyBytes=nativeHashPolicy(),signal?:AbortSignal){
+export async function inspectHeldTransferSource(file:BorrowedTransferRead,target:string,request:HeldTransferRead,policyBytes=nativeHashPolicy(),signal?:AbortSignal){
  signal?.throwIfAborted();
  if(!heldSize(policyBytes)||policyBytes<1||typeof target!=='string'||!target||typeof file?.stat!=='function'||typeof file.read!=='function')return heldDeny();
  // Snapshot the exact request, including its pending range, before the first
@@ -169,7 +177,7 @@ export async function inspectHeldTransferSource(file:FileHandle,target:string,re
  * through authenticated signing/finish. Node version is NOT the native
  * stage identity; never substitute it for the original stage identity.
  * No path reopen, close, flush, receipt creation or authorization. */
-export async function inspectHeldTransferTargetStage(file:FileHandle,stage:string,
+export async function inspectHeldTransferTargetStage(file:BorrowedTransferRead,stage:string,
  expected:Readonly<{extent:number;sha256:string}>,policyBytes=nativeHashPolicy(),signal?:AbortSignal){
  signal?.throwIfAborted();
  if(!expected||typeof expected!=='object'||Array.isArray(expected))return heldDeny();
