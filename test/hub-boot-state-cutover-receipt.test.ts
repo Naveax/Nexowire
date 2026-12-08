@@ -232,7 +232,7 @@ test('SYSTEM receipt verifier checks actual ProgramData free space twice before 
   const code=readFileSync(new URL('../src/hub/system-hub-state-cutover.ts',import.meta.url),'utf8');
   const begin=code.indexOf('export async function verifyProtectedSystemHubCutoverReadOnly(');
   const section=code.slice(begin);
-  const receipt=section.indexOf('const raw=ReceiptSchema.parse(');
+  const receipt=section.indexOf('const receipt=await captureHubCutoverReceiptReadOnly(SYSTEM_CUTOVER_RECEIPT)');
   const budgetA=section.indexOf('await assertProtectedTargetDiskBudget(raw.totalBytes,source)');
   const writer=section.indexOf('await assertNoSourceWriterReadOnly(source)');
   const digest=section.indexOf('const firstSource=await captureHubStateDigestReadOnly(source)');

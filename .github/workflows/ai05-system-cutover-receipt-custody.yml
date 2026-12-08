@@ -5,6 +5,7 @@ on:
     paths:
       - 'src/hub/system-hub-state-cutover.ts'
       - 'test/ai05/system-cutover-receipt-custody.test.ts'
+      - 'test/hub-boot-state-cutover-receipt.test.ts'
       - '.github/workflows/ai05-system-cutover-receipt-custody.yml'
 permissions:
   contents: read
@@ -20,6 +21,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -29,5 +31,18 @@ jobs:
         shell: pwsh
         run: |
           if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_MISMATCH'}
-          node --import tsx --test test/ai05/system-cutover-receipt-custody.test.ts
-          if($LASTEXITCODE -ne 0){throw 'CUTOVER_RECEIPT_CONTINUITY_FAILED'}
+          $source='src/hub/system-hub-state-cutover.ts'
+          $new='test/ai05/system-cutover-receipt-custody.test.ts'
+          $old='test/hub-boot-state-cutover-receipt.test.ts'
+          $before='${{ github.event.before }}'
+          git cat-file -e "$before^{commit}" 2>$null
+          $known=$LASTEXITCODE -eq 0
+          $changed=if($known){@(git diff --name-only $before $env:GITHUB_SHA)}else{@()}
+          if(-not $known -or $changed -ccontains $source -or $changed -ccontains $new){
+            node --import tsx --test $new
+            if($LASTEXITCODE -ne 0){throw 'CUTOVER_RECEIPT_CONTINUITY_FAILED'}
+          }
+          if(-not $known -or $changed -ccontains $source -or $changed -ccontains $old){
+            node --import tsx --test --test-name-pattern='^source and target full-state|^receipt digest admits|^snapshot fails closed|^SYSTEM receipt verifier|^protected disk gate' $old
+            if($LASTEXITCODE -ne 0){throw 'CUTOVER_AFFECTED_REGRESSION_FAILED'}
+          }
