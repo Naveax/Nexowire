@@ -9,11 +9,15 @@ import {coreRuntimeManifestBytes,coreRuntimeManifestSigningBytes,type CoreRuntim
 import {readSqliteHelperRollbackReview} from '../../scripts/ai05-signed-sqlite-helper-review.js';
 import {captureLegacyHubStateSnapshotProof} from '../../scripts/ai04-state-snapshot-proof.js';
 import {bindHelperRollbackGuard} from '../../src/security/protected-helper-rollback-guard.js';
+import {createRecoveryRuntimeClock} from '../../src/security/recovery-runtime-clock.js';
 import type {HelperAuthorityEvidenceRequest} from '../../src/security/postgres-helper-selection-authority.js';
 const sha=(b:Uint8Array)=>createHash('sha256').update(b).digest('hex');
 test('Windows actual signed SQLite candidate review is bound to helper rollback proof, not authorization',{
   skip:process.platform!=='win32',timeout:30000,
 },async t=>{
+  const modulePath=process.env.NX_TEST_PRECISE_CLOCK_PATH;
+  assert.ok(modulePath,'actual Windows precise clock module required');
+  const clock=createRecoveryRuntimeClock({modulePath,moduleSha256:sha(await fs.readFile(modulePath))});
   const root=await fs.realpath(await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'nx-ai05-sqlite-review-')));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const payload=path.join(root,'payload'),current=path.join(root,'current'),preserved=path.join(root,'preserved');
@@ -55,20 +59,30 @@ test('Windows actual signed SQLite candidate review is bound to helper rollback 
   const request={requestId:randomUUID(),operation:'rollback' as const,expected:selection,desired:helperPin};
   const observation:HelperAuthorityEvidenceRequest={phase:'COMMIT',scope,lease:{id:randomUUID(),requestId:request.requestId,kind:'DEPLOYMENT',expectedRevision:selection.revision},selection,request};
   let seen:{failure?:unknown;reviewSignal?:AbortSignal;nativeSignal?:AbortSignal}={};
-  const guarded=bindHelperRollbackGuard({observerPublicKeyPem:native.publicKey.export({format:'pem',type:'spki'}).toString(),async requestProof(_c,_r,signal){seen.nativeSignal=signal;return 'fixture-only native reply';},timeoutMs:3500},
+  let expireAfterSign=false;
+  const guarded=bindHelperRollbackGuard({observerPublicKeyPem:native.publicKey.export({format:'pem',type:'spki'}).toString(),async requestProof(_c,_r,signal){seen.nativeSignal=signal;return 'fixture-only native reply';},timeoutMs:3500,clock},
     {observerPublicKeyPem:observer.publicKey.export({format:'pem',type:'spki'}).toString(),approved,async requestProof(c,_r,signal){
       seen.reviewSignal=signal;
       const sqliteReview=await readSqliteHelperRollbackReview(input).catch((error:unknown)=>{
         seen.failure=error;throw error;
       });
-      const observedAt=Date.now();
+      const observedAt=clock.now();
       const payload=JSON.stringify({domain:'nexowire.helper-rollback-guard.v2',nonce:c.nonce,requestSha256:c.requestSha256,phase:c.phase,
-        approvedStateSha256:approved.approvedStateSha256,currentStateSha256:sqliteReview.treeSha256,writerFenced:true,unknownOperations:false,recoveryPending:false,priorHelperCompatible:true,sqliteReview,observedAt,expiresAt:observedAt+1000});
-      return {payload,proof:sign(null,Buffer.from(payload),observer.privateKey).toString('base64url')};
+        approvedStateSha256:approved.approvedStateSha256,currentStateSha256:sqliteReview.treeSha256,writerFenced:true,unknownOperations:false,recoveryPending:false,priorHelperCompatible:true,sqliteReview,observedAt,expiresAt:observedAt+(expireAfterSign?10:1000)});
+      const signed={payload,proof:sign(null,Buffer.from(payload),observer.privateKey).toString('base64url')};
+      if(expireAfterSign)await new Promise(resolve=>setTimeout(resolve,40));
+      return signed;
     }});
   const challenge={domain:'nexowire.helper-selection-native-evidence.v1' as const,nonce:'1'.repeat(64),requestSha256:'2'.repeat(64),phase:'COMMIT' as const};
   const before=sha(await fs.readFile(ledger));
   assert.equal(await guarded.requestProof(challenge,observation),'fixture-only native reply');
+  assert.equal(guarded.clock,clock);
+  // The actual independent LAB signature is fresh at issuance, but not
+  // after observation. Do not extend freshness to fit readback latency.
+  expireAfterSign=true;
+  await assert.rejects(guarded.requestProof({...challenge,nonce:'4'.repeat(64)},observation),{message:'HELPER_ROLLBACK_GUARD_DENIED'});
+  expireAfterSign=false;
+  t.diagnostic('actual signed SQLite baseline + shared precise clock; expired proof denied after real readback');
   assert.equal(sha(await fs.readFile(ledger)),before);
   assert.equal(sha(await fs.readFile(path.join(preserved,'idempotency-records.sqlite'))),before);
   const writer=new DatabaseSync(ledger);

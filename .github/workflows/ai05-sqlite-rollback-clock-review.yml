@@ -1,0 +1,49 @@
+name: AI05 signed SQLite rollback clock reconciliation
+on:
+  push:
+    branches: ['agent/nx-05-native-installer-20261202']
+    paths:
+      - 'src/security/protected-helper-rollback-guard.ts'
+      - 'test/ai05/signed-sqlite-helper-review.test.ts'
+      - '.github/workflows/ai05-sqlite-rollback-clock-review.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai05-sqlite-rollback-clock-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Build existing exact precise clock (unsigned LAB)
+        shell: powershell
+        run: |
+          npm exec --yes --package=node-gyp@11.5.0 -- node-gyp rebuild --directory native/recovery-precise-clock
+          if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
+          $p=(Resolve-Path 'native/recovery-precise-clock/build/Release/nx_recovery_clock.node').Path
+          "NX_TEST_PRECISE_CLOCK_PATH=$p" >> $env:GITHUB_ENV
+      - name: Exact rollback guard and real signed SQLite offline readback only
+        shell: pwsh
+        run: |
+          if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_MISMATCH'}
+          $pins=@{
+            'src/security/protected-helper-rollback-guard.ts'='4465600818391506ae740aefc75d2d698c6cfdb1'
+            'src/security/recovery-runtime-clock.ts'='ebc7a534ecda96428d0b2f726cc1df70e06d674b'
+            'src/security/signed-helper-selection-evidence.ts'='5f94a5655e31eb63fb03ee1db2cb27e7b6dafbcf'
+            'scripts/ai05-signed-sqlite-helper-review.ts'='bc74bfd70cdc6c92c88f992aa2c12775e1c527c1'
+            'scripts/ai02-signed-sqlite-rollback-review.ts'='0be381cafd8c99fbb99e1bb082752b0f0a563bbe'
+            'src/security/core-runtime-package-manifest.ts'='116287776ef4504367ea5200af074cc785ce7c8c'
+          }
+          foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "SQLITE_CLOCK_PIN $p"}}
+          node --import tsx --test test/ai05/signed-sqlite-helper-review.test.ts
+          if($LASTEXITCODE -ne 0){throw 'SQLITE_CLOCK_REVIEW_FAILED'}

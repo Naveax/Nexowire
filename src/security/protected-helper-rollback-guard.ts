@@ -1,3 +1,4 @@
+import {evidenceClock} from './recovery-runtime-clock.js';
 import {createPublicKey,verify} from 'node:crypto';
 import {runCancellableReadOnlyObservation} from './recovery-legacy-admission.js';
 import type {HelperAuthorityEvidenceRequest} from './postgres-helper-selection-authority.js';
@@ -35,13 +36,13 @@ export function bindHelperRollbackGuard(native:SignedHelperEvidenceConfig,guard:
      !isHash(p.sha256)||!isHash(p.signerSha256)||!isHash(approved.approvedStateSha256)||!isHash(approved.sqliteTreeSha256)||
      !Number.isSafeInteger(approved.sqliteRecords)||approved.sqliteRecords<0)throw Error('HELPER_ROLLBACK_REVIEW_PIN_REQUIRED');
   const review=Object.freeze({...approved,runtime:Object.freeze({...r}),helperPin:Object.freeze({...p})});
-  const observe=guard.requestProof,requestNative=native.requestProof;
+  const observe=guard.requestProof,requestNative=native.requestProof,clock=evidenceClock(native.clock);
   return Object.freeze({...native,async requestProof(challenge:HelperEvidenceChallenge,request:HelperAuthorityEvidenceRequest,signal?:AbortSignal){
     signal?.throwIfAborted();
     if(request.request?.operation!=='rollback'||(request.phase!=='BEGIN_DEPLOYMENT'&&request.phase!=='COMMIT'))return requestNative(challenge,request,signal);
     if(request.request.desired?.sha256!==review.helperPin.sha256||request.request.desired?.signerSha256!==review.helperPin.signerSha256)
       throw Error('HELPER_ROLLBACK_GUARD_DENIED');
-    const started=Date.now(),mono=process.hrtime.bigint(),timeout=Math.min(native.timeoutMs??3000,3000);
+    const start=clock.sample(),started=start.wallMs,mono=process.hrtime.bigint(),timeout=Math.min(native.timeoutMs??3000,3000);
 
     try{
       const pair=await runCancellableReadOnlyObservation(active=>Promise.all([observe(challenge,request,active),requestNative(challenge,request,active)]),timeout,signal);
@@ -51,13 +52,13 @@ export function bindHelperRollbackGuard(native:SignedHelperEvidenceConfig,guard:
         typeof reply.proof!=='string'||!/^[A-Za-z0-9_-]{86}$/.test(reply.proof))throw Error('HELPER_ROLLBACK_GUARD_DENIED');
       const proof=Buffer.from(reply.proof,'base64url');
       if(proof.length!==64||proof.toString('base64url')!==reply.proof||!verify(null,Buffer.from(reply.payload,'utf8'),key,proof))throw Error('HELPER_ROLLBACK_GUARD_DENIED');
-      const v:unknown=JSON.parse(reply.payload),now=Date.now();
+      const v:unknown=JSON.parse(reply.payload),{now,expiryNow}=clock.checked(start);
       if(!exact(v,['domain','nonce','requestSha256','phase','approvedStateSha256','currentStateSha256','writerFenced','unknownOperations','recoveryPending','priorHelperCompatible','sqliteReview','observedAt','expiresAt'])||
          v.domain!==DOMAIN||v.nonce!==challenge.nonce||v.requestSha256!==challenge.requestSha256||v.phase!==request.phase||
          v.approvedStateSha256!==review.approvedStateSha256||v.currentStateSha256!==review.approvedStateSha256||v.writerFenced!==true||v.unknownOperations!==false||
          v.recoveryPending!==false||v.priorHelperCompatible!==true||typeof v.observedAt!=='number'||typeof v.expiresAt!=='number'||
          !Number.isSafeInteger(v.observedAt)||!Number.isSafeInteger(v.expiresAt)||now<started||v.observedAt<started||
-         v.observedAt>now||v.expiresAt<=now||v.expiresAt-v.observedAt>5000)throw Error('HELPER_ROLLBACK_GUARD_DENIED');
+         v.observedAt>now||v.expiresAt<=expiryNow||v.expiresAt-v.observedAt>5000)throw Error('HELPER_ROLLBACK_GUARD_DENIED');
       const checked=v.sqliteReview;
       if(!exact(checked,['manifestSha256','sourceCommit','releaseSequence','schemaVersion','treeSha256','sqliteRecords','succeeded','failed','unknown','inProgress','releaseAnchorAdvanced','productionRollbackAuthorized'])||
          checked.manifestSha256!==review.runtime.manifestSha256||checked.sourceCommit!==review.runtime.sourceCommit||
