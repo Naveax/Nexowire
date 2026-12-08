@@ -74,7 +74,7 @@ jobs:
           $pins=@{
             'src/security/protected-supervisor-transport.py'='8507df6133094238128641ca94261459ebe3b65c'
             'native/windows-protected-supervisor-worker.c'='ffcbf9d3abe509c27dd61b7d42e2c8cf16249f9b'
-            'native/windows-protected-supervisor-worker-launch.h'='476f7bb847ccb73c42809656c13f8c699e993665'
+            'native/windows-protected-supervisor-worker-launch.h'='835c86d8df6749a1b95965befe3fcd0867ef8412'
             'native/windows-protected-supervisor-service-custody.h'='99cfa0c44e957bbbe4ebb4cdb176f1e44c31bdf8'
           }
           foreach($p in $pins.Keys){if((git -C $repo rev-parse ('HEAD:'+$p)).Trim() -cne $pins[$p]){throw "AI01_NATIVE_PIN_MISMATCH $p"}}

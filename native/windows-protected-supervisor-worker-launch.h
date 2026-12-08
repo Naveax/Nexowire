@@ -329,6 +329,17 @@ static BOOL nx_installer_ledger_view_fail(NX_INSTALLER_LEDGER_VIEW *v){
   if(v){v->failed=TRUE;nx_installer_observer_fail(v->hold);}
   return FALSE;
 }
+/* CompareObjectHandles is a Windows 10+ API. Resolve only from the
+ * already loaded system module; no fallback to path/digest comparison. */
+typedef BOOL (WINAPI *NX_COMPARE_OBJECT_HANDLES)(HANDLE,HANDLE);
+static BOOL nx_installer_same_kernel_file(HANDLE a,HANDLE b){
+  HMODULE kernel=GetModuleHandleW(L"kernelbase.dll");
+  FARPROC raw=kernel?GetProcAddress(kernel,"CompareObjectHandles"):NULL;
+  NX_COMPARE_OBJECT_HANDLES compare=NULL;
+  if(!raw||sizeof(raw)!=sizeof(compare))return FALSE;
+  memcpy(&compare,&raw,sizeof(compare));
+  return compare(a,b);
+}
 static BOOL nx_installer_ledger_view_live(NX_INSTALLER_LEDGER_VIEW *v,HANDLE crt_handle){
   FILE_ID_INFO id={0};NX_INSTALLER_OBSERVER_HOLD *h=v?v->hold:NULL;
   if(!v||!v->attached||v->failed||v->finished||v->thread!=GetCurrentThreadId()||
@@ -336,7 +347,7 @@ static BOOL nx_installer_ledger_view_live(NX_INSTALLER_LEDGER_VIEW *v,HANDLE crt
      GetTickCount64()>=h->until||!active()||crt_handle!=v->view||!v->guard||!h->ledger||
      h->ledger->file!=h->ledger_handle||!nx_r6_archive_same_id(&h->ledger->id,&h->ledger_id)||
      !nx_noninheritable(crt_handle)||!nx_no_reparse(crt_handle)||
-     !CompareObjectHandles(v->guard,crt_handle)||!CompareObjectHandles(v->guard,h->ledger_handle)||
+     !nx_installer_same_kernel_file(v->guard,crt_handle)||!nx_installer_same_kernel_file(v->guard,h->ledger_handle)||
      !GetFileInformationByHandleEx(crt_handle,FileIdInfo,&id,sizeof(id))||
      !nx_r6_archive_same_id(&id,&h->ledger_id)||!nx_v6_recheck_file(h->ledger)||
      memcmp(h->ledger->sha256,h->baseline.ledger_sha,32)||
