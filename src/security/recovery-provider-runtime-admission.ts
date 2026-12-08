@@ -13,6 +13,8 @@ import {ProtectedRecoveryWitnessReadback,createRecoveryCommitReadback} from './r
 import {ProtectedRecoveryBoundaryEvidence,type RecoveryBoundaryEvidenceConfig,type RecoveryEvidenceChallenge,type SignedRecoveryProof} from './recovery-boundary-evidence.js';
 import {assertOutsideLegacyObserver} from './recovery-legacy-admission.js';
 import type {ProtectedTransferServicesStartup} from './protected-transfer-services-startup.js';
+import type {InstallerObserverCorrespondenceInput} from './installer-observer-correspondence.js';
+import type {ApprovedHelperRollbackReview,HelperRollbackGuardConfig} from './protected-helper-rollback-guard.js';
 
 const sha=(v:string|Uint8Array)=>createHash('sha256').update(v).digest('hex');
 const hex=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{64}$/.test(v);
@@ -52,7 +54,10 @@ export type InstallerRollbackEnrollment=Readonly<{
  rollbackOutcome:'APPLIED'|'NO_EFFECT';rollbackTerminalEvidenceSha256:string})>;
 const rollbackPurpose='INSTALLER_SAME_ATTEMPT_ROLLBACK';
 const nonzero=(v:unknown):v is string=>hex(v)&&v!=='0'.repeat(64);
+/** Independently provisioned existing observer and accepted baseline. Never a request field. */
+export type InstallerObserverEnrollment=Readonly<{observer:PublicSigner;approved:ApprovedHelperRollbackReview}>;
 export interface RecoveryRuntimeProviderConfig {
+  installerObserver?:InstallerObserverEnrollment;
   registration:RecoveryRuntimeRegistration;
   /** Protected, pinned native UTC source required on Windows. */
   preciseClock?:RecoveryPreciseClockConfig;
@@ -241,6 +246,7 @@ export class ProtectedRecoveryRuntimeAdmission {
   readonly #ackPublic:PublicSigner;
   readonly #durable?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:ReturnType<typeof channel>;history:ReturnType<typeof channel>;status:ReturnType<typeof channel>;issuance:ReturnType<typeof channel>}>;
   readonly #effect?:Readonly<{pipe:ProtectedSupervisorStatusPipe;signer:KeyObject;signerPin:string;consentPin:string;principal:string;installerIntent?:Readonly<{binding:InstallerOriginalBinding;original:InstallerEnrolledOriginal}>;installerRollback?:InstallerRollbackEnrollment}>;
+  readonly #installerObserver?:InstallerObserverEnrollment;
   #effectAttempted=false;
   constructor(c:RecoveryRuntimeProviderConfig){
     this.#clock=resolveRecoveryRuntimeClock(c.preciseClock,c.sharedClock);
@@ -304,6 +310,19 @@ export class ProtectedRecoveryRuntimeAdmission {
         status:channel(d.writer,'/v1/lifecycle/ordinary-writer','nexowire.lifecycle.ordinary-writer.provider.v1',r,this.#clock),
         history:channel(d.writer,'/v1/lifecycle/ordinary-writer','nexowire.lifecycle.ordinary-writer.provider.v1',r,this.#clock,'payload',d.historicalSupervisorStatusPipe),
         issuance:channel(d.issuance,'/v1/lifecycle/ack-issuance','nexowire.lifecycle.consume-ack-issuance.provider.v1',r,this.#clock)});
+    }
+    if(c.installerObserver!==undefined){
+      const x=c.installerObserver,d=c.durableOperations,eff=d?.ordinaryEffect,ap=x.approved,review=ap?.runtime,helper=ap?.helperPin;
+      if(!d||!eff||!this.#effect?.installerIntent||this.#effect.installerRollback||!review||!helper)deny('INSTALLER_OBSERVER_ENROLLMENT_DENIED');
+      const observer=Object.freeze({...x.observer});publicKey(observer);
+      const forbidden=[...pins,eff!.consentKey.spkiSha256,eff!.signerKey.spkiSha256,
+        ...[c.directory,c.ack,d!.writer,d!.issuance,...writers.map(w=>c.participants[w])].flatMap(ep=>[ep.serverSpkiSha256,sha(new X509Certificate(ep.clientCertificatePem).publicKey.export({type:'spki',format:'der'}))])];
+      if(forbidden.includes(observer.spkiSha256)||sha(new X509Certificate(c.participants.MANUAL.clientCertificatePem).raw)!==this.#effect!.principal||
+        ![ap.approvedStateSha256,ap.sqliteTreeSha256,review.manifestSha256,helper.sha256,helper.signerSha256].every(nonzero)||
+        review.reader!=='sqlite-only'||review.schemaVersion!==1||!Number.isSafeInteger(review.releaseSequence)||review.releaseSequence<1||
+        !/^[0-9a-f]{40}$/.test(review.sourceCommit)||!Number.isSafeInteger(ap.sqliteRecords)||ap.sqliteRecords<0)
+        deny('INSTALLER_OBSERVER_ENROLLMENT_DENIED');
+      this.#installerObserver=Object.freeze({observer,approved:Object.freeze({...ap,runtime:Object.freeze({...review}),helperPin:Object.freeze({...helper})})});
     }
     this.#directory=channel(c.directory,'/v1/lifecycle/owner-directory',admissionDomain,r,this.#clock);this.#directoryProof=channel(c.directory,'/v1/lifecycle/owner-directory',proofDomain,r,this.#clock);this.#ack=channel(c.ack,'/v1/lifecycle/ack',admissionDomain,r,this.#clock);
   }
@@ -409,6 +428,43 @@ export class ProtectedRecoveryRuntimeAdmission {
     const i=this.#effect?.installerIntent;
     if(!i)return deny('INSTALLER_EFFECT_ENROLLMENT_DENIED');
     return verifyInstallerOrdinaryIntent(i.binding,operation,i.original);
+  }
+  hasAuthenticatedInstallerObserverEnrollment():boolean{return this.#installerObserver!==undefined;}
+  /** Read only through the EXISTING pinned MANUAL writer-evidence RPC.
+   * No caller callback, URL, key, alternate transport or raw proof export.
+   * The remote MANUAL service must independently obtain the native observation
+   * and the existing independent observer's inner signature. No action fallback.
+   */
+  async observeAuthenticatedInstallerCorrespondence(input:InstallerObserverCorrespondenceInput,
+    guard:Pick<HelperRollbackGuardConfig,'observerPublicKeyPem'|'approved'>,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();
+    const e=this.#installerObserver,f=this.#effect,i=f?.installerIntent;
+    if(!e||!i||f.installerRollback||this.#effectAttempted||guard.observerPublicKeyPem!==e.observer.publicKeyPem||
+      !same(guard.approved,e.approved)||!same(input.binding,i.binding))return deny('INSTALLER_OBSERVER_ENROLLMENT_DENIED');
+    const operation=Object.freeze({...input.operation,head:Object.freeze({...input.operation.head})});
+    this.verifyEnrolledInstallerIntent(operation);
+    verifyInstallerOrdinaryIntent(input.binding,operation,input.original);
+    const scope=Object.freeze(this.#ordinaryScope(operation)),preparation=Object.freeze({...object(parse(json(input.preparation)))});
+    // Lazy dependency: existing rollback owner fixtures do not need the new
+    // observer action or any additional runtime loader during their acceptance.
+    const {observeInstallerLedgerSqliteCorrespondence}=await import('./installer-observer-correspondence.js');
+    signal?.throwIfAborted();if(this.#effectAttempted)return deny('INSTALLER_OBSERVER_ENROLLMENT_DENIED');
+    const result=await observeInstallerLedgerSqliteCorrespondence({
+      authorityId:this.#r.authorityId,storeId:this.#r.storeId,deviceId:this.#r.deviceId,
+      observerPublicKeyPem:e.observer.publicKeyPem,approved:e.approved,clock:this.#clock,
+      requestProof:async(challenge,active)=>{
+        const reply=await this.#writers.MANUAL('READ_INSTALLER_OBSERVER_CORRESPONDENCE',{
+          writer:'MANUAL',scope,challenge,observerSpkiSha256:e.observer.spkiSha256
+        },active);
+        fields(reply.value,['payload','proof']);
+        if(typeof reply.value.payload!=='string'||Buffer.byteLength(reply.value.payload)>8192)return deny('INSTALLER_OBSERVER_REPLY_DENIED');
+        const inner=object(parse(reply.value.payload));
+        if(typeof inner.expiresMs!=='number'||inner.expiresMs>reply.expiresMs)return deny('INSTALLER_OBSERVER_REPLY_DENIED');
+        reply.assertFresh();return reply.value;
+      }
+    },{binding:i.binding,original:i.original,operation,preparation},signal);
+    signal?.throwIfAborted();if(this.#effectAttempted)return deny('INSTALLER_OBSERVER_ENROLLMENT_DENIED');
+    return result;
   }
   async consumeInstallerEffectForProtectedHost(input:OrdinaryWriterOperation,issueEvidence:Uint8Array,consumeEvidence:Uint8Array,signal?:AbortSignal){
     const operation=Object.freeze({...input,head:Object.freeze({...input.head})});
