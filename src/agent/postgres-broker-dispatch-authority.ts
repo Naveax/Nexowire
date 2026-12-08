@@ -272,6 +272,7 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
   async reviewAnchoredCoreOperationLocked(db:DispatchStoreConnection,provider:ProtectedRecoveryRuntimeAdmission,input:Readonly<{
     participant:OperationParticipantReviewIdentity;head:Head;phase:'BEGIN'|'COMMIT'|'RELEASE';
     request:BrokerDispatchRequest;brokerId:string;beginNonce:string;dispatchId?:string;commitNonce?:string;
+    authenticatedCredential?:AuthenticatedDispatchCredential;
   }>,signal?:AbortSignal){
     assertOutsideLegacyObserver();signal?.throwIfAborted();
     const i=structuredClone(input),op=frozenRequest(i.request),s=op.scope,r=i.participant.registration;
@@ -310,6 +311,15 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
              brokerId:claim.broker_id,commitNonce:claim.commit_nonce,request:op,reservedAtMs:integer(claim.reserved_at_ms,1)},before.checkedAtMs))return bad();
       }else if(claim.state!=='RESERVED'||claim.commit_nonce!==null||i.commitNonce!==undefined)return bad();
     }
+    // Reuse the existing operator-owned credential fence, in the same
+    // grant/claim -> credential order as actual BEGIN/COMMIT. A release is
+    // historical and must not become a new credential activation.
+    const credential=i.phase==='RELEASE'?undefined:this.credential(i.authenticatedCredential);
+    if(credential){
+      if(credential.certificateSha256!==i.participant.principalSha256)return bad();
+      const broker=brokerSchema.parse({verified:true,brokerId:i.brokerId,ownerId:s.ownerId,deviceId:s.deviceId,deviceEpoch:s.deviceEpoch,sessionEpoch:s.sessionEpoch,ownerEpoch:s.ownerEpoch,generation:s.expectedGeneration});
+      await this.lockCredential({db,now:async()=>before.checkedAtMs},op,broker,credential,i.phase==='COMMIT');
+    }
     if(i.phase!=='RELEASE')await this.completionPolicy({db,now:async()=>before.checkedAtMs},op);
     const after=await provider.reviewAnchoredOperationContextLocked(db,'CORE_WRITER',i.participant,i.head,this.recoveryWitness,signal);
     signal?.throwIfAborted();
@@ -317,6 +327,14 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
        before.expiresMs<=provider.runtimeClock().now()||after.expiresMs<=provider.runtimeClock().now())return bad();
     if(i.phase!=='RELEASE'&&s.requiredPrivilege==='ROOT'&&integer(grant.root_expires_ms,1)<=after.checkedAtMs)return bad();
     if(i.phase==='COMMIT'&&integer(claim?.reserve_expires_ms,1)<=after.checkedAtMs)return bad();
+    const finalGrant=await db.query('SELECT * FROM core_dispatch.grants WHERE authority_id=$1 AND device_id=$2',[this.authorityId,s.deviceId]);
+    const finalClaim=await db.query('SELECT * FROM core_dispatch.claims WHERE request_id=$1',[op.requestId]);
+    if(JSON.stringify(finalGrant.rows)!==JSON.stringify(rows.rows)||JSON.stringify(finalClaim.rows)!==JSON.stringify(claims.rows))return bad();
+    if(credential){
+      const broker=brokerSchema.parse({verified:true,brokerId:i.brokerId,ownerId:s.ownerId,deviceId:s.deviceId,deviceEpoch:s.deviceEpoch,sessionEpoch:s.sessionEpoch,ownerEpoch:s.ownerEpoch,generation:s.expectedGeneration});
+      await this.lockCredential({db,now:async()=>after.checkedAtMs},op,broker,credential,i.phase==='COMMIT');
+    }
+    signal?.throwIfAborted();if(Math.min(before.expiresMs,after.expiresMs)<=provider.runtimeClock().now())return bad();
     return Object.freeze({status:'CORE_OPERATION_CORRESPONDENCE_ONLY' as const,phase:i.phase,
       nativeCustodyVerified:false as const,runtimeAuthorized:false as const,effectAuthorized:false as const,settlementAuthorized:false as const});
   }

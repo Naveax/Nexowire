@@ -153,7 +153,7 @@ export function createProtectedHubTransferRuntime(config:ProtectedTransferAuthor
  * The protected OS callback is mandatory; a signed RPC ACK alone is NOT
  * authority to execute a Windows effect. */
 export function createProtectedNativeTransferAdmission(client:ProtectedTransferAuthorityClient,
-  withProtectedEffect:(binding:Readonly<LargeTransferBinding>,lease:Readonly<LargeTransferLease>,intent:Readonly<LargeTransferIntent>,claim:Readonly<TransferNativeClaim>,effect:()=>Promise<void>,contentBase64?:string)=>Promise<void>):Pick<NativeTransferAdmission,'admit'>{
+  withProtectedEffect:(binding:Readonly<LargeTransferBinding>,lease:Readonly<LargeTransferLease>,intent:Readonly<LargeTransferIntent>,claim:Readonly<TransferNativeClaim>,effect:()=>Promise<void>,contentBase64:string|undefined,settleCompletedWhileHeld:()=>Promise<void>)=>Promise<void>):Pick<NativeTransferAdmission,'admit'>{
   if(typeof withProtectedEffect!=='function')return fail('TRANSFER_AUTHORITY_NATIVE_GUARD_REQUIRED');
   return {async admit(raw,l,p,effect,contentBase64){
     const b=bind(raw),current=lease(l),i=intent(p,b);
@@ -166,17 +166,35 @@ export function createProtectedNativeTransferAdmission(client:ProtectedTransferA
       if(bytes.length!==i.length||bytes.toString('base64')!==contentBase64||createHash('sha256').update(bytes).digest('hex')!==i.sha256)return fail('TRANSFER_AUTHORITY_PAYLOAD_INVALID');
     }
     const c=await client.claimNativeEffect(b,current,i);
-    let active=true,called=false,done=false;
+    // The real native owner must keep the original process/job/namespace
+    // and receipt custody through the awaited settlement RPC and its own
+    // explicit finish. Returning from an effect callback is not that proof.
+    // This continuation supplies no native authority; an old guard that
+    // does not participate fails closed, with original pending retained.
+    let active=true,called=false,done=false,settlementStarted=false,settled=false,poisoned=false;
+    const invalid=():never=>{poisoned=true;return fail('TRANSFER_AUTHORITY_NATIVE_CALLBACK_INVALID');};
     try{
-      await withProtectedEffect(b,current,i,c,async()=>{if(!active||called)fail('TRANSFER_AUTHORITY_NATIVE_CALLBACK_INVALID');called=true;await effect();done=true;},contentBase64);
-      if(!called||!done)fail('TRANSFER_AUTHORITY_NATIVE_EFFECT_UNCONFIRMED');
+      await withProtectedEffect(b,current,i,c,async()=>{
+        if(!active||called||poisoned)invalid();called=true;
+        await effect();if(!active||poisoned)invalid();done=true;
+      },contentBase64,async()=>{
+        if(!active||!done||settlementStarted||poisoned)invalid();settlementStarted=true;
+        // Native owner invokes only after its actual live-custody checks,
+        // while holding the original scope. It must await the RPC and
+        // check custody through authenticated finish before returning.
+        await client.settleNativeEffect(b,current,i,c,'completed');
+        if(!active||poisoned)invalid();settled=true;
+      });
+      if(!called||!done||!settled||poisoned)fail('TRANSFER_AUTHORITY_NATIVE_EFFECT_UNCONFIRMED');
     }catch(e){
       active=false;
-      // Never retry, never turn UNKNOWN into no-effect proof or a fresh claim.
-      await client.settleNativeEffect(b,current,i,c,'unknown').catch(()=>undefined);
+      // A lost settlement response may already have committed SETTLED.
+      // Never retry completed, rewrite SETTLED, or assert NO_EFFECT. Only
+      // best-effort UNKNOWN on the original still-ACTIVE claim; its PG
+      // pending pointer remains until independent APPLIED/NO_EFFECT.
+      if(!settled)await client.settleNativeEffect(b,current,i,c,'unknown').catch(()=>undefined);
       throw e;
     }finally{active=false;}
-    await client.settleNativeEffect(b,current,i,c,'completed');
   }};
 }
 export interface ProtectedTransferAuthorityBackend extends LargeTransferAuthority {

@@ -176,12 +176,14 @@ export class PostgresHelperSelectionAuthority {
     const current=parseSelection(q.rows[0]);
     if(!same(current,expected))return bad();
     const isBegin=i.phase==='BEGIN_RUNTIME'||i.phase==='BEGIN_DEPLOYMENT';
+    let originalLeaseRows:Record<string,unknown>[]=[];
     if(isBegin){
       if(current.revision!==lease.expectedRevision||(lease.kind==='RUNTIME'&&!current.pin)||(req&&!same(req.expected,current)))return bad();
       if((await db.query('SELECT id FROM helper_selection.leases WHERE id=$1 OR request_id=$2',[lease.id,lease.requestId])).rows.length||
          (await db.query("SELECT id FROM helper_selection.leases WHERE authority_id=$1 AND device_id=$2 AND state<>'RELEASED'",values)).rows.length)return bad();
     }else{
       const rows=await db.query('SELECT * FROM helper_selection.leases WHERE id=$1 AND authority_id=$2 AND device_id=$3',[lease.id,...values]);
+      originalLeaseRows=rows.rows;
       const row=rows.rows[0];
       if(rows.rows.length!==1||!row||row.request_id!==lease.requestId||row.kind!==lease.kind||
          row.expected_revision!==lease.expectedRevision||!['ACTIVE','COMMITTED'].includes(String(row.state))||
@@ -198,6 +200,17 @@ export class PostgresHelperSelectionAuthority {
     const after=await provider.reviewAnchoredOperationContextLocked(db,role,i.participant,i.head,this.c.legacyWitness,signal);
     signal?.throwIfAborted();if(after.transactionIdentity!==before.transactionIdentity||after.transitionSha256!==before.transitionSha256||
        before.expiresMs<=provider.runtimeClock().now()||after.expiresMs<=provider.runtimeClock().now())return bad();
+    const finalGrant=await db.query('SELECT * FROM core_dispatch.grants WHERE authority_id=$1 AND device_id=$2',values);
+    const finalSelection=await db.query('SELECT * FROM helper_selection.selections WHERE authority_id=$1 AND device_id=$2',values);
+    if(JSON.stringify(finalGrant.rows)!==JSON.stringify(g.rows)||JSON.stringify(finalSelection.rows)!==JSON.stringify(q.rows))return bad();
+    if(isBegin){
+      if((await db.query('SELECT id FROM helper_selection.leases WHERE id=$1 OR request_id=$2',[lease.id,lease.requestId])).rows.length||
+         (await db.query("SELECT id FROM helper_selection.leases WHERE authority_id=$1 AND device_id=$2 AND state<>'RELEASED'",values)).rows.length)return bad();
+    }else{
+      const finalLease=await db.query('SELECT * FROM helper_selection.leases WHERE id=$1 AND authority_id=$2 AND device_id=$3',[lease.id,...values]);
+      if(JSON.stringify(finalLease.rows)!==JSON.stringify(originalLeaseRows))return bad();
+    }
+    signal?.throwIfAborted();if(Math.min(before.expiresMs,after.expiresMs)<=provider.runtimeClock().now())return bad();
     return Object.freeze({status:'HELPER_OPERATION_CORRESPONDENCE_ONLY' as const,writer:role,phase:i.phase,
       nativeCustodyVerified:false as const,runtimeAuthorized:false as const,effectAuthorized:false as const,settlementAuthorized:false as const});
   }

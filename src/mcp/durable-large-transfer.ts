@@ -144,10 +144,14 @@ export class DurableLargeTransfer {
   async inspect(id:string,scope:LargeTransferScope){const j=this.load(id,scope);await this.authority.assertGrant(j.binding);return view(j);}
   private uncertain(j:Job):never{try{this.cas(j,{...j,state:'UNKNOWN'});}catch{/* preserve a newer durable revision */}return deny('TRANSFER_MUTATION_UNKNOWN');}
   async step(id:string,scope:LargeTransferScope){
-    const j=this.load(id,scope);await this.current(j);
+    const j=this.load(id,scope);
+    // UNKNOWN/pending is reconciled only by recover(), never by step().
+    // In particular a zero-byte pending write has the old offset as its
+    // final offset; even an authority "current" call could settle it.
+    if(j.intent||(j.state!=='READY'&&j.state!=='VERIFIED'))return deny('TRANSFER_RECONCILIATION_REQUIRED');
+    await this.current(j);
     const b=j.binding;
     if(j.state==='VERIFIED')return this.publish(j);
-    if(j.state!=='READY'||j.intent)return deny('TRANSFER_RECONCILIATION_REQUIRED');
     const length=Math.min(CHUNK,b.size-j.offset);
     // Freeze the actual transport value before reserving or awaiting authority.
     // The exact original digest must match these bytes at target use. Future
@@ -166,7 +170,11 @@ export class DurableLargeTransfer {
       const stat=await this.remote.stat(b.targetDeviceId,b.stagePath);
       if(!stat||stat.type!=='file'||stat.size!==size)deny('TRANSFER_STAGE_UNVERIFIED');
       if(sha(await this.read(b,b.targetDeviceId,b.stagePath,p.offset,length,size))!==p.sha256)deny('TRANSFER_STAGE_UNVERIFIED');
-      await this.current(reserved);
+      // The old-offset check is not an advance permit. The existing PG
+      // authority advances only with independent original-claim APPLIED
+      // readback; a receipt or matching stage alone cannot clear pending.
+      await this.authority.assertGrant(b);
+      await this.authority.assertCurrent(b,j.lease,size);
       return view(this.cas(reserved,{...reserved,offset:size,stageCreated:true,intent:undefined,state:size===b.size?'VERIFIED':'READY'}));
     }catch{return this.uncertain(reserved);}
   }
