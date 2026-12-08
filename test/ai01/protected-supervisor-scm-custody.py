@@ -33,7 +33,7 @@ def main():
             while not result.exists() and time.monotonic()<end:time.sleep(.05)
             if not result.exists():raise RuntimeError((start.stdout,start.stderr,run(SC,'queryex',SERVICE,check=False).stdout))
             out=result.read_text(encoding='ascii');print(out,flush=True)
-            assert out=='NX_SCM_CUSTODY actual_service_sid_pid_dacl_closed_inventory_competing_writer_and_late_file_sticky_denial PASS'
+            assert out=='NX_SCM_CUSTODY actual_service_identity_inventory_measurement_and_late_file_sticky_denial PASS'
         finally:
             if created:
                 run(SC,'stop',SERVICE,check=False)
