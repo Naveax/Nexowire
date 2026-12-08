@@ -218,7 +218,7 @@ async function productObserverFixture(t,f,review,intent,input,baseline){
  const writers=['PRELOGIN_AGENT','NATIVE_AGENT','SYSTEM_HUB','BROKER','HELPER_RUNTIME','HELPER_DEPLOYMENT','MANUAL','SCHEDULER_FORWARD','SCHEDULER_RELEASE','TRANSFER_SOURCE','TRANSFER_TARGET','CORE_WRITER','OWNER_DIRECTORY'];
  const participants=Object.fromEntries(writers.map(w=>[w,w==='OWNER_DIRECTORY'?directory:key()]));
  const r={authorityId:randomUUID(),storeId:randomUUID(),ownerAccountId:randomUUID(),ownerEpoch:'4',
-  directoryHead:sha('directory'),deviceId:randomUUID(),installationLineageId:randomUUID(),resourceId:randomUUID(),
+  directoryHead:sha('directory'),deviceId:input.scheduled.observed.deviceId,installationLineageId:randomUUID(),resourceId:randomUUID(),
   bootId:randomUUID(),sessionEpoch:randomUUID(),generation:'7',directoryId:randomUUID(),directoryGeneration:'11',
   restoreEpoch:randomUUID(),registrationSha256:intent.binding.registrationSha256,installationId:randomUUID(),
   enrollmentId:randomUUID(),grantOwnerId:randomUUID(),deviceEpoch:randomUUID()};
@@ -361,6 +361,11 @@ test('P0 product preparation: same original attempt, signed NWJOB6 and both actu
  assert.equal(Object.isFrozen(actual),true);
  const {reviewInstallerProductObserverCorrespondence}=await import('../../scripts/native-installer-product-correspondence.mjs');
  const observer=await productObserverFixture(t,f,review,intent,input,baseline);
+ // A genuinely signed forward envelope for another enrolled device must not
+ // reach the MANUAL route, even though the original attempt is unchanged.
+ const foreignScheduled={...observed,deviceId:randomUUID()};
+ await assert.rejects(reviewInstallerProductObserverCorrespondence(review,intent,{...input,scheduled:{...scheduled,observed:foreignScheduled,forwardEnvelope:envelope({...payload,binding:foreignScheduled})}},observer),/INSTALLER_SCHEDULED_DEVICE_BINDING_DENIED/);
+ assert.equal(observer.calls(),0);assert.equal(observer.pipeBytes(),0);
  const combined=await reviewInstallerProductObserverCorrespondence(review,intent,input,observer);
  assert.equal(combined.correspondence.status,'INSTALLER_LEDGER_SQLITE_CORRESPONDENCE_MATCHED_STATUS_ONLY');
  assert.deepEqual(combined.preparation,actual);

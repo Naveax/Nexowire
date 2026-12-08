@@ -45,15 +45,16 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   deadline=GetTickCount64()+60000;
   status_handle=RegisterServiceCtrlHandlerExW(service_name,control_handler,NULL);if(!status_handle)return;
   report_status(SERVICE_START_PENDING,0);
-  wchar_t image[PATH_CAP],parent[PATH_CAP],root[PATH_CAP],a[PATH_CAP],b[PATH_CAP],extra[PATH_CAP],result[PATH_CAP];
+  wchar_t image[PATH_CAP],parent[PATH_CAP],root[PATH_CAP],a[PATH_CAP],b[PATH_CAP],extra[PATH_CAP],late[PATH_CAP],result[PATH_CAP];
   DWORD n=GetModuleFileNameW(NULL,image,PATH_CAP);
   if(!n||n>=PATH_CAP||wcscpy_s(parent,PATH_CAP,image)){report_status(SERVICE_STOPPED,ERROR_INVALID_DATA);return;}
   wchar_t *slash=wcsrchr(parent,L'\\');if(!slash){report_status(SERVICE_STOPPED,ERROR_INVALID_DATA);return;}*slash=0;
   if(swprintf_s(root,PATH_CAP,L"%ls\\payload",parent)<0||swprintf_s(a,PATH_CAP,L"%ls\\alpha.bin",root)<0||
      swprintf_s(b,PATH_CAP,L"%ls\\sub\\beta.bin",root)<0||swprintf_s(extra,PATH_CAP,L"%ls\\extra.bin",root)<0||
+     swprintf_s(late,PATH_CAP,L"%ls\\sub\\late",root)<0||
      swprintf_s(result,PATH_CAP,L"%ls\\result.txt",parent)<0){report_status(SERVICE_STOPPED,ERROR_INVALID_DATA);return;}
   report_status(SERVICE_RUNNING,0);
-  NX_SCM_IDENTITY identity={0};NX_SCM_INVENTORY inventory={0},second={0};NX_SCM_FILE_PIN pins[2]={0};
+  NX_SCM_IDENTITY identity={0};NX_SCM_INVENTORY inventory={0},second={0},third={0};NX_SCM_FILE_PIN pins[2]={0};
   const char *out="SCM_IDENTITY_DENIED";
   if(!nx_scm_identity_open(&identity,service_name,image)||!nx_scm_identity_live(&identity))goto done;
   out="INVENTORY_PIN_DENIED";
@@ -81,11 +82,25 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   if(!lab_write(extra,"extra"))goto done;
   out="UNLISTED_FILE_ACCEPTED";
   if(nx_scm_inventory_hold(&second,root,pins,2))goto done;
-  DeleteFileW(extra);
-  out="NX_SCM_CUSTODY actual_service_identity_inventory_measurement_and_late_file_sticky_denial PASS";
+  if(!DeleteFileW(extra))goto done;
+  out="LATE_SUBDIRECTORY_HOLD_DENIED";
+  if(!nx_scm_inventory_hold(&third,root,pins,2))goto done;
+  out="LATE_SUBDIRECTORY_SETUP_DENIED";
+  if(!CreateDirectoryW(late,NULL))goto done;
+  out="LATE_SUBDIRECTORY_ACCEPTED";
+  if(nx_scm_inventory_measure(&third,measured)||!third.failed||nx_ordinary_nonzero(measured))goto done;
+  out="LATE_SUBDIRECTORY_FAILURE_NOT_STICKY";
+  if(!RemoveDirectoryW(late)||nx_scm_inventory_live(&third))goto done;
+  out="OBSERVER_UNPROVISIONED_ACCEPTED";
+  NX_INSTALLER_OBSERVER_HOLD hold={0};NX_WORKER_LAUNCH owner={0};
+  NX_INSTALLER_LOCAL_HELD_MEASUREMENT local={0};NX_HELD_FILE ledger={0};
+  if(nx_installer_observer_hold_begin(&hold,&owner,&ledger,2500)||!hold.failed||
+     nx_installer_observer_hold_stage(&hold,NX_OBSERVER_BEFORE_MEASUREMENT,&local)||
+     nx_ordinary_nonzero(local.ledger_sha))goto done;
+  out="NX_SCM_CUSTODY measurement_late_file_late_subdirectory_sticky_and_unprovisioned_observer_denial PASS";
 done:
-  nx_scm_inventory_close(&second);nx_scm_inventory_close(&inventory);nx_scm_identity_close(&identity);
-  DeleteFileW(extra);lab_write(result,out);
+  nx_scm_inventory_close(&third);nx_scm_inventory_close(&second);nx_scm_inventory_close(&inventory);nx_scm_identity_close(&identity);
+  RemoveDirectoryW(late);DeleteFileW(extra);lab_write(result,out);
   Sleep(200);
   report_status(SERVICE_STOPPED,!strncmp(out,"NX_SCM_CUSTODY ",15)?0:ERROR_INVALID_DATA);
 }
