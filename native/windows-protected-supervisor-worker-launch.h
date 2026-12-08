@@ -276,10 +276,16 @@ static BOOL nx_installer_observer_runtime_live(NX_INSTALLER_OBSERVER_HOLD *h){
 }
 static BOOL nx_installer_observer_hold_begin(NX_INSTALLER_OBSERVER_HOLD *h,
     NX_WORKER_LAUNCH *s,NX_HELD_FILE *ledger,DWORD remaining_ms){
-  if(!h||!s||!nx_scm_runtime_owner_live(s->scm_owner))return nx_installer_observer_fail(h);
+  ULONGLONG start=GetTickCount64();
+  if(!h||!s||!remaining_ms||remaining_ms>2500||!nx_scm_runtime_owner_live(s->scm_owner))
+    return nx_installer_observer_fail(h);
   NX_SCM_RUNTIME_OWNER *o=s->scm_owner;
-  if(!nx_installer_observer_hold_begin_files(h,s,ledger,o->identity,o->inventory,o->manifest,o->signature,remaining_ms))
+  ULONGLONG elapsed=GetTickCount64()-start;
+  if(elapsed>=remaining_ms)return nx_installer_observer_fail(h);
+  if(!nx_installer_observer_hold_begin_files(h,s,ledger,o->identity,o->inventory,o->manifest,o->signature,(DWORD)(remaining_ms-elapsed)))
     return FALSE;
+  /* Clamp even if scheduling delayed the call into begin_files. */
+  if(h->until>start+remaining_ms)h->until=start+remaining_ms;
   h->runtime_owner=o;
   return nx_installer_observer_runtime_live(h)&&GetTickCount64()<h->until?TRUE:nx_installer_observer_fail(h);
 }
@@ -306,6 +312,71 @@ static BOOL nx_installer_observer_hold_finish(NX_INSTALLER_OBSERVER_HOLD *h){
   if(!nx_installer_observer_runtime_live(h)||!nx_installer_observer_hold_finish_files(h)||
      !nx_installer_observer_runtime_live(h)||GetTickCount64()>=h->until)return nx_installer_observer_fail(h);
   return TRUE;
+}
+/* Private same-process HANDLE handoff for the existing pre-start observer.
+ * The receiving CRT must adopt the duplicate, never the owner's original.
+ * This is NOT a cross-process relay, session attestation or new authority.
+ * All reads and native rehashes must be serialized: DuplicateHandle shares
+ * the file object's seek position. The actual Python process attachment
+ * still requires independently authenticated signed process custody. */
+typedef struct NX_INSTALLER_LEDGER_VIEW {
+  NX_INSTALLER_OBSERVER_HOLD *hold;
+  HANDLE guard,view;
+  DWORD thread;
+  BOOL attached,finished,failed;
+} NX_INSTALLER_LEDGER_VIEW;
+static BOOL nx_installer_ledger_view_fail(NX_INSTALLER_LEDGER_VIEW *v){
+  if(v){v->failed=TRUE;nx_installer_observer_fail(v->hold);}
+  return FALSE;
+}
+static BOOL nx_installer_ledger_view_live(NX_INSTALLER_LEDGER_VIEW *v,HANDLE crt_handle){
+  FILE_ID_INFO id={0};NX_INSTALLER_OBSERVER_HOLD *h=v?v->hold:NULL;
+  if(!v||!v->attached||v->failed||v->finished||v->thread!=GetCurrentThreadId()||
+     !h||h->failed||h->finished||!h->attached||!h->owner||!h->owner->observer_active||
+     GetTickCount64()>=h->until||!active()||crt_handle!=v->view||!v->guard||!h->ledger||
+     h->ledger->file!=h->ledger_handle||!nx_r6_archive_same_id(&h->ledger->id,&h->ledger_id)||
+     !nx_noninheritable(crt_handle)||!nx_no_reparse(crt_handle)||
+     !CompareObjectHandles(v->guard,crt_handle)||!CompareObjectHandles(v->guard,h->ledger_handle)||
+     !GetFileInformationByHandleEx(crt_handle,FileIdInfo,&id,sizeof(id))||
+     !nx_r6_archive_same_id(&id,&h->ledger_id)||!nx_v6_recheck_file(h->ledger)||
+     memcmp(h->ledger->sha256,h->baseline.ledger_sha,32)||
+     !nx_supervisor_protected_file_acl(crt_handle)||GetTickCount64()>=h->until)
+    return nx_installer_ledger_view_fail(v);
+  return TRUE;
+}
+/* On success caller owns view via its receiving CRT. Guard stays native;
+ * never close a stale/reused numeric descriptor on the caller's behalf. */
+static BOOL nx_installer_ledger_view_open(NX_INSTALLER_LEDGER_VIEW *v,
+    NX_INSTALLER_OBSERVER_HOLD *h,HANDLE *out){
+  if(out)*out=NULL;
+  if(!v||!h||!out||v->attached||v->failed||v->finished||!h->attached||h->failed||h->finished||
+     h->next_stage||GetTickCount64()>=h->until||!h->ledger_handle)return nx_installer_ledger_view_fail(v);
+  v->hold=h;v->thread=GetCurrentThreadId();
+  HANDLE self=GetCurrentProcess();
+  if(!DuplicateHandle(self,h->ledger_handle,self,&v->guard,0,FALSE,DUPLICATE_SAME_ACCESS)||
+     !DuplicateHandle(self,h->ledger_handle,self,&v->view,0,FALSE,DUPLICATE_SAME_ACCESS)){
+    if(v->guard)CloseHandle(v->guard);
+    v->guard=NULL;return nx_installer_ledger_view_fail(v);
+  }
+  v->attached=TRUE;
+  if(!nx_installer_ledger_view_live(v,v->view)){
+    CloseHandle(v->view);CloseHandle(v->guard);v->view=NULL;v->guard=NULL;return FALSE;
+  }
+  *out=v->view;return TRUE;
+}
+/* AI03 finish_observation mapping: actual borrowed CRT HANDLE identity
+ * checked immediately before the existing explicit native finish. No sixth
+ * stage and no deadline renewal. Caller must keep its FD open until exit. */
+static BOOL nx_installer_ledger_view_finish(NX_INSTALLER_LEDGER_VIEW *v,HANDLE crt_handle){
+  if(!nx_installer_ledger_view_live(v,crt_handle)||!nx_installer_observer_hold_finish(v->hold))
+    return nx_installer_ledger_view_fail(v);
+  v->finished=TRUE;return TRUE;
+}
+static void nx_installer_ledger_view_close(NX_INSTALLER_LEDGER_VIEW *v){
+  if(!v)return;
+  if(!v->finished)nx_installer_ledger_view_fail(v);
+  if(v->guard)CloseHandle(v->guard);
+  v->guard=NULL;v->view=NULL;v->attached=FALSE;
 }
 /* Only a fresh installer owner may attach rollback custody. Forward
  * archive and current ledger are held independently and cannot alias any

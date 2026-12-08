@@ -37,7 +37,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Compile and exercise new five-stage local observer hold only
+      - name: Compile and exercise new ledger CRT custody view only
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
@@ -62,7 +62,7 @@ jobs:
             [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
             & cmd.exe /d /c $batch
             if($LASTEXITCODE -ne 0){throw 'SCM_BUILD_FAILED'}
-            & python -u (Join-Path $repo 'test/ai01/protected-supervisor-scm-custody.py') $exe observer-only
+            & python -u (Join-Path $repo 'test/ai01/protected-supervisor-scm-custody.py') $exe ledger-view-only
             if($LASTEXITCODE -ne 0){throw 'SCM_CUSTODY_FAILED'}
             & (Join-Path $repo 'scripts/build-windows-protected-supervisor.ps1') -OutputDirectory (Join-Path $work 'stage') -InstallerSourceRoot $ai05 -ClockSourceRoot $ai02
             if($LASTEXITCODE -ne 0){throw 'STAGING_FAILED'}

@@ -3,6 +3,8 @@
 #define wmain nx_installer_review_entry_not_called
 #include "windows-native-installer.c"
 #undef wmain
+#include <io.h>
+#include <fcntl.h>
 #include "windows-recovery-precise-clock-load-custody.h"
 #include "../../native/windows-protected-supervisor-worker-launch.h"
 static wchar_t service_name[]=L"NexowireProtectedSupervisorLab";
@@ -83,6 +85,50 @@ done:
   if(files){for(DWORD n=0;n<16;n++)nx_v6_close_file(&files[n]);HeapFree(GetProcessHeap(),0,files);}
   nx_scm_inventory_close(&inv);return ok;
 }
+/* Scoped local CRT handoff acceptance, no signed observer session claim. */
+static BOOL lab_ledger_view(NX_SCM_IDENTITY *identity,const wchar_t *root,const wchar_t *parent,
+    NX_SCM_FILE_PIN *pins){
+  NX_SCM_INVENTORY inv={0};NX_INSTALLER_RELEASE_CUSTODY artifacts={0};
+  NX_HELD_FILE *files=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,16*sizeof(NX_HELD_FILE));
+  NX_HELD_FILE *refs[13]={0};NX_WORKER_LAUNCH owner={0};
+  NX_INSTALLER_OBSERVER_HOLD hold={0};NX_INSTALLER_LEDGER_VIEW view={0};
+  wchar_t file[PATH_CAP];BYTE digest[32];BOOL ok=FALSE;int fd=-1;HANDLE raw_handle=NULL;
+  if(!files||!nx_scm_inventory_hold(&inv,root,pins,2))goto done;
+  for(DWORD n=0;n<16;n++){
+    char raw[32];int len=sprintf_s(raw,sizeof(raw),"observer-fixture-%lu",(unsigned long)n);
+    if(len<=0||swprintf_s(file,PATH_CAP,L"%ls\\obs%02lu.bin",parent,(unsigned long)n)<0||
+       !nx_installer_sha256((const BYTE*)raw,(DWORD)len,digest)||!nx_v6_hold_file(file,digest,&files[n]))goto done;
+    if(n<13)refs[n]=&files[n];
+  }
+  if(!nx_installer_release_attach(&artifacts,refs))goto done;
+  NX_INSTALLER_ORIGINAL_INTENT intent={0};NX_ORDINARY_BINDING binding={0};
+  intent.action=2;strcpy_s(intent.attempt_id,sizeof(intent.attempt_id),"12345678-1234-1234-1234-123456789abc");
+  memset(intent.nonce,1,32);memset(intent.registration,2,32);memset(intent.file_identity,3,32);
+  memset(intent.ledger_evidence,4,32);memset(intent.policy,5,32);memset(binding.scope,6,32);
+  memcpy(binding.operation_nonce,intent.nonce,32);
+  if(!nx_installer_release_digest(&artifacts,intent.release_set)||!nx_installer_intent_digest(&intent,binding.intent)||
+     !nx_worker_attach_installer(&owner,&artifacts,&intent,&binding)||
+     !nx_installer_observer_hold_begin_files(&hold,&owner,&files[13],identity,&inv,&files[14],&files[15],2500)||
+     !nx_installer_ledger_view_open(&view,&hold,&raw_handle))goto done;
+  fd=_open_osfhandle((intptr_t)raw_handle,_O_RDONLY|_O_BINARY|_O_NOINHERIT);
+  if(fd<0){CloseHandle(raw_handle);goto done;}
+  if(!nx_installer_ledger_view_live(&view,(HANDLE)_get_osfhandle(fd)))goto done;
+  char data[64]={0};int got;
+  if(_lseeki64(fd,0,SEEK_SET)!=0||(got=_read(fd,data,sizeof(data)))<=0||
+     !nx_installer_sha256((const BYTE*)data,(DWORD)got,digest)||
+     memcmp(digest,hold.baseline.ledger_sha,32)||
+     !nx_installer_ledger_view_live(&view,(HANDLE)_get_osfhandle(fd)))goto done;
+  /* Even identical bytes in another file are not the same held object. */
+  if(nx_installer_ledger_view_live(&view,files[12].file)||!view.failed||!hold.failed||!owner.unknown)goto done;
+  nx_installer_ledger_view_close(&view);_close(fd);fd=-1;
+  if(!nx_v6_recheck_file(&files[13]))goto done;
+  ok=TRUE;
+done:
+  if(fd>=0)_close(fd);
+  nx_installer_ledger_view_close(&view);
+  if(files){for(DWORD n=0;n<16;n++)nx_v6_close_file(&files[n]);HeapFree(GetProcessHeap(),0,files);}
+  nx_scm_inventory_close(&inv);return ok;
+}
 static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   (void)argc;(void)argv;
   deadline=GetTickCount64()+60000;
@@ -106,6 +152,14 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
    * Old namespace fixture stays available for future inventory changes. */
   wchar_t marker[PATH_CAP];
   if(swprintf_s(marker,PATH_CAP,L"%ls\\observer-only",parent)<0)goto done;
+  wchar_t fd_marker[PATH_CAP];
+  if(swprintf_s(fd_marker,PATH_CAP,L"%ls\\ledger-view-only",parent)<0)goto done;
+  if(GetFileAttributesW(fd_marker)!=INVALID_FILE_ATTRIBUTES){
+    out="LEDGER_CRT_VIEW_DENIED";
+    if(!lab_ledger_view(&identity,root,parent,pins))goto done;
+    out="NX_SCM_CUSTODY ledger_crt_duplicate_raw_identity_substitution_and_owner_lifetime PASS";
+    goto done;
+  }
   if(GetFileAttributesW(marker)!=INVALID_FILE_ATTRIBUTES){
     out="OBSERVER_FIVE_STAGE_LOCAL_HOLD_DENIED";
     if(!lab_observer_files(&identity,root,parent,pins))goto done;
