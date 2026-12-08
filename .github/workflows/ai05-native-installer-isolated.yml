@@ -80,11 +80,12 @@ jobs:
             'scripts/ai05-signed-sqlite-helper-review.ts'='bc74bfd70cdc6c92c88f992aa2c12775e1c527c1'
             'scripts/ai02-signed-sqlite-rollback-review.ts'='0be381cafd8c99fbb99e1bb082752b0f0a563bbe'
             'scripts/ai02-offline-recovery-evidence.ts'='b1633ccab142c9c04e27c709561b5b366f9c1d8e'
+            'src/hub/sqlite-rollback-offline-evidence.ts'='0b1e39e22e8621a6eece4b32b92f2128b4f4b8e5'
           }
           foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "EXISTING_VERIFIER_PIN $p"}}
           $measurement=node -e "const {execFileSync}=require('node:child_process');const {createHash}=require('node:crypto');process.stdout.write(createHash('sha256').update(execFileSync('git',['show','HEAD:scripts/installer-correspondence-measurement.mjs'])).digest('hex'))"
           if($LASTEXITCODE -ne 0){throw 'AI03_MEASUREMENT_HASH_FAILED'}
-          if($measurement -cne '29f72b94ab20ed06c8f42e03d8d9d4313cb57246fb528fad9df16a0747cb2690'){throw 'AI03_MEASUREMENT_EXACT_BYTES_MISMATCH'}
+          if($measurement -cne '0d381f8b8a395da37aec8fe861de00a68013880e511747d9ef440c04d8d23252'){throw 'AI03_MEASUREMENT_EXACT_BYTES_MISMATCH'}
           node --check scripts/installer-correspondence-measurement.mjs
           if($LASTEXITCODE -ne 0){throw 'AI03_MEASUREMENT_PARSE_FAILED'}
           node --check scripts/native-installer-product-correspondence.mjs
