@@ -20,13 +20,21 @@ def main():
         root=Path(tmp);exe=root/'nx-scm-lab.exe';shutil.copyfile(sys.argv[1],exe)
         payload=root/'payload';payload.mkdir();sub=payload/'sub';sub.mkdir()
         (payload/'alpha.bin').write_bytes(b'alpha');(sub/'beta.bin').write_bytes(b'beta')
-        observer=len(sys.argv)==3 and sys.argv[2] in ('observer-only','ledger-view-only','process-view-only')
+        observer=len(sys.argv)==3 and sys.argv[2] in ('observer-only','ledger-view-only','process-view-only','transfer-process-only')
         ledger_view=observer and sys.argv[2]=='ledger-view-only'
         process_view=observer and sys.argv[2]=='process-view-only'
+        transfer_view=observer and sys.argv[2]=='transfer-process-only'
         if observer:
             (root/(sys.argv[2])).write_bytes(b'local fixture only')
             for n in range(16):(root/f'obs{n:02}.bin').write_bytes(f'observer-fixture-{n}'.encode('ascii'))
+        if transfer_view:
+            source=root/'source.bin';source.touch()
+            run(str(Path(os.environ['SystemRoot'])/'System32/fsutil.exe'),'sparse','setflag',str(source))
+            with source.open('r+b') as f:f.truncate(4*1024**3)
+            (root/'stage.part').touch()
         for d in (root,payload,sub):acl(d,True)
+        if transfer_view:
+            for f in (root/'source.bin',root/'stage.part'):acl(f)
         if observer:
             for f in [root/(sys.argv[2]),*(root.glob('obs*.bin'))]:acl(f)
         for f in (exe,payload/'alpha.bin',sub/'beta.bin'):acl(f)
@@ -44,6 +52,7 @@ def main():
             expected=('NX_SCM_CUSTODY observer_five_stage_local_hold_distinct_raw_codec_and_early_exit_denial PASS' if observer else 'NX_SCM_CUSTODY measurement_late_file_late_subdirectory_sticky_and_unprovisioned_observer_denial PASS')
             if ledger_view:expected='NX_SCM_CUSTODY ledger_crt_duplicate_raw_identity_substitution_and_owner_lifetime PASS'
             if process_view:expected='NX_SCM_CUSTODY remote_process_object_ledger_and_exit_denial PASS'
+            if transfer_view:expected='NX_SCM_CUSTODY transfer_4gib_source_empty_stage_remote_identity_original_owner_denial PASS'
             assert out==expected
         finally:
             if created:

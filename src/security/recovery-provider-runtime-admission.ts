@@ -33,6 +33,12 @@ export {validateRecoveryRuntimeFreshness,checkRecoveryClockContinuity,createReco
 export type {RecoveryClockSample,RecoveryPreciseClockConfig} from './recovery-runtime-clock.js';
 const writers=['PRELOGIN_AGENT','NATIVE_AGENT','SYSTEM_HUB','BROKER','HELPER_RUNTIME','HELPER_DEPLOYMENT','MANUAL','SCHEDULER_FORWARD','SCHEDULER_RELEASE','TRANSFER_SOURCE','TRANSFER_TARGET','CORE_WRITER','OWNER_DIRECTORY'] as const;
 type Writer=typeof writers[number];
+// These products require their own native/PG authority, not R9 generic effect.
+const operationSpecificWriters=['CORE_WRITER','HELPER_RUNTIME','HELPER_DEPLOYMENT','TRANSFER_SOURCE','TRANSFER_TARGET','SCHEDULER_FORWARD','SCHEDULER_RELEASE'] as const;
+export type OperationSpecificReviewWriter=typeof operationSpecificWriters[number];
+export type OperationParticipantReviewIdentity=Readonly<{
+  registration:RecoveryRuntimeRegistration;tenantId:string;principalSha256:string;participantSignerSpkiSha256:string;
+}>;
 const scopeIds=['authorityId','storeId','ownerAccountId','deviceId','installationLineageId','resourceId','bootId','sessionEpoch','authorizationId','attemptId','requestId'] as const;
 const scopeHashes=['directoryHead','transactionSha256','challenge','requestSha256','bindingSha256','signerSpkiSha256'] as const;
 const signedScopeFields=[...scopeIds,...scopeHashes,'ownerEpoch','generation','purpose','deadlineMs'];
@@ -242,6 +248,7 @@ export class ProtectedRecoveryRuntimeAdmission {
   readonly #ack:ReturnType<typeof channel>;
   readonly #writers:Readonly<Record<Writer,ReturnType<typeof channel>>>;
   readonly #writerKeys:Readonly<Record<Writer,KeyObject>>;
+  readonly #participantReviewCerts:Readonly<Record<Writer,string>>;
   readonly #directoryKey:KeyObject;
   readonly #ackPublic:PublicSigner;
   readonly #durable?:Readonly<{tenantId:string;fileIdentitySha256:string;writer:ReturnType<typeof channel>;history:ReturnType<typeof channel>;status:ReturnType<typeof channel>;issuance:ReturnType<typeof channel>}>;
@@ -262,6 +269,7 @@ export class ProtectedRecoveryRuntimeAdmission {
     const pins=[...reserved];for(const w of writers){const x=c.participants[w];if(x.spkiSha256!==e.participants[w]?.spkiSha256||(w==='OWNER_DIRECTORY'?x.spkiSha256!==reserved[0]:reserved.includes(x.spkiSha256)))deny('WRITER_PIN_DENIED');if(w!=='OWNER_DIRECTORY')pins.push(x.spkiSha256);keys[w]=publicKey(x);clients[w]=channel(x,'/v1/lifecycle/writer-evidence',proofDomain,r,this.#clock);}
     if([c.directory,c.ack,...writers.map(w=>c.participants[w])].some(x=>pins.includes(x.serverSpkiSha256)))deny('TLS_SIGNER_SEPARATION_DENIED');
     this.#r=r;this.#w=e.witness;this.#w.bindRuntimeClock(this.#clock);this.#verifier=new ProtectedRecoveryBoundaryEvidence({...e,clock:this.#clock});this.#ackRegistration=ack;this.#writers=Object.freeze(clients);this.#writerKeys=Object.freeze(keys);this.#directoryKey=publicKey(c.directory);
+    this.#participantReviewCerts=Object.freeze(Object.fromEntries(writers.map(w=>[w,c.participants[w].clientCertificatePem])) as Record<Writer,string>);
     this.#ackPublic=Object.freeze({publicKeyPem:c.ack.publicKeyPem,spkiSha256:c.ack.spkiSha256});
     if(c.durableOperations!==undefined){
       const d=c.durableOperations;
@@ -483,6 +491,10 @@ export class ProtectedRecoveryRuntimeAdmission {
     const f=this.#effect,d=this.#durable;if(!f||!d||f.installerRollback||this.#effectAttempted)return deny('EFFECT_CHAIN_DENIED');
     const evidence=(v:Uint8Array)=>{if(!(v instanceof Uint8Array)||v.byteLength<32||v.byteLength>8192)return deny('EFFECT_EVIDENCE_DENIED');return Buffer.from(v).toString('base64url');};
     const operation=Object.freeze({...input,head:Object.freeze({...input.head})});
+    // A correctly hashed candidate from a product review must never enter
+    // generic reserve/ISSUE/CONSUME or burn a native response slot.
+    if(operationSpecificWriters.includes(operation.writer as OperationSpecificReviewWriter))
+      return deny('OPERATION_SPECIFIC_NATIVE_AUTHORITY_REQUIRED');
     if(f.installerIntent)this.verifyEnrolledInstallerIntent(operation);
     const scope=this.#ordinaryScope(operation),reservationSha256=digest(scope),issue=evidence(issueEvidence),consume=evidence(consumeEvidence);
     this.#effectAttempted=true;
@@ -729,6 +741,77 @@ export class ProtectedRecoveryRuntimeAdmission {
     if(!same(r,this.#r)||t.deviceId!==this.#r.deviceId||t.installationId!==this.#r.installationId||
        !uuid(t.bootEpoch)||!nonzero(this.#r.registrationSha256))
       deny('SCHEDULED_TASK_REGISTRATION_DENIED');
+  }
+  /** Reject-only matching against the actual immutable provider enrollment.
+   * The caller must independently authenticate the live peer, registration,
+   * and role-specific native custody. Matching configured pins is not proof
+   * that the caller holds the peer key, HANDLE, task or transaction lock.
+   */
+  assertOperationParticipantReviewIdentity(role:OperationSpecificReviewWriter,input:OperationParticipantReviewIdentity):void{
+    assertOutsideLegacyObserver();
+    const p=structuredClone(input),r=object(parse(json(p.registration)));
+    fields(r,registrationFields);
+    if(!operationSpecificWriters.includes(role)||!this.#durable||!same(r,this.#r)||
+       p.tenantId!==this.#durable.tenantId||!nonzero(p.principalSha256)||!nonzero(p.participantSignerSpkiSha256))
+      return deny('OPERATION_PARTICIPANT_REVIEW_DENIED');
+    const cert=new X509Certificate(this.#participantReviewCerts[role]);
+    if(sha(cert.raw)!==p.principalSha256||
+       sha(this.#writerKeys[role].export({type:'spki',format:'der'}))!==p.participantSignerSpkiSha256)
+      deny('OPERATION_PARTICIPANT_REVIEW_DENIED');
+  }
+  /** Additional scheduler-role identity comparison before the existing AI05
+   * registered-use adapter. The independent boot association, task/assignment
+   * custody and restore-safe consumption remain mandatory at that provider.
+   * No use-ledger call, reserve, release, signer or execution grant here.
+   */
+  assertRegisteredScheduledTaskParticipantReviewIdentity(role:'SCHEDULER_FORWARD'|'SCHEDULER_RELEASE',
+    current:RecoveryRuntimeRegistration,task:Readonly<{deviceId:string;installationId:string;bootEpoch:string}>,
+    participant:OperationParticipantReviewIdentity):void{
+    if(role!=='SCHEDULER_FORWARD'&&role!=='SCHEDULER_RELEASE')return deny('SCHEDULED_TASK_REGISTRATION_DENIED');
+    this.assertRegisteredScheduledTaskReviewIdentity(current,task);
+    if(!same(current,participant.registration))return deny('SCHEDULED_TASK_REGISTRATION_DENIED');
+    this.assertOperationParticipantReviewIdentity(role,participant);
+  }
+  /** Same caller-owned transaction, existing signed witness, status only.
+   * The caller already owns the authority/grant/claim or lease locks.
+   * PID/XID continuity is not independent tuple-lock attestation. No extra
+   * pool, lock acquisition, native callback, signer, mutation or permit.
+   */
+  async reviewAnchoredOperationContextLocked(db:DispatchStoreConnection,role:OperationSpecificReviewWriter,
+    participant:OperationParticipantReviewIdentity,inputHead:Head,witness:ProtectedRecoveryWitnessReadback,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();
+    const p=structuredClone(participant),h=Object.freeze({...inputHead}),r=this.#r,start=this.#clock.sample();
+    this.assertOperationParticipantReviewIdentity(role,p);
+    fields(object(h),['sequence','hash']);
+    if(witness!==this.#w||!sequence(h.sequence)||!nonzero(h.hash))return deny('OPERATION_REVIEW_ANCHOR_DENIED');
+    const one=async(sql:string,values?:unknown[])=>{
+      signal?.throwIfAborted();const result=await db.query(sql,values);
+      if(result.rows.length!==1||!result.rows[0])return deny('OPERATION_REVIEW_TRANSACTION_DENIED');
+      return result.rows[0];
+    };
+    const identity=async()=>{
+      const v=await one("SELECT pg_backend_pid()::text AS pid,pg_current_xact_id_if_assigned()::text AS xid");
+      if(!positive(v.pid)||!positive(v.xid))return deny('OPERATION_REVIEW_TRANSACTION_DENIED');
+      return String(v.pid)+'/'+String(v.xid);
+    };
+    const anchor=async()=>{
+      const v=await one("SELECT lifecycle_store_id,lifecycle_sequence::text AS lifecycle_sequence,lifecycle_head,max_seen_ms::text AS max_seen_ms,FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint::text AS now_ms FROM core_dispatch.authorities WHERE authority_id=$1",[r.authorityId]);
+      if(v.lifecycle_store_id!==r.storeId||v.lifecycle_sequence!==h.sequence||v.lifecycle_head!==h.hash||
+         !positive(v.max_seen_ms)||!positive(v.now_ms)||BigInt(v.max_seen_ms)>BigInt(v.now_ms)||
+         !Number.isSafeInteger(Number(v.now_ms)))return deny('OPERATION_REVIEW_ANCHOR_DENIED');
+      return {maxSeenMs:v.max_seen_ms,now:Number(v.now_ms)};
+    };
+    const transactionIdentity=await identity(),before=await anchor(),current=await this.#w.current(),after=await anchor();
+    const lastIdentity=await identity(),time=this.#clock.checked(start);
+    if(lastIdentity!==transactionIdentity||before.maxSeenMs!==after.maxSeenMs||after.now<before.now||
+       current.authorityId!==r.authorityId||current.storeId!==r.storeId||current.state!=='COMMITTED'||
+       !same(current.head,h)||current.ownerAccountId!==r.ownerAccountId||current.ownerEpoch!==r.ownerEpoch||
+       current.directoryHead!==r.directoryHead||!nonzero(current.transitionSha256))return deny('OPERATION_REVIEW_ANCHOR_DENIED');
+    const expiresMs=Math.min(current.expiresMs,start.wallMs+2500);
+    signal?.throwIfAborted();if(expiresMs<=time.expiryNow)return deny('OPERATION_REVIEW_ANCHOR_DENIED');
+    return Object.freeze({status:'ANCHORED_OPERATION_CONTEXT_REVIEW_ONLY' as const,transactionIdentity,
+      transitionSha256:current.transitionSha256,checkedAtMs:after.now,expiresMs,
+      nativeCustodyVerified:false as const,runtimeAuthorized:false as const,effectAuthorized:false as const,settlementAuthorized:false as const});
   }
   /** Share the exact configured clock, not a caller timestamp or new loader. */
   runtimeClock():RuntimeClock{return this.#clock;}

@@ -181,6 +181,73 @@ done:
   if(files){for(DWORD n=0;n<16;n++)nx_v6_close_file(&files[n]);HeapFree(GetProcessHeap(),0,files);}
   nx_scm_inventory_close(&inv);return ok;
 }
+/* Scoped Windows process readback: no child instructions, no signed peer,
+ * no transfer mutation. Actual 4GiB sparse object is supplied by LAB runner. */
+static BOOL lab_transfer_process(NX_SCM_IDENTITY *identity,const wchar_t *parent){
+  NX_TRANSFER_SOURCE_READBACK source={0};NX_TRANSFER_TARGET_STAGE_READBACK target={0};
+  NX_TRANSFER_READ_OBJECT over={0};HANDLE job=NULL,target_job=NULL,remote=NULL,stage_remote=NULL,original=NULL;
+  PROCESS_INFORMATION pi={0},ti={0};STARTUPINFOEXW si={0};SIZE_T bytes=0;BOOL attrs=FALSE,ok=FALSE;
+  LPPROC_THREAD_ATTRIBUTE_LIST list=NULL;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
+  wchar_t path[PATH_CAP],stage[PATH_CAP];FILE_ID_INFO source_id={0},stage_id={0},parent_id={0};
+  if(swprintf_s(path,PATH_CAP,L"%ls\\source.bin",parent)<0||
+     swprintf_s(stage,PATH_CAP,L"%ls\\stage.part",parent)<0)goto done;
+  HANDLE file=CreateFileW(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
+  if(file==INVALID_HANDLE_VALUE)goto done;
+  BOOL got=GetFileInformationByHandleEx(file,FileIdInfo,&source_id,sizeof(source_id));CloseHandle(file);if(!got)goto done;
+  file=CreateFileW(stage,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
+  if(file==INVALID_HANDLE_VALUE)goto done;
+  got=GetFileInformationByHandleEx(file,FileIdInfo,&stage_id,sizeof(stage_id));CloseHandle(file);if(!got)goto done;
+  file=CreateFileW(parent,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,NULL);
+  if(file==INVALID_HANDLE_VALUE)goto done;
+  got=GetFileInformationByHandleEx(file,FileIdInfo,&parent_id,sizeof(parent_id));CloseHandle(file);if(!got)goto done;
+  if(!nx_transfer_target_stage_pin_parent(&target,stage,&parent_id)||
+     nx_transfer_read_object_open(&over,path,&source_id,NX_TRANSFER_DEFAULT_BYTES+1,NX_TRANSFER_DEFAULT_BYTES))goto done;
+  job=CreateJobObjectW(NULL,NULL);target_job=CreateJobObjectW(NULL,NULL);if(!job||!target_job)goto done;
+  limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))goto done;
+  InitializeProcThreadAttributeList(NULL,1,0,&bytes);if(!bytes)goto done;
+  list=HeapAlloc(GetProcessHeap(),0,bytes);if(!list||!InitializeProcThreadAttributeList(list,1,0,&bytes))goto done;attrs=TRUE;
+  if(!UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&job,sizeof(job),NULL,NULL))goto done;
+  si.StartupInfo.cb=sizeof(si);si.lpAttributeList=list;
+  if(!CreateProcessW(identity->image,NULL,NULL,NULL,FALSE,CREATE_SUSPENDED|CREATE_NO_WINDOW|
+     EXTENDED_STARTUPINFO_PRESENT,NULL,NULL,&si.StartupInfo,&pi))goto done;
+  if(!SetInformationJobObject(target_job,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))goto done;
+  DeleteProcThreadAttributeList(list);attrs=FALSE;
+  if(!InitializeProcThreadAttributeList(list,1,0,&bytes))goto done;attrs=TRUE;
+  if(!UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&target_job,sizeof(target_job),NULL,NULL)||
+     !CreateProcessW(identity->image,NULL,NULL,NULL,FALSE,CREATE_SUSPENDED|CREATE_NO_WINDOW|
+     EXTENDED_STARTUPINFO_PRESENT,NULL,NULL,&si.StartupInfo,&ti))goto done;
+  ULONGLONG until=GetTickCount64()+5000;
+  if(!nx_transfer_process_readback_open(&source.read,identity,&pi.hProcess,&job,identity->image,path,&source_id,
+     NX_TRANSFER_DEFAULT_BYTES,NX_TRANSFER_DEFAULT_BYTES,until,&remote)||
+     !nx_transfer_process_readback_open(&target.read,identity,&ti.hProcess,&target_job,identity->image,stage,&stage_id,
+     0,NX_TRANSFER_DEFAULT_BYTES,until,&stage_remote))goto done;
+  if(!nx_transfer_target_stage_parent_live(&target)||!lab_write_denied(path)||!lab_write_denied(stage)||
+     !nx_transfer_process_readback_live(&source.read)||!nx_transfer_process_readback_live(&target.read))goto done;
+  /* Actual cross-role substitution: put the target file object into the
+   * source process table. Numeric values are never compared across processes. */
+  HANDLE foreign=NULL;
+  if(!DuplicateHandle(ti.hProcess,stage_remote,pi.hProcess,&foreign,GENERIC_READ,FALSE,0))goto done;
+  HANDLE saved=source.read.identity.remote;source.read.identity.remote=foreign;
+  if(nx_transfer_process_readback_live(&source.read)||!source.read.failed)goto done;
+  source.read.identity.remote=saved;
+  /* Original host slot loss is denied despite retained duplicate process. */
+  original=ti.hProcess;ti.hProcess=NULL;
+  BOOL denied=!nx_transfer_process_readback_live(&target.read)&&target.read.failed;
+  ti.hProcess=original;original=NULL;if(!denied)goto done;
+  ok=TRUE;
+done:
+  if(original)ti.hProcess=original;
+  if(pi.hProcess){TerminateProcess(pi.hProcess,1);WaitForSingleObject(pi.hProcess,2000);}
+  if(ti.hProcess){TerminateProcess(ti.hProcess,1);WaitForSingleObject(ti.hProcess,2000);}
+  nx_transfer_process_readback_close(&source.read);nx_transfer_target_stage_readback_close(&target);
+  nx_v6_close_file(&over.file);
+  if(pi.hProcess)CloseHandle(pi.hProcess);if(pi.hThread)CloseHandle(pi.hThread);
+  if(ti.hProcess)CloseHandle(ti.hProcess);if(ti.hThread)CloseHandle(ti.hThread);
+  if(job)CloseHandle(job);if(target_job)CloseHandle(target_job);
+  if(attrs)DeleteProcThreadAttributeList(list);if(list)HeapFree(GetProcessHeap(),0,list);
+  return ok;
+}
 static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   (void)argc;(void)argv;
   deadline=GetTickCount64()+60000;
@@ -208,6 +275,14 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   if(swprintf_s(fd_marker,PATH_CAP,L"%ls\\ledger-view-only",parent)<0)goto done;
   wchar_t process_marker[PATH_CAP];
   if(swprintf_s(process_marker,PATH_CAP,L"%ls\\process-view-only",parent)<0)goto done;
+  wchar_t transfer_marker[PATH_CAP];
+  if(swprintf_s(transfer_marker,PATH_CAP,L"%ls\\transfer-process-only",parent)<0)goto done;
+  if(GetFileAttributesW(transfer_marker)!=INVALID_FILE_ATTRIBUTES){
+    out="TRANSFER_PROCESS_READBACK_DENIED";
+    if(!lab_transfer_process(&identity,parent))goto done;
+    out="NX_SCM_CUSTODY transfer_4gib_source_empty_stage_remote_identity_original_owner_denial PASS";
+    goto done;
+  }
   if(GetFileAttributesW(process_marker)!=INVALID_FILE_ATTRIBUTES){
     out="OBSERVER_PROCESS_VIEW_DENIED";
     if(!lab_process_view(&identity,root,parent,pins))goto done;

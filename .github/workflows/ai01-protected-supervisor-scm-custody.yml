@@ -26,7 +26,7 @@ jobs:
           path: ai01
       - uses: actions/checkout@v4
         with:
-          ref: 23f76751f281c29d178205ba1d9b9a8520e84784
+          ref: 69dfa86b887cedecb7fef5b0ec1cbf3b3ee0a210
           persist-credentials: false
           path: ai02
       - uses: actions/checkout@v4
@@ -37,7 +37,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Compile and exercise new remote process ledger custody only
+      - name: Compile and exercise separate Transfer source and stage process readback
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
@@ -45,8 +45,8 @@ jobs:
           $ai02=(Resolve-Path ai02).Path
           $ai05=(Resolve-Path ai05).Path
           if((git -C $repo rev-parse HEAD).Trim() -cne '${{ github.sha }}'){throw 'HEAD_MISMATCH'}
-          if((git -C $repo rev-parse 'HEAD:src/security/recovery-provider-runtime-admission.ts').Trim() -cne '797169eeaceb78c8e94ac7e65be597cd5105cb3e'){throw 'OWNER_BLOB_MISMATCH'}
-          if((git -C $ai02 rev-parse HEAD).Trim() -cne '23f76751f281c29d178205ba1d9b9a8520e84784'){throw 'AI02_HEAD_MISMATCH'}
+          if((git -C $repo rev-parse 'HEAD:src/security/recovery-provider-runtime-admission.ts').Trim() -cne 'f9ae948336ba49916e166f3c44ebf9a943538b23'){throw 'OWNER_BLOB_MISMATCH'}
+          if((git -C $ai02 rev-parse HEAD).Trim() -cne '69dfa86b887cedecb7fef5b0ec1cbf3b3ee0a210'){throw 'AI02_HEAD_MISMATCH'}
           if((git -C $ai05 rev-parse HEAD).Trim() -cne '7e0f5a4fe21f40738155cf0ad29f9a30c1ae8c35'){throw 'AI05_HEAD_MISMATCH'}
           $work=Join-Path $env:RUNNER_TEMP ('nx-scm-'+[guid]::NewGuid().ToString('N'))
           New-Item -ItemType Directory -Path $work|Out-Null
@@ -62,7 +62,7 @@ jobs:
             [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
             & cmd.exe /d /c $batch
             if($LASTEXITCODE -ne 0){throw 'SCM_BUILD_FAILED'}
-            & python -u (Join-Path $repo 'test/ai01/protected-supervisor-scm-custody.py') $exe process-view-only
+            & python -u (Join-Path $repo 'test/ai01/protected-supervisor-scm-custody.py') $exe transfer-process-only
             if($LASTEXITCODE -ne 0){throw 'SCM_CUSTODY_FAILED'}
             & (Join-Path $repo 'scripts/build-windows-protected-supervisor.ps1') -OutputDirectory (Join-Path $work 'stage') -InstallerSourceRoot $ai05 -ClockSourceRoot $ai02
             if($LASTEXITCODE -ne 0){throw 'STAGING_FAILED'}
