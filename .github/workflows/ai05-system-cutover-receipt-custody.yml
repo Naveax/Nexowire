@@ -1,0 +1,33 @@
+name: AI05 SYSTEM cutover receipt continuity
+on:
+  push:
+    branches: ['agent/nx-05-native-installer-20261202']
+    paths:
+      - 'src/hub/system-hub-state-cutover.ts'
+      - 'test/ai05/system-cutover-receipt-custody.test.ts'
+      - '.github/workflows/ai05-system-cutover-receipt-custody.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai05-cutover-receipt-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Actual file custody and unchanged recovery denial
+        shell: pwsh
+        run: |
+          if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_MISMATCH'}
+          node --import tsx --test test/ai05/system-cutover-receipt-custody.test.ts
+          if($LASTEXITCODE -ne 0){throw 'CUTOVER_RECEIPT_CONTINUITY_FAILED'}

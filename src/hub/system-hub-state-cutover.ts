@@ -81,6 +81,42 @@ async function hashPlain(file:string):Promise<{bytes:number;sha256:string;stat:B
     return {bytes:offset,sha256:digest.digest('hex'),stat:before};
   }finally{await handle.close()}
 }
+/** Existing receipt schema and raw bytes, read through a bounded file handle.
+ * The snapshot is local readback only, not independent custody or approval.
+ * A same-content file replacement must not be mistaken for continuity. */
+export async function captureHubCutoverReceiptReadOnly(file:string){
+  const before=await fs.lstat(file,{bigint:true});
+  if(!before.isFile()||before.isSymbolicLink()||before.nlink!==1n||
+     before.size<1n||before.size>BigInt(MAX_RECEIPT_BYTES))
+    throw Error('HUB_BOOT_MIGRATION_RECEIPT_UNTRUSTED');
+  const handle=await fs.open(file,'r');
+  try{
+    const held=await handle.stat({bigint:true});
+    if(!stable(before,held))throw Error('HUB_BOOT_MIGRATION_RECEIPT_CHANGED');
+    // Bound the actual read even if a competing writer grows the file.
+    const buffer=Buffer.alloc(Number(held.size)+1);
+    let offset=0;
+    while(offset<buffer.length){
+      const {bytesRead}=await handle.read(buffer,offset,buffer.length-offset,offset);
+      if(!bytesRead)break;
+      offset+=bytesRead;
+    }
+    if(BigInt(offset)!==held.size||!stable(held,await handle.stat({bigint:true}))||
+       !stable(held,await fs.lstat(file,{bigint:true})))
+      throw Error('HUB_BOOT_MIGRATION_RECEIPT_CHANGED');
+    const bytes=buffer.subarray(0,offset);
+    const raw=ReceiptSchema.parse(JSON.parse(bytes.toString('utf8')));
+    return Object.freeze({raw:Object.freeze(raw),sha256:createHash('sha256').update(bytes).digest('hex'),
+      fileIdentity:[held.dev,held.ino,held.size,held.mtimeNs,held.ctimeNs,held.nlink,held.mode].join(':')});
+  }finally{await handle.close();}
+}
+export async function assertHubCutoverReceiptUnchanged(file:string,
+  expected:Awaited<ReturnType<typeof captureHubCutoverReceiptReadOnly>>):Promise<void>{
+  const current=await captureHubCutoverReceiptReadOnly(file);
+  if(current.sha256!==expected.sha256||current.fileIdentity!==expected.fileIdentity)
+    throw Error('HUB_BOOT_MIGRATION_RECEIPT_CHANGED');
+}
+
 function isPlainName(name:string):boolean{
   return !!name&&name!=='.'&&name!=='..'&&name.length<=240&&
     !name.includes('/')&&!name.includes('\\')&&!name.includes('\0')&&
@@ -126,6 +162,11 @@ export async function captureHubStateDigestReadOnly(
   const baseline=await fs.lstat(root,{bigint:true});
   if(!baseline.isDirectory()||baseline.isSymbolicLink())
     throw new Error('HUB_BOOT_STATE_ROOT_NOT_DIRECTORY');
+  // The read-only SQLite connection may update the volatile SHM cache, but
+  // may not switch the root or main database object underneath its count.
+  if(baseline.dev!==initial.dev||baseline.ino!==initial.ino||
+     !stable(sqliteStat,await fs.lstat(sqlite,{bigint:true})))
+    throw Error('HUB_BOOT_SQLITE_READBACK_IDENTITY_CHANGED');
   const items=await fs.readdir(root,{withFileTypes:true});
   const original=items.map(x=>x.name).sort(cmp);
   let initialRecoveryNames:string[]|null=null;
@@ -171,6 +212,8 @@ export async function captureHubStateDigestReadOnly(
     const state=await fs.lstat(full,{bigint:true});
     if(!state.isFile()||state.isSymbolicLink()||state.nlink!==1n)
       throw new Error('HUB_BOOT_STATE_FILE_UNTRUSTED');
+    if(rel==='idempotency-records.sqlite'&&!stable(sqliteStat,state))
+      throw Error('HUB_BOOT_SQLITE_READBACK_IDENTITY_CHANGED');
     snapshot.set(rel,state);
   }
   const tree=createHash('sha256');
@@ -276,11 +319,8 @@ export async function verifyProtectedSystemHubCutoverReadOnly(
   verifyWindowsPrivateAcl(SYSTEM_STATE_ROOT);
   verifyWindowsPrivateAcl(SYSTEM_CUTOVER_RECEIPT);
   verifyWindowsPrivateAcl(path.win32.join(SYSTEM_STATE_ROOT,'idempotency-records.sqlite'));
-  const stat=await fs.lstat(SYSTEM_CUTOVER_RECEIPT);
-  if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1||
-    stat.size>MAX_RECEIPT_BYTES)
-    throw new Error('HUB_BOOT_MIGRATION_RECEIPT_UNTRUSTED');
-  const raw=ReceiptSchema.parse(JSON.parse(await fs.readFile(SYSTEM_CUTOVER_RECEIPT,'utf8')));
+  const receipt=await captureHubCutoverReceiptReadOnly(SYSTEM_CUTOVER_RECEIPT);
+  const raw=receipt.raw;
   if(raw.sourceRoot!==source)throw new Error('HUB_BOOT_MIGRATION_RECEIPT_PATH_MISMATCH');
   await assertProtectedTargetDiskBudget(raw.totalBytes,source);
   // Reject a writer that remains present before any unseal or task mutation.
@@ -298,5 +338,6 @@ export async function verifyProtectedSystemHubCutoverReadOnly(
   verifyWindowsPrivateAcl(PRIVATE_PARENT);
   verifyWindowsPrivateAcl(SYSTEM_STATE_ROOT);
   verifyWindowsPrivateAcl(SYSTEM_CUTOVER_RECEIPT);
+  await assertHubCutoverReceiptUnchanged(SYSTEM_CUTOVER_RECEIPT,receipt);
   return SYSTEM_STATE_ROOT;
 }
