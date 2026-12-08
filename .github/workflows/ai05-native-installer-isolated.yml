@@ -72,9 +72,20 @@ jobs:
           if($LASTEXITCODE -ne 0){throw 'DIFF_FAILED'}
           $allowed=@('src/security/recovery-provider-runtime-admission.ts','src/agent/windows-scheduled-v6-provider-review.ts','test/ai05/scheduled-v6-provider-review.test.mjs','.github/workflows/ai05-native-installer-isolated.yml')
           $other=@($changed|Where-Object {$_ -cnotin $allowed})
-          if($other.Count -eq 0 -and $changed -ccontains 'src/security/recovery-provider-runtime-admission.ts' -and (git rev-parse "${env:NX_BEFORE}:src/security/recovery-provider-runtime-admission.ts").Trim() -ceq '9e7c69f8476b6e13c5f8df37e580570a2c54e0a7' -and (git rev-parse 'HEAD:src/security/recovery-provider-runtime-admission.ts').Trim() -ceq '797169eeaceb78c8e94ac7e65be597cd5105cb3e'){
+          $beforePin=(git rev-parse "${env:NX_BEFORE}:src/security/recovery-provider-runtime-admission.ts").Trim()
+          $afterPin=(git rev-parse 'HEAD:src/security/recovery-provider-runtime-admission.ts').Trim()
+          $exactAdditive=($changed -ccontains 'src/security/recovery-provider-runtime-admission.ts' -and $beforePin -ceq '9e7c69f8476b6e13c5f8df37e580570a2c54e0a7')
+          $reviewOnly=($beforePin -ceq $afterPin -and ($changed -ccontains 'test/ai05/scheduled-v6-provider-review.test.mjs' -or $changed -ccontains 'src/agent/windows-scheduled-v6-provider-review.ts'))
+          if($other.Count -eq 0 -and $afterPin -ceq '797169eeaceb78c8e94ac7e65be597cd5105cb3e' -and ($exactAdditive -or $reviewOnly)){
             'only=true' >> $env:GITHUB_OUTPUT
           }
+      - name: Build exact precise clock (unsigned LAB)
+        shell: powershell
+        run: |
+          npm exec --yes --package=node-gyp@11.5.0 -- node-gyp rebuild --directory native/recovery-precise-clock
+          if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
+          $p=(Resolve-Path 'native/recovery-precise-clock/build/Release/nx_recovery_clock.node').Path
+          "NX_TEST_PRECISE_CLOCK_PATH=$p" >> $env:GITHUB_ENV
       - name: New scheduled provider review owner composition only
         if: steps.scheduled_delta.outputs.only == 'true'
         shell: pwsh
@@ -90,14 +101,6 @@ jobs:
           foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "SCHEDULED_OWNER_PIN $p"}}
           node --import tsx --test test/ai05/scheduled-v6-provider-review.test.mjs
           if($LASTEXITCODE -ne 0){throw 'SCHEDULED_PROVIDER_REVIEW_FAILED'}
-      - name: Build exact precise clock (unsigned LAB)
-        if: steps.scheduled_delta.outputs.only != 'true'
-        shell: powershell
-        run: |
-          npm exec --yes --package=node-gyp@11.5.0 -- node-gyp rebuild --directory native/recovery-precise-clock
-          if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
-          $p=(Resolve-Path 'native/recovery-precise-clock/build/Release/nx_recovery_clock.node').Path
-          "NX_TEST_PRECISE_CLOCK_PATH=$p" >> $env:GITHUB_ENV
       - name: Exact existing verifier pins and only new positive preparation acceptance
         if: steps.scheduled_delta.outputs.only != 'true'
         shell: pwsh

@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,generateKeyPairSync,randomUUID,sign} from 'node:crypto';
+import {readFileSync,realpathSync} from 'node:fs';
+import {createRecoveryRuntimeClock} from '../../src/security/recovery-runtime-clock.js';
 import {ProtectedRecoveryRuntimeAdmission} from '../../src/security/recovery-provider-runtime-admission.js';
 import {ProtectedRecoveryWitnessReadback} from '../../src/security/recovery-provider-readback.js';
 import {bindRegisteredScheduledProviderReview} from '../../src/agent/windows-scheduled-v6-provider-review.js';
@@ -17,7 +19,9 @@ function fixture(){
  const ep=(k,p)=>({...k.pin,endpoint:'https://127.0.0.1:1'+p,caPem:'-----BEGIN CERTIFICATE-----',clientCertificatePem:'-----BEGIN CERTIFICATE-----',clientKeyPem:'-----BEGIN PRIVATE KEY-----',serverSpkiSha256:sha('LAB unreachable TLS endpoint')});
  const w=new ProtectedRecoveryWitnessReadback({...ep(restore,'/v1/lifecycle/readback'),authorityId:r.authorityId,storeId:r.storeId,witnessPublicKeyPem:restore.pin.publicKeyPem,witnessSpkiSha256:restore.pin.spkiSha256,recoveryAckSpkiSha256:ack.pin.spkiSha256});
  const c={registration:r,evidence:{authorityId:r.authorityId,storeId:r.storeId,directory:directory.pin,directoryId:r.directoryId,installationId:r.installationId,enrollmentId:r.enrollmentId,witness:w,participants:Object.fromEntries(writers.map(n=>[n,ps[n].pin])),originalAuthorizationSignerSpkiSha256:original.pin.spkiSha256,restoreWitnessSpkiSha256:restore.pin.spkiSha256,recoveryAckSpkiSha256:ack.pin.spkiSha256},originalSigner:original.pin,directory:ep(directory,'/v1/lifecycle/owner-directory'),participants:Object.fromEntries(writers.map(n=>[n,ep(ps[n],'/v1/lifecycle/writer-evidence')])),ack:ep(ack,'/v1/lifecycle/ack'),ackRegistration:{serviceIdentity:'lab-ack',registrationReceiptSha256:sha('reg ack'),custodyReceiptSha256:sha('custody ack')}};
- const provider=new ProtectedRecoveryRuntimeAdmission(c);
+ const modulePath=process.platform==='win32'?realpathSync.native(process.env.NX_TEST_PRECISE_CLOCK_PATH):undefined;
+ const clock=createRecoveryRuntimeClock(modulePath?{modulePath,moduleSha256:sha(readFileSync(modulePath))}:undefined);
+ const provider=new ProtectedRecoveryRuntimeAdmission({...c,clock});
  const binding={deviceId:r.deviceId,installationId:r.installationId,bootEpoch:uid(),attemptId:uid(),sourceCommit:'a'.repeat(40),fenceGeneration:1,fenceSha256:sha('fence'),taskName:'Nexowire Prelogin Agent',taskDefinitionSha256:sha('task'),principalSid:'S-1-5-18',sessionId:0,runtimeManifestSha256:sha('runtime'),launcherSha256:sha('launcher'),helperSha256:sha('helper'),launcherIdentity:'1:2:3:4:5',helperIdentity:'1:2:4:4:5'};
  return {provider,r,c,binding,forward,release};
 }
