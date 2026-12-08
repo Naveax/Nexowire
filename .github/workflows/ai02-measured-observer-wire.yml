@@ -1,0 +1,50 @@
+name: AI02 exact measured observer writer-evidence wire LAB
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - 'test/ai02/installer-observer-writer-route.*'
+      - 'test/ai02/fixtures/ai03-observer-exact/**'
+      - '.github/workflows/ai02-measured-observer-wire.yml'
+permissions:
+  contents: read
+jobs:
+  wire:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ai02
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 013cbfd30a83d1c0b4f5ee9d11640435f668eb1a
+          path: ai01
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: npm ci --ignore-scripts
+        working-directory: ai02
+      - run: npm run typecheck
+        working-directory: ai02
+      - run: python -m pip install --disable-pip-version-check cryptography==46.0.4
+      - name: Exact AI03 handler and existing outer route, new scoped tests only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C ai02 rev-parse HEAD:src/security/recovery-provider-runtime-admission.ts)" = '9e7c69f8476b6e13c5f8df37e580570a2c54e0a7'
+          test "$(git -C ai02 rev-parse HEAD:src/security/recovery-r5-runtime-composition.ts)" = 'a07736aa7baede5e928213bd3a038ce08f8536d5'
+          test "$(git -C ai02 rev-parse HEAD:src/security/installer-observer-correspondence.ts)" = '8f8d761eb663d6c1255cb568ceedcf28b83d1387'
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          python ai01/test/ai01/r9-rollback-exact-provider.py "$PWD/ai02" "$work"
+          cd ai02/test/ai02/fixtures/ai03-observer-exact
+          printf '%s\n' '43bb2107e821eb33d1a13e5faf55a742c5e9c3606a941afb81c5d43609613d24  installer_correspondence_observer.py' '9c15f85ce885e4d70769ff6406c952ef17529f81312faf1c9882cc0d62a79586  test_installer_correspondence_observer.py' | sha256sum -c -
+          cp *.py "$work/"
+          cd ../../../../..
+          PYTHONPATH="$work" python -u ai02/test/ai02/installer-observer-writer-route.py
