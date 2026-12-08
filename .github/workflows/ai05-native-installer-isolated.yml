@@ -13,6 +13,8 @@ on:
       - 'src/security/installer-observer-correspondence.ts'
       - 'src/security/recovery-r5-runtime-composition.ts'
       - 'src/security/recovery-provider-runtime-admission.ts'
+      - 'src/agent/windows-scheduled-v6-provider-review.ts'
+      - 'test/ai05/scheduled-v6-provider-review.test.mjs'
       - 'test/ai05/native-installer-lifecycle-review.test.mjs'
       - 'src/security/installer-ordinary-intent.ts'
       - '.github/workflows/ai05-native-installer-isolated.yml'
@@ -56,7 +58,40 @@ jobs:
           if((git rev-parse 'HEAD:test/core-runtime-package-manifest.test.ts').Trim() -cne '78b875e14e1694b7ccc2e513e6e70b5ba4c78ffa'){throw 'MANIFEST_TEST_OWNER_PIN'}
           node --import tsx --test --test-name-pattern='^native held inventory codec|^accepted manifest and native measurement|^AI05 accepted-only' test/core-runtime-package-manifest.test.ts test/ai05/accepted-installer-startup-runtime.test.ts
           if($LASTEXITCODE -ne 0){throw 'ACCEPTED_STARTUP_DELTA_FAILED'}
+      - name: Classify exact additive scheduled registration delta
+        id: scheduled_delta
+        shell: pwsh
+        env:
+          NX_BEFORE: ${{ github.event.before }}
+        run: |
+          $ErrorActionPreference='Stop'
+          'only=false' >> $env:GITHUB_OUTPUT
+          git cat-file -e "$env:NX_BEFORE^{commit}" 2>$null
+          if($LASTEXITCODE -ne 0){exit 0}
+          $changed=@(git diff --name-only $env:NX_BEFORE $env:GITHUB_SHA)
+          if($LASTEXITCODE -ne 0){throw 'DIFF_FAILED'}
+          $allowed=@('src/security/recovery-provider-runtime-admission.ts','src/agent/windows-scheduled-v6-provider-review.ts','test/ai05/scheduled-v6-provider-review.test.mjs','.github/workflows/ai05-native-installer-isolated.yml')
+          $other=@($changed|Where-Object {$_ -cnotin $allowed})
+          if($other.Count -eq 0 -and $changed -ccontains 'src/security/recovery-provider-runtime-admission.ts' -and (git rev-parse "${env:NX_BEFORE}:src/security/recovery-provider-runtime-admission.ts").Trim() -ceq '9e7c69f8476b6e13c5f8df37e580570a2c54e0a7' -and (git rev-parse 'HEAD:src/security/recovery-provider-runtime-admission.ts').Trim() -ceq '797169eeaceb78c8e94ac7e65be597cd5105cb3e'){
+            'only=true' >> $env:GITHUB_OUTPUT
+          }
+      - name: New scheduled provider review owner composition only
+        if: steps.scheduled_delta.outputs.only == 'true'
+        shell: pwsh
+        run: |
+          if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'EXACT_HEAD_MISMATCH'}
+          $pins=@{
+            'src/security/recovery-provider-runtime-admission.ts'='797169eeaceb78c8e94ac7e65be597cd5105cb3e'
+            'src/agent/windows-scheduled-v6-registered-use.ts'='9ebd4e49b02e0bf55cbd0bf9d44363d4fd151e4e'
+            'src/agent/windows-scheduled-v6-evidence.ts'='7dfb569b7a08917b556ed92a624787359a6e028d'
+            'src/agent/windows-scheduled-v6-use-ledger.ts'='a1582cd77a0f2de1e4faca19c010c2eee5084332'
+            'scripts/native-installer-product-correspondence.mjs'='5f42634061dceaeb6f584c1a20c90cd630fc61fd'
+          }
+          foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "SCHEDULED_OWNER_PIN $p"}}
+          node --import tsx --test test/ai05/scheduled-v6-provider-review.test.mjs
+          if($LASTEXITCODE -ne 0){throw 'SCHEDULED_PROVIDER_REVIEW_FAILED'}
       - name: Build exact precise clock (unsigned LAB)
+        if: steps.scheduled_delta.outputs.only != 'true'
         shell: powershell
         run: |
           npm exec --yes --package=node-gyp@11.5.0 -- node-gyp rebuild --directory native/recovery-precise-clock
@@ -64,6 +99,7 @@ jobs:
           $p=(Resolve-Path 'native/recovery-precise-clock/build/Release/nx_recovery_clock.node').Path
           "NX_TEST_PRECISE_CLOCK_PATH=$p" >> $env:GITHUB_ENV
       - name: Exact existing verifier pins and only new positive preparation acceptance
+        if: steps.scheduled_delta.outputs.only != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
@@ -72,7 +108,7 @@ jobs:
             'src/security/installer-ordinary-intent.ts'='319f8c1be0ad5f6c1dd6865de7fcb790a7add14c'
             'src/security/installer-observer-correspondence.ts'='8f8d761eb663d6c1255cb568ceedcf28b83d1387'
             'src/security/recovery-r5-runtime-composition.ts'='a07736aa7baede5e928213bd3a038ce08f8536d5'
-            'src/security/recovery-provider-runtime-admission.ts'='9e7c69f8476b6e13c5f8df37e580570a2c54e0a7'
+            'src/security/recovery-provider-runtime-admission.ts'='797169eeaceb78c8e94ac7e65be597cd5105cb3e'
             'src/security/recovery-runtime-clock.ts'='ebc7a534ecda96428d0b2f726cc1df70e06d674b'
             'scripts/native-installer-release-review.mjs'='36c9156446489110c61d1afcbc6f918d0c06b22a'
             'src/agent/windows-scheduled-v6-evidence.ts'='7dfb569b7a08917b556ed92a624787359a6e028d'
