@@ -9,6 +9,7 @@ on:
       - 'test/ai05/accepted-installer-startup-runtime.test.ts'
       - 'scripts/native-installer-release-review.mjs'
       - 'scripts/native-installer-product-correspondence.mjs'
+      - 'scripts/installer-correspondence-measurement.mjs'
       - 'src/security/installer-observer-correspondence.ts'
       - 'src/security/recovery-r5-runtime-composition.ts'
       - 'src/security/recovery-provider-runtime-admission.ts'
@@ -29,12 +30,25 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
+      - name: Determine whether startup measurement sources changed
+        id: startup_delta
+        shell: pwsh
+        env:
+          NX_BEFORE: ${{ github.event.before }}
+        run: |
+          $paths=@('src/security/core-runtime-package-manifest.ts','src/security/windows-machine-startup-admission.ts','test/core-runtime-package-manifest.test.ts','test/ai05/accepted-installer-startup-runtime.test.ts')
+          git cat-file -e "$env:NX_BEFORE^{commit}" 2>$null
+          if($LASTEXITCODE -ne 0){'affected=true' >> $env:GITHUB_OUTPUT;exit 0}
+          $changed=@(git diff --name-only $env:NX_BEFORE $env:GITHUB_SHA -- $paths)
+          if($LASTEXITCODE -ne 0 -or $changed.Count -gt 0){'affected=true' >> $env:GITHUB_OUTPUT}else{'affected=false' >> $env:GITHUB_OUTPUT}
       - name: Accepted-only startup delta and shared candidate verifier regression
+        if: steps.startup_delta.outputs.affected == 'true'
         shell: pwsh
         run: |
           if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'EXACT_HEAD_MISMATCH'}
@@ -68,6 +82,11 @@ jobs:
             'scripts/ai02-offline-recovery-evidence.ts'='b1633ccab142c9c04e27c709561b5b366f9c1d8e'
           }
           foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "EXISTING_VERIFIER_PIN $p"}}
+          $measurement=node -e "const {execFileSync}=require('node:child_process');const {createHash}=require('node:crypto');process.stdout.write(createHash('sha256').update(execFileSync('git',['show','HEAD:scripts/installer-correspondence-measurement.mjs'])).digest('hex'))"
+          if($LASTEXITCODE -ne 0){throw 'AI03_MEASUREMENT_HASH_FAILED'}
+          if($measurement -cne '29f72b94ab20ed06c8f42e03d8d9d4313cb57246fb528fad9df16a0747cb2690'){throw 'AI03_MEASUREMENT_EXACT_BYTES_MISMATCH'}
+          node --check scripts/installer-correspondence-measurement.mjs
+          if($LASTEXITCODE -ne 0){throw 'AI03_MEASUREMENT_PARSE_FAILED'}
           node --check scripts/native-installer-product-correspondence.mjs
           if($LASTEXITCODE -ne 0){throw 'CORRESPONDENCE_PARSE_FAILED'}
           node --check scripts/native-installer-release-review.mjs

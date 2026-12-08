@@ -193,7 +193,7 @@ test('P0 new 256 MiB stored archive cap exact and plus-one across Node native an
 // Real enrolled TS provider, existing precise-clock module and signed
 // correspondence verifier. All credentials below are disposable LAB keys;
 // no native effect pipe is used and no listener or product writer is started.
-async function productObserverFixture(t,f,intent,input,baseline){
+async function productObserverFixture(t,f,review,intent,input,baseline){
  const {X509Certificate}=await import('node:crypto');
  const {PassThrough}=await import('node:stream');
  const {createServer}=await import('node:https');
@@ -223,10 +223,16 @@ async function productObserverFixture(t,f,intent,input,baseline){
   restoreEpoch:randomUUID(),registrationSha256:intent.binding.registrationSha256,installationId:randomUUID(),
   enrollmentId:randomUUID(),grantOwnerId:randomUUID(),deviceEpoch:randomUUID()};
  const approved={runtime:input.recovery.reviewedRuntime,helperPin:input.recovery.reviewedHelper.pin,
-  approvedStateSha256:sha('independently-enrolled-state'),sqliteTreeSha256:baseline.treeSha256,sqliteRecords:baseline.sqliteRecords};
+  approvedStateSha256:baseline.treeSha256,sqliteTreeSha256:baseline.treeSha256,sqliteRecords:baseline.sqliteRecords};
  const sorted=v=>Array.isArray(v)?v.map(sorted):v!==null&&typeof v==='object'?
   Object.fromEntries(Object.entries(v).sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,x])=>[k,sorted(x)])):v;
- const canonical=v=>JSON.stringify(sorted(v)),mode={replay:false},failures=[];
+ const canonical=v=>JSON.stringify(sorted(v)),mode={replay:false,custodyLost:false},failures=[];
+ const {measureEnrolledInstallerCorrespondence}=await import('../../scripts/installer-correspondence-measurement.mjs');
+ // Explicitly LAB-only custody stand-in. The exact AI03 collector below reads real
+ // offline fixture bytes, but this never supplies an enrolled native owner.
+ const held=Object.freeze(Object.fromEntries(['sessionBinding','ledgerIdentitySha256','heldArtifactsSha256','stateInventorySha256','anchorReadbackSha256','fenceEvidenceSha256','scopeSha256'].map(k=>[k,sha('LAB-only:'+k)])));
+ let measurements=0;
+ const owner={review,intent,input,approved,checkHeld:async signal=>{signal.throwIfAborted();if(mode.custodyLost)throw Error('LAB_CUSTODY_LOST');return {...held,effectAuthorized:false};}};
  let calls=0,receipt;
  const server=createServer({key:serverKey,cert:serverCert,ca:certificate,requestCert:true,rejectUnauthorized:true,minVersion:'TLSv1.3',maxVersion:'TLSv1.3'},async(req,res)=>{
   try{
@@ -243,14 +249,17 @@ async function productObserverFixture(t,f,intent,input,baseline){
    assert.equal(p.scope.registrationSha256,r.registrationSha256);assert.equal(p.scope.intentSha256,input.operation.intentSha256);
    assert.deepEqual(q.originalBinding,intent.binding);assert.deepEqual(q.operation,input.operation);
    assert.equal(q.domain,'nexowire.installer.ledger-sqlite-correspondence.v1');
-   // Fixture reads separate actual offline bytes; it is not a live Windows collector.
-   const {captureLegacyHubStateSnapshotProof}=await import('../../scripts/ai04-state-snapshot-proof.js');
-   const measured=await captureLegacyHubStateSnapshotProof(input.recovery.currentOfflineRoot);
+   // AI03 measurement uses independently owned inputs, never q.preparation as input.
+   // No real custody or signature key is provisioned in this LAB fixture.
+   const deadline=process.hrtime.bigint()+2000000000n;
+   let measured;try{measured=await measureEnrolledInstallerCorrespondence(owner,deadline);}
+   catch(error){if(mode.custodyLost){res.writeHead(403);res.end();return;}throw error;}
+   measurements++;assert.deepEqual(measured.preparation,q.preparation);
    const ledger=sha(await readFile(path.join(f.root,'original-ledger-evidence.bin')));
    const now=clock.now(),payload=canonical({domain:q.domain,decision:'INSTALLER_LEDGER_SQLITE_CORRESPONDENCE_STATUS_ONLY',
     nonce:q.nonce,requestSha256:sha(canonical(q)),observerSpkiSha256:observer.pin.spkiSha256,
-    observedLedgerEvidenceSha256:ledger,observedSqliteBaselineSha256:measured.treeSha256,
-    observedApprovedStateSha256:approved.approvedStateSha256,nativeObservationSha256:sha('fixture-only-observation'),
+    observedLedgerEvidenceSha256:ledger,observedSqliteBaselineSha256:measured.sqliteBaselineSha256,
+    observedApprovedStateSha256:measured.approvedStateSha256,nativeObservationSha256:sha('fixture-only-observation'),
     effectAuthorized:false,issuedMs:now,expiresMs:now+1000});
    const result=mode.replay&&receipt?receipt:{payload,proof:sign(null,Buffer.from(payload),observer.privateKey).toString('base64url')};receipt=result;
    const outer=canonical({domain:outerRequest.domain,action:outerRequest.action,authorityId:r.authorityId,storeId:r.storeId,
@@ -298,7 +307,7 @@ async function productObserverFixture(t,f,intent,input,baseline){
   rollbackGuard:{observerPublicKeyPem:observer.pin.publicKeyPem,approved,requestProof:forbidden},
   transferHost:'127.0.0.1',transferPort:12342,selectionHost:'127.0.0.1',selectionPort:12343,
   startupScope:{ownerId:r.grantOwnerId,targetDeviceId:r.deviceId},verifyTransferRuntimeDrain:forbidden};
- return {provider,composition,mode,calls:()=>calls,pipeBytes:()=>pipeBytes};
+ return {provider,composition,mode,calls:()=>calls,measurements:()=>measurements,pipeBytes:()=>pipeBytes};
 }
 
 test('P0 product preparation: same original attempt, signed NWJOB6 and both actual ZIP-contained runtimes, preserved SQLite',async t=>{
@@ -351,7 +360,7 @@ test('P0 product preparation: same original attempt, signed NWJOB6 and both actu
  assert.notEqual(actual.ledgerEvidenceSha256,actual.sqliteBaselineSha256);
  assert.equal(Object.isFrozen(actual),true);
  const {reviewInstallerProductObserverCorrespondence}=await import('../../scripts/native-installer-product-correspondence.mjs');
- const observer=await productObserverFixture(t,f,intent,input,baseline);
+ const observer=await productObserverFixture(t,f,review,intent,input,baseline);
  const combined=await reviewInstallerProductObserverCorrespondence(review,intent,input,observer);
  assert.equal(combined.correspondence.status,'INSTALLER_LEDGER_SQLITE_CORRESPONDENCE_MATCHED_STATUS_ONLY');
  assert.deepEqual(combined.preparation,actual);
@@ -364,10 +373,13 @@ test('P0 product preparation: same original attempt, signed NWJOB6 and both actu
  assert.equal(observer.calls(),1);
  observer.mode.replay=true;
  await assert.rejects(reviewInstallerProductObserverCorrespondence(review,intent,input,observer),/INSTALLER_OBSERVER_CORRESPONDENCE_DENIED/);
- assert.equal(observer.calls(),2);
+ assert.equal(observer.calls(),2);assert.equal(observer.measurements(),2);
+ observer.mode.replay=false;observer.mode.custodyLost=true;
+ await assert.rejects(reviewInstallerProductObserverCorrespondence(review,intent,input,observer),/DENIED/);
+ assert.equal(observer.calls(),3);assert.equal(observer.measurements(),2);
  assert.equal(observer.pipeBytes(),0);
  assert.deepEqual([sha(await readFile(ledger)),sha(await readFile(saved))],before);
- t.diagnostic('Actual AI05 preparation -> enrolled AI02 mTLS MANUAL route -> two signatures; callback and replay denied; no effect pipe');
+ t.diagnostic('Actual AI05 preparation -> enrolled AI02 mTLS MANUAL route -> exact AI03 offline collector (LAB custody stand-in) -> two signatures; callback, replay, custody loss denied; no effect pipe');
  for(const key of ['reservationStarted','activationAuthorized','rollbackAuthorized','effectAuthorized','writerQuiescenceVerified','productionApproved'])assert.equal(actual[key],false);
  assert.deepEqual([sha(await readFile(ledger)),sha(await readFile(saved))],before);
  const other={...observed,attemptId:randomUUID()};
