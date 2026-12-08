@@ -218,7 +218,7 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
     if(!parsed.success)return fail('DISPATCH_STORE_AUTHENTICATED_CREDENTIAL_REQUIRED');
     return Object.freeze(parsed.data);
   }
-  private async lockCredential(tx:Transaction,op:BrokerDispatchRequest,broker:ProtectedBrokerEvidence,
+  private async lockCredential(tx:Transaction,op:BrokerDispatchRequest,broker:Pick<ProtectedBrokerEvidence,'brokerId'>,
     credential:AuthenticatedDispatchCredential|undefined,existing:boolean):Promise<void>{
     if(!credential)return;
     // The operator-owned function takes FOR SHARE on the precise credential
@@ -317,7 +317,7 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
     const credential=i.phase==='RELEASE'?undefined:this.credential(i.authenticatedCredential);
     if(credential){
       if(credential.certificateSha256!==i.participant.principalSha256)return bad();
-      const broker=brokerSchema.parse({verified:true,brokerId:i.brokerId,ownerId:s.ownerId,deviceId:s.deviceId,deviceEpoch:s.deviceEpoch,sessionEpoch:s.sessionEpoch,ownerEpoch:s.ownerEpoch,generation:s.expectedGeneration});
+      const broker={brokerId:i.brokerId};
       await this.lockCredential({db,now:async()=>before.checkedAtMs},op,broker,credential,i.phase==='COMMIT');
     }
     if(i.phase!=='RELEASE')await this.completionPolicy({db,now:async()=>before.checkedAtMs},op);
@@ -331,7 +331,7 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
     const finalClaim=await db.query('SELECT * FROM core_dispatch.claims WHERE request_id=$1',[op.requestId]);
     if(JSON.stringify(finalGrant.rows)!==JSON.stringify(rows.rows)||JSON.stringify(finalClaim.rows)!==JSON.stringify(claims.rows))return bad();
     if(credential){
-      const broker=brokerSchema.parse({verified:true,brokerId:i.brokerId,ownerId:s.ownerId,deviceId:s.deviceId,deviceEpoch:s.deviceEpoch,sessionEpoch:s.sessionEpoch,ownerEpoch:s.ownerEpoch,generation:s.expectedGeneration});
+      const broker={brokerId:i.brokerId};
       await this.lockCredential({db,now:async()=>after.checkedAtMs},op,broker,credential,i.phase==='COMMIT');
     }
     signal?.throwIfAborted();if(Math.min(before.expiresMs,after.expiresMs)<=provider.runtimeClock().now())return bad();
