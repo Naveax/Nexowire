@@ -2,7 +2,7 @@
 LAB registration/keys and actual POSIX held files + SQLite, not production.
 Only new tests are selected; original AI03 tests are never discovered/run.
 """
-import os,sys,unittest,subprocess,ssl,threading,types,contextlib
+import os,sys,unittest,subprocess,ssl,threading,types,contextlib,json
 from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from provider import canonical,parse,sha,ms,need
@@ -52,7 +52,7 @@ class Cases(Tests):
     def invoke(self,ok=True):
         p=subprocess.run(['node','--import','tsx',str(ROOT/'test/ai02/installer-observer-writer-route.mjs')],input=canonical(self.node_config),capture_output=True,timeout=12,cwd=ROOT)
         if ok:
-            self.assertEqual(p.returncode,0,p.stderr.decode());return parse(p.stdout)
+            self.assertEqual(p.returncode,0,p.stderr.decode());return json.loads(p.stdout)
         self.assertNotEqual(p.returncode,0,p.stdout.decode());self.assertIn(b'DENIED',p.stderr)
     def test_exact_measured_handler_existing_outer_and_ts_product(self):
         self.start_writer();v=self.invoke()
