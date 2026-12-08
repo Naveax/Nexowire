@@ -153,13 +153,22 @@ export function createProtectedHubTransferRuntime(config:ProtectedTransferAuthor
  * The protected OS callback is mandatory; a signed RPC ACK alone is NOT
  * authority to execute a Windows effect. */
 export function createProtectedNativeTransferAdmission(client:ProtectedTransferAuthorityClient,
-  withProtectedEffect:(binding:Readonly<LargeTransferBinding>,lease:Readonly<LargeTransferLease>,intent:Readonly<LargeTransferIntent>,claim:Readonly<TransferNativeClaim>,effect:()=>Promise<void>)=>Promise<void>):Pick<NativeTransferAdmission,'admit'>{
+  withProtectedEffect:(binding:Readonly<LargeTransferBinding>,lease:Readonly<LargeTransferLease>,intent:Readonly<LargeTransferIntent>,claim:Readonly<TransferNativeClaim>,effect:()=>Promise<void>,contentBase64?:string)=>Promise<void>):Pick<NativeTransferAdmission,'admit'>{
   if(typeof withProtectedEffect!=='function')return fail('TRANSFER_AUTHORITY_NATIVE_GUARD_REQUIRED');
-  return {async admit(raw,l,p,effect){
-    const b=bind(raw),current=lease(l),i=intent(p,b),c=await client.claimNativeEffect(b,current,i);
+  return {async admit(raw,l,p,effect,contentBase64){
+    const b=bind(raw),current=lease(l),i=intent(p,b);
+    // The publisher supplies the immutable write payload at its actual use
+    // point. Old legacy callers may omit it; omission is not signed SOURCE
+    // verification and cannot be used by the anchored review below.
+    if(contentBase64!==undefined){
+      if(i.kind!=='write'||typeof contentBase64!=='string'||contentBase64.length!==4*Math.ceil(i.length/3))return fail('TRANSFER_AUTHORITY_PAYLOAD_INVALID');
+      const bytes=Buffer.from(contentBase64,'base64');
+      if(bytes.length!==i.length||bytes.toString('base64')!==contentBase64||createHash('sha256').update(bytes).digest('hex')!==i.sha256)return fail('TRANSFER_AUTHORITY_PAYLOAD_INVALID');
+    }
+    const c=await client.claimNativeEffect(b,current,i);
     let active=true,called=false,done=false;
     try{
-      await withProtectedEffect(b,current,i,c,async()=>{if(!active||called)fail('TRANSFER_AUTHORITY_NATIVE_CALLBACK_INVALID');called=true;await effect();done=true;});
+      await withProtectedEffect(b,current,i,c,async()=>{if(!active||called)fail('TRANSFER_AUTHORITY_NATIVE_CALLBACK_INVALID');called=true;await effect();done=true;},contentBase64);
       if(!called||!done)fail('TRANSFER_AUTHORITY_NATIVE_EFFECT_UNCONFIRMED');
     }catch(e){
       active=false;

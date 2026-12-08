@@ -5,6 +5,9 @@ import type {IndependentProvenanceCheck} from '../agent/postgres-monotonic-witne
 import {verifyNativeTransferReceipt} from '../agent/native-transfer-publisher.js';
 import {assertLegacyAdmissionLocked,ProtectedRecoveryWitnessReadback} from './recovery-provider-readback.js';
 import {assertOutsideLegacyObserver,runLegacyObserver} from './recovery-legacy-admission.js';
+import {ProtectedRecoveryRuntimeAdmission,type OrdinaryWriterOperation} from './recovery-provider-runtime-admission.js';
+import {reviewTransferOperationLocked,type LockedTransferOperationReviewInput} from './transfer-operation-intent.js';
+import {verifyTransferTargetBeforeBundle,type TransferEvidenceScope} from './transfer-custody-evidence.js';
 import {transferNativeClaimDigest,type ProtectedTransferAuthorityBackend,type TransferNativeClaim} from './protected-transfer-authority.js';
 import type {LargeTransferScope,LargeTransferBinding,LargeTransferLease,LargeTransferIntent,LargeTransferFinalReceipt,LargeTransferCommit} from '../mcp/durable-large-transfer.js';
 
@@ -188,6 +191,66 @@ export class PostgresProtectedTransferAuthority implements ProtectedTransferAuth
       await tx.db.query("UPDATE transfer_authority.claims SET state='NO_EFFECT' WHERE request_id=$1",[p.requestId]);
       await tx.db.query('UPDATE transfer_authority.jobs SET pending_id=NULL WHERE id=$1',[b.id]);return true;
     });
+  }
+  /** Actual TARGET_WRITE correspondence seam, not admission. The caller
+   * already owns the original authority/grant/job/claim transaction and
+   * independently retained the pre-claim SOURCE challenge. This cannot
+   * establish native HANDLE/session/namespace custody or restore separation.
+   * Do not call the legacy effect callback or settle from this result.
+   */
+  async reviewAnchoredTargetWriteLocked(db:DispatchStoreConnection,
+    sourceProvider:ProtectedRecoveryRuntimeAdmission,targetProvider:ProtectedRecoveryRuntimeAdmission,
+    sourceWitness:ProtectedRecoveryWitnessReadback,input:LockedTransferOperationReviewInput,
+    originalSource:OrdinaryWriterOperation,bundle:Parameters<typeof verifyTransferTargetBeforeBundle>[0],
+    contentBase64:string,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();
+    const i=structuredClone(input),s=structuredClone(originalSource),v=structuredClone(bundle),o=i.operation;
+    const bad=()=>deny('TRANSFER_PG_TARGET_WRITE_REVIEW_DENIED');
+    const w=this.config.recoveryWitness;
+    if(!w||!(sourceProvider instanceof ProtectedRecoveryRuntimeAdmission)||!(targetProvider instanceof ProtectedRecoveryRuntimeAdmission)||
+       sourceProvider===targetProvider||i.authorityId!==this.config.authorityId||o.kind!=='TARGET_WRITE'||
+       o.intent.kind!=='write'||typeof contentBase64!=='string'||contentBase64.length!==4*Math.ceil(o.intent.length/3)||
+       !Number.isSafeInteger(o.intent.length)||o.intent.length<0||o.intent.length>65536)return bad();
+    const startS=sourceProvider.runtimeClock().sample(),startT=targetProvider.runtimeClock().sample();
+    const head=(h:{sequence:string;hash:string})=>h.sequence===i.head.sequence&&h.hash===i.head.hash;
+    const scope=(x:TransferEvidenceScope,e:typeof i.source)=>x.authorityId===i.authorityId&&x.storeId===i.storeId&&
+      x.tenantId===i.tenantId&&x.deviceId===e.registration.deviceId&&x.registrationSha256===e.registration.registrationSha256&&
+      x.principalSha256===e.principalSha256&&x.nativeIdentitySha256===e.nativeIdentitySha256&&
+      x.participantSignerSpkiSha256===e.participantSignerSpkiSha256&&head(x.head);
+    const t=v.target,src=v.source;
+    if(!scope(src.scope,i.source)||!scope(t.scope,i.target)||v.sourceSigner.spkiSha256!==i.source.participantSignerSpkiSha256||
+       v.targetSigner.spkiSha256!==i.target.participantSignerSpkiSha256||s.writer!=='TRANSFER_SOURCE'||!head(s.head)||
+       s.operationId!==src.operationId||s.operationNonce!==src.operationNonce||s.intentSha256!==src.operationIntentSha256||
+       !sameBinding(t.binding,i.binding)||!sameIntent(t.intent,o.intent)||t.lease.epoch!==i.lease.epoch||t.lease.token!==i.lease.token||
+       t.claim.claimId!==o.claim.claimId||t.claim.jobId!==o.claim.jobId||t.claim.requestId!==o.claim.requestId||
+       t.claim.epoch!==o.claim.epoch||t.claim.intentSha256!==o.claim.intentSha256||t.operationNonce!==o.operationNonce||
+       t.sourceEvidenceSha256!==o.sourceEvidenceSha256||t.targetReadbackSha256!==o.targetReadbackSha256||
+       t.targetReceiptSignerSpkiSha256!==i.targetReceiptSignerSpkiSha256)return bad();
+    const sb=await sourceProvider.reviewAnchoredOperationContextLocked(db,'TRANSFER_SOURCE',i.source,i.head,sourceWitness,signal);
+    const tb=await targetProvider.reviewAnchoredOperationContextLocked(db,'TRANSFER_TARGET',i.target,i.head,w,signal);
+    const candidate=await reviewTransferOperationLocked(db,i);
+    if(candidate.operationCandidate.writer!=='TRANSFER_TARGET'||candidate.operationCandidate.operationId!==o.operationId||
+       candidate.operationCandidate.operationNonce!==t.operationNonce||candidate.operationCandidate.intentSha256!==t.operationIntentSha256)return bad();
+    const verify=(now:number)=>{
+      const proof=verifyTransferTargetBeforeBundle(v,now,contentBase64);
+      if(proof.rangePayloadVerified!==true||proof.effectAuthorized!==false||proof.settlementAuthorized!==false||
+         proof.sourceEvidenceSha256!==o.sourceEvidenceSha256)return bad();
+      return proof;
+    };
+    verify(sourceProvider.runtimeClock().now());verify(targetProvider.runtimeClock().now());
+    const sa=await sourceProvider.reviewAnchoredOperationContextLocked(db,'TRANSFER_SOURCE',i.source,i.head,sourceWitness,signal);
+    const ta=await targetProvider.reviewAnchoredOperationContextLocked(db,'TRANSFER_TARGET',i.target,i.head,w,signal);
+    const last=await reviewTransferOperationLocked(db,i);
+    const contexts=[sb,tb,sa,ta],sc=sourceProvider.runtimeClock().checked(startS),tc=targetProvider.runtimeClock().checked(startT);
+    const expiryNow=Math.max(sc.expiryNow,tc.expiryNow,...contexts.map(x=>x.checkedAtMs));
+    signal?.throwIfAborted();
+    if(contexts.some(x=>x.transactionIdentity!==sb.transactionIdentity||x.transitionSha256!==sb.transitionSha256||x.expiresMs<=expiryNow)||
+       last.operationCandidate.intentSha256!==candidate.operationCandidate.intentSha256)return bad();
+    const proof=verify(expiryNow);
+    return Object.freeze({status:'TRANSFER_TARGET_WRITE_PAYLOAD_CORRESPONDENCE_ONLY' as const,
+      sourceEvidenceSha256:proof.sourceEvidenceSha256,targetBeforeSha256:proof.targetBeforeSha256,
+      rangePayloadVerified:true as const,nativeCustodyVerified:false as const,runtimeAuthorized:false as const,
+      effectAuthorized:false as const,settlementAuthorized:false as const});
   }
   async claimNativeEffect(b:LargeTransferBinding,l:LargeTransferLease,p:LargeTransferIntent){
     bindingValid(b);leaseValid(l);const intentHash=transferNativeClaimDigest(b,l,p);

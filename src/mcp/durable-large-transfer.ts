@@ -116,9 +116,12 @@ export class DurableLargeTransfer {
   private async read(b:LargeTransferBinding,device:string,path:string,offset:number,length:number,total:number){
     if(length===0)return Buffer.alloc(0);
     const r=await this.remote.read(device,path,offset,length);
-    if(r.sourceBytes!==total||r.offsetBytes!==offset||r.bytesRead!==length||typeof r.contentBase64!=='string'||r.contentBase64.length!==4*Math.ceil(length/3))return deny('TRANSFER_READBACK_INVALID');
-    const bytes=Buffer.from(r.contentBase64,'base64');
-    if(bytes.length!==length||bytes.toString('base64')!==r.contentBase64)return deny('TRANSFER_READBACK_INVALID');
+    // Snapshot transport fields once; decode a private copy, not a mutable
+    // provider-owned view. This legacy read is NOT signed SOURCE custody.
+    const {sourceBytes,offsetBytes,bytesRead,contentBase64}=r;
+    if(sourceBytes!==total||offsetBytes!==offset||bytesRead!==length||typeof contentBase64!=='string'||contentBase64.length!==4*Math.ceil(length/3))return deny('TRANSFER_READBACK_INVALID');
+    const bytes=Buffer.from(contentBase64,'base64');
+    if(bytes.length!==length||bytes.toString('base64')!==contentBase64)return deny('TRANSFER_READBACK_INVALID');
     return bytes;
   }
   async create(scope:LargeTransferScope,sourcePath:string,targetPath:string){
@@ -146,15 +149,18 @@ export class DurableLargeTransfer {
     if(j.state==='VERIFIED')return this.publish(j);
     if(j.state!=='READY'||j.intent)return deny('TRANSFER_RECONCILIATION_REQUIRED');
     const length=Math.min(CHUNK,b.size-j.offset);
-    const bytes=await this.read(b,b.sourceDeviceId,b.sourcePath,j.offset,length,b.size);
-    const p:LargeTransferIntent={kind:'write',requestId:randomUUID(),epoch:j.lease.epoch,offset:j.offset,length,sha256:sha(bytes),dispatched:false};
+    // Freeze the actual transport value before reserving or awaiting authority.
+    // The exact original digest must match these bytes at target use. Future
+    // anchored SOURCE evidence must also bind this digest; legacy read does not.
+    const contentBase64=(await this.read(b,b.sourceDeviceId,b.sourcePath,j.offset,length,b.size)).toString('base64');
+    const p:LargeTransferIntent=Object.freeze({kind:'write',requestId:randomUUID(),epoch:j.lease.epoch,offset:j.offset,length,sha256:sha(Buffer.from(contentBase64,'base64')),dispatched:false});
     let reserved=this.cas(j,{...j,state:'WRITE_PENDING',intent:p});
     try{
       await this.current(reserved);
       // A concurrent cancel/recovery must win or lose the durable revision
       // BEFORE dispatch. After this transition uncertainty is retained.
       reserved=this.cas(reserved,{...reserved,intent:{...p,dispatched:true}});
-      const r=await this.remote.writeFenced(b,j.lease,{...p,dispatched:true},bytes.toString('base64'),!j.stageCreated);
+      const r=await this.remote.writeFenced(b,j.lease,Object.freeze({...p,dispatched:true}),contentBase64,!j.stageCreated);
       if(r.requestId!==p.requestId||r.epoch!==p.epoch||r.offset!==p.offset||r.length!==length||r.sha256!==p.sha256)deny('TRANSFER_RECEIPT_MISMATCH');
       const size=p.offset+length;
       const stat=await this.remote.stat(b.targetDeviceId,b.stagePath);

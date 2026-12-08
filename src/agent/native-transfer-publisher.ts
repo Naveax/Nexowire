@@ -9,7 +9,7 @@ import type {LargeTransferBinding,LargeTransferLease,LargeTransferIntent,LargeTr
 // exclusive protection of the two canonical paths from other mutations for
 // the entire callback. Local locks, an ACK, or Hub checks cannot implement it.
 export interface NativeTransferAdmission {
-  admit(binding:Readonly<LargeTransferBinding>,lease:Readonly<LargeTransferLease>,intent:Readonly<LargeTransferIntent>,effect:()=>Promise<void>):Promise<void>;
+  admit(binding:Readonly<LargeTransferBinding>,lease:Readonly<LargeTransferLease>,intent:Readonly<LargeTransferIntent>,effect:()=>Promise<void>,contentBase64?:string):Promise<void>;
   resolveProtectedPaths(binding:Readonly<LargeTransferBinding>):Promise<{stage:string;target:string}>;
   // OS-specific durable namespace flush (including Windows); no best-effort fallback.
   flushDirectory(directory:string):Promise<void>;
@@ -37,7 +37,7 @@ export class NativeTransferPublisher {
   private validate(b:Readonly<LargeTransferBinding>,l:Readonly<LargeTransferLease>,p:Readonly<LargeTransferIntent>,kind:'write'|'publish'){
     if(!b||!l||!p||b.targetDeviceId!==this.deviceId||b.sourceDeviceId===b.targetDeviceId||!uuid.test(b.id)||!uuid.test(p.requestId)||!safe(b.size)||b.size>nativeHashPolicy()||!hex.test(b.sha256)||!safe(l.epoch)||l.epoch<1||typeof l.token!=='string'||l.token.length<32||l.token.length>256||p.epoch!==l.epoch||p.kind!==kind||p.dispatched!==true||!safe(p.offset)||p.offset>b.size||!safe(p.length)||p.length>65536||p.length>b.size-p.offset||!hex.test(p.sha256)||b.stagePath!==b.targetPath+'.nexowire-upload-'+b.id+'.part')deny('NATIVE_TRANSFER_INTENT_INVALID');
   }
-  private async execute<T>(b:Readonly<LargeTransferBinding>,l:Readonly<LargeTransferLease>,p:Readonly<LargeTransferIntent>,effect:(stage:string,target:string)=>Promise<T>):Promise<T>{
+  private async execute<T>(b:Readonly<LargeTransferBinding>,l:Readonly<LargeTransferLease>,p:Readonly<LargeTransferIntent>,effect:(stage:string,target:string)=>Promise<T>,contentBase64?:string):Promise<T>{
     let active=true,called=false,done=false,result!:T;
     try{
       await this.admission.admit(b,l,p,async()=>{
@@ -45,7 +45,7 @@ export class NativeTransferPublisher {
         const paths=await this.admission.resolveProtectedPaths(b);
         if(!active||!path.isAbsolute(paths.stage)||!path.isAbsolute(paths.target)||paths.stage!==path.resolve(b.stagePath)||paths.target!==path.resolve(b.targetPath)||path.dirname(paths.stage)!==path.dirname(paths.target)||paths.stage===paths.target)deny('NATIVE_TRANSFER_PATH_DENIED');
         result=await effect(paths.stage,paths.target);done=true;
-      });
+      },contentBase64);
       if(!called||!done)deny('NATIVE_TRANSFER_EFFECT_UNCONFIRMED');
       return result;
     }finally{active=false;}
@@ -54,23 +54,37 @@ export class NativeTransferPublisher {
     const b=Object.freeze({...binding}),l=Object.freeze({...lease}),p=Object.freeze({...intent});
     this.validate(b,l,p,'write');
     if(typeof first!=='boolean'||first!==(p.offset===0)||p.length===0&&(b.size!==0||!first)||typeof base64!=='string'||base64.length!==4*Math.ceil(p.length/3))deny('NATIVE_TRANSFER_CHUNK_INVALID');
-    const bytes=Buffer.from(base64,'base64');
-    if(bytes.length!==p.length||bytes.toString('base64')!==base64||digest(bytes)!==p.sha256)deny('NATIVE_TRANSFER_CHUNK_INVALID');
+    const checked=Buffer.from(base64,'base64');
+    if(checked.length!==p.length||checked.toString('base64')!==base64||digest(checked)!==p.sha256)deny('NATIVE_TRANSFER_CHUNK_INVALID');
     return this.execute(b,l,p,async stage=>{
+      // Reconstruct the private bytes at the actual admitted use boundary
+      // from the same immutable payload and original frozen claim intent.
+      const bytes=Buffer.from(base64,'base64');
+      if(bytes.length!==p.length||digest(bytes)!==p.sha256)deny('NATIVE_TRANSFER_CHUNK_INVALID');
       const before=first?undefined:await fs.lstat(stage,{bigint:true});
       if(before&&(!before.isFile()||before.size!==BigInt(p.offset)||before.nlink!==1n))deny('NATIVE_TRANSFER_OFFSET_MISMATCH');
-      const fd=await fs.open(stage,first?'wx':'r+',0o600);
+      const fd=await fs.open(stage,first?'wx+':'r+',0o600);
       try{
         const opened=await fd.stat({bigint:true});
         if(!opened.isFile()||opened.size!==BigInt(p.offset)||opened.nlink!==1n||before&&(before.dev!==opened.dev||before.ino!==opened.ino))deny('NATIVE_TRANSFER_OFFSET_MISMATCH');
-        for(let n=0;n<bytes.length;){const r=await fd.write(bytes,n,bytes.length-n,p.offset+n);if(r.bytesWritten<=0)deny('NATIVE_TRANSFER_SHORT_WRITE');n+=r.bytesWritten;}
+        for(let n=0;n<bytes.length;){const r=await fd.write(bytes,n,bytes.length-n,p.offset+n);if(!safe(r.bytesWritten)||r.bytesWritten<=0||r.bytesWritten>bytes.length-n)deny('NATIVE_TRANSFER_SHORT_WRITE');n+=r.bytesWritten;}
         await fd.sync();
+        if(first)await this.admission.flushDirectory(path.dirname(stage));
+        // Read exactly the written range from the SAME still-open descriptor.
+        // No path reopen or stage identity claim from Node metadata. Admission
+        // must independently hold native namespace exclusion; this check alone
+        // does not establish that, or a retained HANDLE through settlement.
+        const start=await fd.stat({bigint:true}),readback=Buffer.alloc(p.length);
+        for(let n=0;n<readback.length;){const r=await fd.read(readback,n,readback.length-n,p.offset+n);if(!safe(r.bytesRead)||r.bytesRead<=0||r.bytesRead>readback.length-n)deny('NATIVE_TRANSFER_SHORT_READBACK');n+=r.bytesRead;}
         const after=await fd.stat({bigint:true}),current=await fs.lstat(stage,{bigint:true});
-        if(after.size!==BigInt(p.offset+p.length)||after.dev!==current.dev||after.ino!==current.ino||after.nlink!==1n||current.nlink!==1n)deny('NATIVE_TRANSFER_STAGE_CHANGED');
+        if(!start.isFile()||!after.isFile()||!current.isFile()||digest(readback)!==p.sha256||
+           after.size!==BigInt(p.offset+p.length)||start.size!==after.size||opened.dev!==after.dev||opened.ino!==after.ino||
+           start.dev!==after.dev||start.ino!==after.ino||start.mtimeNs!==after.mtimeNs||start.ctimeNs!==after.ctimeNs||
+           after.dev!==current.dev||after.ino!==current.ino||after.size!==current.size||after.mtimeNs!==current.mtimeNs||after.ctimeNs!==current.ctimeNs||
+           start.nlink!==1n||after.nlink!==1n||current.nlink!==1n)deny('NATIVE_TRANSFER_STAGE_CHANGED');
       }finally{await fd.close();}
-      if(first)await this.admission.flushDirectory(path.dirname(stage));
       return {requestId:p.requestId,epoch:p.epoch,offset:p.offset,length:p.length,sha256:p.sha256};
-    });
+    },base64);
   }
   async publishFenced(binding:Readonly<LargeTransferBinding>,lease:Readonly<LargeTransferLease>,intent:Readonly<LargeTransferIntent>):Promise<LargeTransferFinalReceipt>{
     const b=Object.freeze({...binding}),l=Object.freeze({...lease}),p=Object.freeze({...intent});
