@@ -4,6 +4,8 @@ import type {DispatchStorePool,DispatchStoreConnection} from '../agent/postgres-
 import type {IndependentProvenanceCheck} from '../agent/postgres-monotonic-witness.js';
 import {assertLegacyAdmissionLocked,ProtectedRecoveryWitnessReadback} from './recovery-provider-readback.js';
 import {assertOutsideLegacyObserver,runLegacyObserver} from './recovery-legacy-admission.js';
+import {ProtectedRecoveryRuntimeAdmission,type OperationParticipantReviewIdentity} from './recovery-provider-runtime-admission.js';
+import type {Head} from './recovery-authority-contract.js';
 import type {HelperRequest,HelperSelection,HelperCommit,TransferHelperDeploymentAuthority} from '../installer/protected-transfer-helper-lifecycle.js';
 
 const uuid=z.string().uuid().transform(v=>v.toLowerCase());
@@ -142,6 +144,62 @@ export class PostgresHelperSelectionAuthority {
       if(active)try{await db.query('ROLLBACK');}catch{destroy=true;}
       throw error;
     }finally{db.release(destroy);}
+  }
+  /** Operation-specific runtime/deployment correspondence under the existing
+   * authority/selection/lease transaction. No generic writer evidence or
+   * callback can authorize a lease, selection CAS or release. The original
+   * native role and independent live custody remain mandatory elsewhere.
+   */
+  async reviewAnchoredHelperOperationLocked(db:DispatchStoreConnection,provider:ProtectedRecoveryRuntimeAdmission,input:Readonly<{
+    participant:OperationParticipantReviewIdentity;head:Head;phase:Phase;lease:HelperLease;
+    expectedSelection:HelperSelection;request?:Readonly<HelperRequest>;
+  }>,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();
+    const i=structuredClone(input),s=this.c.scope,r=i.participant.registration;
+    const bad=()=>deny('HELPER_ANCHORED_OPERATION_REVIEW_DENIED');
+    const lease=z.strictObject({id:uuid,requestId:uuid,kind:z.enum(['RUNTIME','DEPLOYMENT']),expectedRevision:uuid}).parse(i.lease);
+    const expected=selection.parse(i.expectedSelection),req=i.request===undefined?undefined:parsedRequest(i.request);
+    const role=lease.kind==='RUNTIME'?'HELPER_RUNTIME':'HELPER_DEPLOYMENT';
+    if(!(provider instanceof ProtectedRecoveryRuntimeAdmission)||r.authorityId!==s.authorityId||r.deviceId!==s.deviceId||
+       r.grantOwnerId!==s.ownerId||r.deviceEpoch!==s.deviceEpoch||r.sessionEpoch!==s.sessionEpoch||
+       r.ownerEpoch!==String(s.ownerEpoch)||r.generation!==String(s.generation)||
+       !['BEGIN_RUNTIME','BEGIN_DEPLOYMENT','READ','COMMIT','RELEASE'].includes(i.phase)||
+       (lease.kind==='RUNTIME'?(req!==undefined||i.phase==='BEGIN_DEPLOYMENT'||i.phase==='COMMIT'):
+          (!req||req.requestId!==lease.requestId||req.expected.revision!==lease.expectedRevision||i.phase==='BEGIN_RUNTIME')))return bad();
+    const before=await provider.reviewAnchoredOperationContextLocked(db,role,i.participant,i.head,this.c.legacyWitness,signal);
+    const values=[s.authorityId,s.deviceId],exact=(v:Record<string,unknown>|undefined)=>!!v&&v.authority_id===s.authorityId&&v.device_id===s.deviceId&&
+      v.owner_id===s.ownerId&&v.device_epoch===s.deviceEpoch&&v.session_epoch===s.sessionEpoch&&
+      integer(v.owner_epoch)===s.ownerEpoch&&integer(v.generation)===s.generation&&v.broker_id===s.brokerId;
+    const g=await db.query('SELECT * FROM core_dispatch.grants WHERE authority_id=$1 AND device_id=$2',values);
+    const q=await db.query('SELECT * FROM helper_selection.selections WHERE authority_id=$1 AND device_id=$2',values);
+    if(g.rows.length!==1||q.rows.length!==1||g.rows[0]?.state!=='ACTIVE'||!exact(g.rows[0])||!exact(q.rows[0]))return bad();
+    const current=parseSelection(q.rows[0]);
+    if(!same(current,expected))return bad();
+    const isBegin=i.phase==='BEGIN_RUNTIME'||i.phase==='BEGIN_DEPLOYMENT';
+    if(isBegin){
+      if(current.revision!==lease.expectedRevision||(lease.kind==='RUNTIME'&&!current.pin)||(req&&!same(req.expected,current)))return bad();
+      if((await db.query('SELECT id FROM helper_selection.leases WHERE id=$1 OR request_id=$2',[lease.id,lease.requestId])).rows.length||
+         (await db.query("SELECT id FROM helper_selection.leases WHERE authority_id=$1 AND device_id=$2 AND state<>'RELEASED'",values)).rows.length)return bad();
+    }else{
+      const rows=await db.query('SELECT * FROM helper_selection.leases WHERE id=$1 AND authority_id=$2 AND device_id=$3',[lease.id,...values]);
+      const row=rows.rows[0];
+      if(rows.rows.length!==1||!row||row.request_id!==lease.requestId||row.kind!==lease.kind||
+         row.expected_revision!==lease.expectedRevision||!['ACTIVE','COMMITTED'].includes(String(row.state))||
+         row.request_hash!==digest(req??{requestId:lease.requestId,kind:lease.kind})||
+         current.revision!==(row.committed_revision??row.expected_revision)||
+         (row.state==='ACTIVE'&&row.committed_revision!==null)||
+         (row.state==='COMMITTED'&&(lease.kind!=='DEPLOYMENT'||typeof row.committed_revision!=='string')))return bad();
+      if(req&&row.state==='ACTIVE'&&!same(req.expected,current))return bad();
+      if(req&&row.state==='COMMITTED'&&(current.pin?.sha256!==req.desired?.sha256||
+          current.pin?.signerSha256!==req.desired?.signerSha256))return bad();
+      if(i.phase==='COMMIT'&&(lease.kind!=='DEPLOYMENT'||row.state!=='ACTIVE'||!req||!same(req.expected,current)))return bad();
+      if(lease.kind==='RUNTIME'&&!current.pin)return bad();
+    }
+    const after=await provider.reviewAnchoredOperationContextLocked(db,role,i.participant,i.head,this.c.legacyWitness,signal);
+    signal?.throwIfAborted();if(after.transactionIdentity!==before.transactionIdentity||after.transitionSha256!==before.transitionSha256||
+       before.expiresMs<=provider.runtimeClock().now()||after.expiresMs<=provider.runtimeClock().now())return bad();
+    return Object.freeze({status:'HELPER_OPERATION_CORRESPONDENCE_ONLY' as const,writer:role,phase:i.phase,
+      nativeCustodyVerified:false as const,runtimeAuthorized:false as const,effectAuthorized:false as const,settlementAuthorized:false as const});
   }
   private async evidence(phase:Phase,lease:HelperLease,current:HelperSelection,request?:Readonly<HelperRequest>){
     const value=Object.freeze({phase,scope:this.c.scope,lease,selection:current,...(request?{request}:{})});

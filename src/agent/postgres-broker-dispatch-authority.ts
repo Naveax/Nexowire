@@ -2,6 +2,8 @@ import {createPrivateKey,randomUUID,sign,type KeyObject} from 'node:crypto';
 import * as z from 'zod';
 import {assertLegacyAdmissionLocked,ProtectedRecoveryWitnessReadback} from '../security/recovery-provider-readback.js';
 import {assertOutsideLegacyObserver,runLegacyObserver} from '../security/recovery-legacy-admission.js';
+import {ProtectedRecoveryRuntimeAdmission,type OperationParticipantReviewIdentity} from '../security/recovery-provider-runtime-admission.js';
+import type {Head} from '../security/recovery-authority-contract.js';
 import {ProtectedNativeCompletionReader,type ProtectedNativeCompletionConfig} from './protected-native-completion-reader.js';
 import type {BrokerDispatchRequest,DispatchClaim,DispatchReleaseRequest,
   DispatchRevokeRequest,ExternalBrokerDispatchAuthority,ProtectedBrokerEvidence,AuthenticatedDispatchCredential}
@@ -260,6 +262,63 @@ export class PostgresBrokerDispatchAuthority implements ExternalBrokerDispatchAu
       ?Math.min(time+this.permitMs,integer(grant.root_expires_ms,1)):time+this.permitMs;
     if(expires<=time)fail('DISPATCH_STORE_PRIVILEGE_EXPIRED');
     return expires;
+  }
+  /** Operation-specific anchored correspondence on the original owner
+   * transaction. Reuses the existing request, grant, claim and completion
+   * codecs. It does not open a pool, lock another row, issue a permit, call
+   * an effect observer or change the legacy mutation paths. The caller must
+   * independently retain authority/grant/claim locks and actual native custody.
+   */
+  async reviewAnchoredCoreOperationLocked(db:DispatchStoreConnection,provider:ProtectedRecoveryRuntimeAdmission,input:Readonly<{
+    participant:OperationParticipantReviewIdentity;head:Head;phase:'BEGIN'|'COMMIT'|'RELEASE';
+    request:BrokerDispatchRequest;brokerId:string;beginNonce:string;dispatchId?:string;commitNonce?:string;
+  }>,signal?:AbortSignal){
+    assertOutsideLegacyObserver();signal?.throwIfAborted();
+    const i=structuredClone(input),op=frozenRequest(i.request),s=op.scope,r=i.participant.registration;
+    const bad=()=>fail('DISPATCH_ANCHORED_OPERATION_REVIEW_DENIED');
+    if(!(provider instanceof ProtectedRecoveryRuntimeAdmission)||!this.recoveryWitness||r.authorityId!==this.authorityId||
+       s.deviceId!==r.deviceId||s.ownerId!==r.grantOwnerId||s.deviceEpoch!==r.deviceEpoch||s.sessionEpoch!==r.sessionEpoch||
+       String(s.ownerEpoch)!==r.ownerEpoch||String(s.expectedGeneration)!==r.generation||
+       !['BEGIN','COMMIT','RELEASE'].includes(i.phase)||!uuid.safeParse(i.brokerId).success||
+       !nonceSchema.safeParse(i.beginNonce).success||i.beginNonce==='0'.repeat(64)||op.fingerprint==='0'.repeat(64))return bad();
+    const before=await provider.reviewAnchoredOperationContextLocked(db,'CORE_WRITER',i.participant,i.head,this.recoveryWitness,signal);
+    const rows=await db.query('SELECT * FROM core_dispatch.grants WHERE authority_id=$1 AND device_id=$2',[this.authorityId,s.deviceId]);
+    const grant=rows.rows[0];
+    if(rows.rows.length!==1||!grant||grant.state!=='ACTIVE'||grant.owner_id!==s.ownerId||grant.device_epoch!==s.deviceEpoch||
+       grant.session_epoch!==s.sessionEpoch||grant.broker_id!==i.brokerId||integer(grant.owner_epoch,1)!==s.ownerEpoch||
+       integer(grant.generation,1)!==s.expectedGeneration)return bad();
+    if(i.phase!=='RELEASE'&&((s.requiredPrivilege==='CORE'&&grant.core_enabled!==true)||
+       (s.requiredPrivilege==='ROOT'&&(grant.root_expires_ms===null||integer(grant.root_expires_ms,1)<=before.checkedAtMs))))return bad();
+    const claims=await db.query('SELECT * FROM core_dispatch.claims WHERE request_id=$1',[op.requestId]);
+    const claim=claims.rows[0];
+    if(i.phase==='BEGIN'){
+      if(claims.rows.length!==0||i.dispatchId!==undefined||i.commitNonce!==undefined)return bad();
+    }else{
+      if(claims.rows.length!==1||!claim||!uuid.safeParse(i.dispatchId).success||claim.authority_id!==this.authorityId||
+         claim.device_id!==s.deviceId||claim.dispatch_id!==i.dispatchId||claim.broker_id!==i.brokerId||
+         claim.begin_nonce!==i.beginNonce||!sameRequest(claim.request,op))return bad();
+      if(i.phase==='COMMIT'){
+        if(claim.state!=='RESERVED'||claim.commit_nonce!==null||claim.commit_expires_ms!==null||
+           integer(claim.reserve_expires_ms,1)<=before.checkedAtMs||!nonceSchema.safeParse(i.commitNonce).success||
+           i.commitNonce===i.beginNonce||i.commitNonce==='0'.repeat(64))return bad();
+      }else if(claim.state==='COMMITTED'){
+        // Existing independently signed completion reader is terminal status
+        // only, never permanent fence or permission to run another effect.
+        if(!this.completion||typeof claim.commit_nonce!=='string'||claim.commit_nonce!==i.commitNonce||
+           typeof claim.dispatch_id!=='string'||typeof claim.broker_id!=='string'||
+           !await this.completion.hasCompletion(db,{authorityId:this.authorityId,dispatchId:claim.dispatch_id,
+             brokerId:claim.broker_id,commitNonce:claim.commit_nonce,request:op,reservedAtMs:integer(claim.reserved_at_ms,1)},before.checkedAtMs))return bad();
+      }else if(claim.state!=='RESERVED'||claim.commit_nonce!==null||i.commitNonce!==undefined)return bad();
+    }
+    if(i.phase!=='RELEASE')await this.completionPolicy({db,now:async()=>before.checkedAtMs},op);
+    const after=await provider.reviewAnchoredOperationContextLocked(db,'CORE_WRITER',i.participant,i.head,this.recoveryWitness,signal);
+    signal?.throwIfAborted();
+    if(after.transactionIdentity!==before.transactionIdentity||after.transitionSha256!==before.transitionSha256||
+       before.expiresMs<=provider.runtimeClock().now()||after.expiresMs<=provider.runtimeClock().now())return bad();
+    if(i.phase!=='RELEASE'&&s.requiredPrivilege==='ROOT'&&integer(grant.root_expires_ms,1)<=after.checkedAtMs)return bad();
+    if(i.phase==='COMMIT'&&integer(claim?.reserve_expires_ms,1)<=after.checkedAtMs)return bad();
+    return Object.freeze({status:'CORE_OPERATION_CORRESPONDENCE_ONLY' as const,phase:i.phase,
+      nativeCustodyVerified:false as const,runtimeAuthorized:false as const,effectAuthorized:false as const,settlementAuthorized:false as const});
   }
   async beginIfCurrent(value:BrokerDispatchRequest,evidence:ProtectedBrokerEvidence,nonce:string,
     authenticatedCredential?:AuthenticatedDispatchCredential):Promise<DispatchClaim>{
