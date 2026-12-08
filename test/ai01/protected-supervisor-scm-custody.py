@@ -14,6 +14,65 @@ def acl(path,directory=False):
     perms='(OI)(CI)F' if directory else 'F'
     run(ICACLS,str(path),'/inheritance:r','/grant:r','*S-1-5-18:'+perms,'*S-1-5-32-544:'+perms)
     run(ICACLS,str(path),'/setowner','*S-1-5-32-544')
+def transfer_acl(root,phase):
+    # Only the disposable hosted fixture tree. Record exact original ACE
+    # provenance before legacy icacls, then conditionally repair mismatches.
+    script=r'''
+$ErrorActionPreference='Stop'
+$root=$env:NX_LAB_ACL_ROOT
+$trusted=@('S-1-5-18','S-1-5-32-544')
+$runner=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+function ReadRules($a){ @($a.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])) }
+function LogAcl($p,$label){
+  $a=Get-Acl -LiteralPath $p
+  $owner=$a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+  $rules=@(ReadRules $a)
+  Write-Output ("NX_LAB_ACL "+$label+" owner="+$owner+" protected="+$a.AreAccessRulesProtected+" runner="+$runner)
+  foreach($r in $rules){
+    Write-Output ("NX_LAB_ACE "+$label+" sid="+$r.IdentityReference.Value+" inherited="+$r.IsInherited+" type="+$r.AccessControlType+" rights="+([int]$r.FileSystemRights).ToString("x8")+" inheritance="+$r.InheritanceFlags)
+  }
+}
+function Exact($a,$directory){
+  $rules=@(ReadRules $a)
+  $owner=$a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+  if($owner -notin $trusted -or !$a.AreAccessRulesProtected -or $rules.Count -ne 2){return $false}
+  foreach($sid in $trusted){
+    $r=@($rules|Where-Object {$_.IdentityReference.Value -eq $sid})
+    if($r.Count -ne 1 -or $r[0].IsInherited -or $r[0].AccessControlType -ne 'Allow' -or [int]$r[0].FileSystemRights -ne 2032127){return $false}
+    if($directory){
+      if([int]$r[0].InheritanceFlags -ne 3 -or [int]$r[0].PropagationFlags -ne 0){return $false}
+    }elseif([int]$r[0].InheritanceFlags -ne 0){return $false}
+  }
+  return $true
+}
+if($env:NX_LAB_ACL_PHASE -eq 'before'){LogAcl $root 'before-legacy-root';exit 0}
+LogAcl $root 'after-legacy-root'
+$items=@(Get-Item -LiteralPath $root)+@(Get-ChildItem -LiteralPath $root -Recurse -Force)
+$changed=0
+foreach($item in $items){
+  $a=Get-Acl -LiteralPath $item.FullName
+  if(!(Exact $a $item.PSIsContainer)){
+    # Preserve the already trusted owner; replace only the disposable DACL.
+    if($a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -notin $trusted){throw 'LAB_OWNER_NOT_TRUSTED'}
+    $sddl=if($item.PSIsContainer){'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'}else{'D:P(A;;FA;;;SY)(A;;FA;;;BA)'}
+    $a.SetSecurityDescriptorSddlForm($sddl,[System.Security.AccessControl.AccessControlSections]::Access)
+    Set-Acl -LiteralPath $item.FullName -AclObject $a
+    $changed++
+  }
+  if(!(Exact (Get-Acl -LiteralPath $item.FullName) $item.PSIsContainer)){throw 'LAB_DACL_READBACK_MISMATCH'}
+}
+LogAcl $root 'deterministic-root'
+Write-Output ("NX_LAB_DACL_EXACT PASS objects="+$items.Count+" repaired="+$changed)
+$bad=Join-Path $root 'negative-parent'
+$a=Get-Acl -LiteralPath $bad
+$a.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FW;;;BU)',[System.Security.AccessControl.AccessControlSections]::Access)
+Set-Acl -LiteralPath $bad -AclObject $a
+LogAcl $bad 'negative-parent'
+'''
+    env={**os.environ,'NX_LAB_ACL_ROOT':str(root),'NX_LAB_ACL_PHASE':phase}
+    p=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',script],env=env,capture_output=True,text=True,timeout=90)
+    print(p.stdout,flush=True)
+    if p.returncode:raise RuntimeError(('fixture ACL readback',p.returncode,p.stderr))
 def main():
     assert run(SC,'query',SERVICE,check=False).returncode==1060,'LAB service name must be absent'
     with tempfile.TemporaryDirectory(prefix='nx-scm-custody-',dir=os.environ['RUNNER_TEMP']) as tmp:
@@ -32,12 +91,16 @@ def main():
             run(str(Path(os.environ['SystemRoot'])/'System32/fsutil.exe'),'sparse','setflag',str(source))
             with source.open('r+b') as f:f.truncate(4*1024**3)
             (root/'stage.part').touch()
+            (root/'negative-parent').mkdir();(root/'negative-parent'/'stage.part').touch()
+            transfer_acl(root,'before')
         for d in (root,payload,sub):acl(d,True)
         if transfer_view:
-            for f in (root/'source.bin',root/'stage.part'):acl(f)
+            acl(root/'negative-parent',True)
+            for f in (root/'source.bin',root/'stage.part',root/'negative-parent'/'stage.part'):acl(f)
         if observer:
             for f in [root/(sys.argv[2]),*(root.glob('obs*.bin'))]:acl(f)
         for f in (exe,payload/'alpha.bin',sub/'beta.bin'):acl(f)
+        if transfer_view:transfer_acl(root,'after')
         created=False
         try:
             run(SC,'create',SERVICE,'binPath=','"'+str(exe)+'"','start=','demand','type=','own','obj=','LocalSystem')
