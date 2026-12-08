@@ -83,3 +83,77 @@ export async function hashNativeTransferFile(target:string,maxBytes:number,polic
     return {size,sha256:hash.digest('hex'),modifiedAt:new Date(Number(stat.mtimeMs)).toISOString()};
   });
 }
+
+
+/** Transfer-owner I/O building block, NOT an admission function. The native
+ * supervisor must already own the exact live HANDLE and its exclusion scope.
+ * No path reopen, no ownership transfer, no close, no effect slot/permit.
+ * Node metadata is a correspondence check, not Windows HANDLE attestation. */
+export type HeldTransferRead =
+ Readonly<{kind:'DISCOVERY';maxHashBytes:number}>
+ |Readonly<{kind:'RANGE';size:number;versionSha256:string;offset:number;length:number}>
+ |Readonly<{kind:'VERIFY'|'EMPTY';size:number;versionSha256:string;sha256:string}>
+ |Readonly<{kind:'RECOVERY_PREFIX';size:number;versionSha256:string;sha256:string;extent:number;pending:null|Readonly<{offset:number;length:number;sha256:string}>}>;
+const heldHex=(x:unknown):x is string=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
+const heldSize=(x:unknown):x is number=>typeof x==='number'&&Number.isSafeInteger(x)&&x>=0;
+const heldDeny=():never=>{throw Error('TRANSFER_HELD_SOURCE_DENIED');};
+const heldDigest=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
+function version(s:BigIntStats){
+ return heldDigest(JSON.stringify(['nexowire.transfer.held-file-version.v1',s.dev.toString(),s.ino.toString(),s.size.toString(),s.mtimeNs.toString(),s.ctimeNs.toString(),s.nlink.toString()]));
+}
+export async function inspectHeldTransferSource(file:FileHandle,target:string,request:HeldTransferRead,policyBytes=nativeHashPolicy(),signal?:AbortSignal){
+ signal?.throwIfAborted();
+ if(!heldSize(policyBytes)||policyBytes<1||typeof target!=='string'||!target||typeof file?.stat!=='function'||typeof file.read!=='function')return heldDeny();
+ // Owner retains the actual namespace exclusion. A realpath comparison is
+ // additional defense only; never infer live custody from successful stat.
+ const checkPath=async(s:BigIntStats)=>{
+  const current=await fs.lstat(target,{bigint:true}),resolved=await fs.realpath(target);
+  if(!sameRegular(s,current)||s.nlink!==1n||current.nlink!==1n||
+    (process.platform==='win32'?resolved.toLowerCase()!==target.toLowerCase():resolved!==target))return heldDeny();
+ };
+ const initial=await file.stat({bigint:true});
+ if(!initial.isFile()||initial.size<0n||initial.size>BigInt(policyBytes)||initial.nlink!==1n)return heldDeny();
+ await checkPath(initial);
+ const size=Number(initial.size),v=version(initial),req=Object.freeze({...request,...(request.kind==='RECOVERY_PREFIX'?{pending:request.pending&&Object.freeze({...request.pending})}:{})}) as HeldTransferRead;
+ const keys=(expected:readonly string[])=>{if(Object.keys(req).length!==expected.length||!expected.every(k=>Object.hasOwn(req,k)))heldDeny();};
+ if(req.kind==='DISCOVERY'){
+  keys(['kind','maxHashBytes']);
+  if(!heldSize(req.maxHashBytes)||req.maxHashBytes<1||req.maxHashBytes>policyBytes||size>req.maxHashBytes)return heldDeny();
+ }else if(req.size!==size||req.versionSha256!==v)return heldDeny();
+ let result:Readonly<{kind:HeldTransferRead['kind'];size:number;versionSha256:string;offset:number;length:number;sha256:string;prefixSha256:string|null;pendingSha256:string|null;content?:Buffer}>;
+ if(req.kind==='RANGE'){
+  keys(['kind','size','versionSha256','offset','length']);
+  if(!heldSize(req.offset)||!heldSize(req.length)||req.length<1||req.length>65536||req.offset>size||req.length>size-req.offset)return heldDeny();
+  const bytes=Buffer.alloc(req.length);await fill(file,bytes,req.offset,req.length);
+  result={kind:req.kind,size,versionSha256:v,offset:req.offset,length:req.length,sha256:heldDigest(bytes),prefixSha256:null,pendingSha256:null,content:bytes};
+ }else{
+  if(req.kind==='VERIFY'||req.kind==='EMPTY'){
+   keys(['kind','size','versionSha256','sha256']);
+   if(!heldHex(req.sha256)||req.kind==='EMPTY'&&(size!==0||req.sha256!==heldDigest('')))return heldDeny();
+  }else if(req.kind==='RECOVERY_PREFIX'){
+   keys(['kind','size','versionSha256','sha256','extent','pending']);
+   if(!heldHex(req.sha256)||!heldSize(req.extent)||req.extent>size)return heldDeny();
+   const p=req.pending;
+   if(p!==null&&(!p||Object.keys(p).length!==3||!heldSize(p.offset)||!heldSize(p.length)||p.length>65536||p.offset>req.extent||p.length!==req.extent-p.offset||
+       !heldHex(p.sha256)||p.length===0&&(size!==0||p.offset!==0||p.sha256!==heldDigest(''))))return heldDeny();
+  }else if(req.kind!=='DISCOVERY')return heldDeny();
+  const hash=createHash('sha256'),prefix=createHash('sha256'),pending=createHash('sha256'),buf=Buffer.alloc(Math.min(HASH_BUFFER_BYTES,size));
+  for(let at=0;at<size;){
+   signal?.throwIfAborted();
+   const n=Math.min(buf.length,size-at);await fill(file,buf,at,n);hash.update(buf.subarray(0,n));
+   if(req.kind==='RECOVERY_PREFIX'){
+    const pn=Math.max(0,Math.min(n,req.extent-at));if(pn)prefix.update(buf.subarray(0,pn));
+    if(req.pending){const lo=Math.max(at,req.pending.offset),hi=Math.min(at+n,req.pending.offset+req.pending.length);if(hi>lo)pending.update(buf.subarray(lo-at,hi-at));}
+   }
+   at+=n;
+  }
+  const sha256=hash.digest('hex'),prefixSha256=req.kind==='RECOVERY_PREFIX'?prefix.digest('hex'):null,pendingSha256=req.kind==='RECOVERY_PREFIX'&&req.pending?pending.digest('hex'):null;
+  if(req.kind!=='DISCOVERY'&&sha256!==req.sha256||req.kind==='RECOVERY_PREFIX'&&req.pending&&pendingSha256!==req.pending.sha256)return heldDeny();
+  result={kind:req.kind,size,versionSha256:v,offset:0,length:size,sha256,prefixSha256,pendingSha256};
+ }
+ signal?.throwIfAborted();
+ const after=await file.stat({bigint:true});
+ if(!sameRegular(initial,after)||version(after)!==v)return heldDeny();
+ await checkPath(after);signal?.throwIfAborted();
+ return Object.freeze(result);
+}

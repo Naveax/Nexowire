@@ -1,7 +1,7 @@
 import {createHash,createPublicKey} from 'node:crypto';
 import path from 'node:path';
 import {transferNativeClaimDigest,type TransferNativeClaim} from './protected-transfer-authority.js';
-import type {LargeTransferBinding,LargeTransferLease,LargeTransferIntent} from '../mcp/durable-large-transfer.js';
+import type {LargeTransferBinding,LargeTransferLease,LargeTransferIntent,LargeTransferScope} from '../mcp/durable-large-transfer.js';
 import type {DispatchStoreConnection} from '../agent/postgres-broker-dispatch-authority.js';
 import type {RecoveryRuntimeRegistration,OrdinaryWriterOperation} from './recovery-provider-runtime-admission.js';
 
@@ -49,7 +49,7 @@ const fields=['ownerId','projectId','sourceDeviceId','targetDeviceId','id','sour
 const intentFields=['kind','requestId','epoch','offset','length','sha256','dispatched'] as const;
 function sameFields(a:unknown,b:object,keys:readonly string[]){const x=exact(a,keys),y=exact(b,keys);return keys.every(k=>x[k]===y[k]);}
 const win=(p:unknown):p is string=>typeof p==='string'&&p.length<=4096&&/^[A-Z]:\\/i.test(p)&&p===path.win32.resolve(p)&&!p.includes('/')&&!p.slice(2).includes(':')&&!p.split('\\').slice(1).some(s=>!s||/[. ]$/.test(s)||/[\x00-\x1f<>:"/|?*]/.test(s)||/^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i.test(s));
-function endpoint(e:Endpoint,g:Row,b:Readonly<LargeTransferBinding>,side:'source'|'target',i:TransferOperationReviewInput){
+function endpoint(e:Endpoint,g:Row,b:Readonly<LargeTransferScope>,side:'source'|'target',i:Pick<TransferOperationReviewInput,'authorityId'|'storeId'|'tenantId'|'transferGrant'>){
  const r=e.registration,d=side==='source'?b.sourceDeviceId:b.targetDeviceId,t=i.transferGrant;
  if(!uuid(r.deviceId)||r.deviceId!==d||r.authorityId!==i.authorityId||r.storeId!==i.storeId||
  !uuid(r.ownerAccountId)||r.grantOwnerId!==b.ownerId||!pos(r.ownerEpoch)||!pos(r.generation)||!pos(r.directoryGeneration)||
@@ -164,4 +164,107 @@ export async function reviewTransferOperationLocked(db:DispatchStoreConnection,i
  }
  if(await identity()!==before)return deny();
  return reviewTransferOperation({...i,authority:object(a.row),checkedAtMs:Number(numberText(a.now)),transferGrant:object(t.row),sourceGrant,targetGrant,originalJob:j.raw,operation});
+}
+
+// Pre-job discovery uses its own identity, never a fabricated job/lease/claim.
+export type TransferDiscoveryInput=Omit<TransferOperationReviewInput,'binding'|'lease'|'originalJob'|'operation'>&Readonly<{
+ scope:LargeTransferScope;sourcePath:string;targetPath:string;
+ operationId:string;operationNonce:string;maxHashBytes:number;
+}>;
+export function reviewTransferDiscovery(i:TransferDiscoveryInput){
+ const b=i.scope,t=i.transferGrant,a=i.authority;
+ if(!uuid(i.authorityId)||!uuid(i.storeId)||!uuid(i.tenantId)||!seq(i.head.sequence)||!hex(i.head.hash)||
+ !safe(i.checkedAtMs)||i.checkedAtMs<1||BigInt(numberText(a.max_seen_ms))>BigInt(i.checkedAtMs)||
+ a.authority_id!==i.authorityId||a.lifecycle_store_id!==i.storeId||numberText(a.lifecycle_sequence)!==i.head.sequence||a.lifecycle_head!==i.head.hash||
+ ![b.ownerId,b.sourceDeviceId,b.targetDeviceId,i.operationId].every(uuid)||b.sourceDeviceId===b.targetDeviceId||
+ !/^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,255}$/.test(b.projectId)||!hex(i.operationNonce)||!safe(i.maxHashBytes)||i.maxHashBytes<1||
+ !win(i.sourcePath)||!win(i.targetPath)||!/^C:\\ProgramData\\/i.test(i.targetPath)||i.targetPath.length>4000||i.targetPath.toLowerCase().includes('.nexowire-upload-')||
+ t.authority_id!==i.authorityId||t.owner_id!==b.ownerId||t.project_id!==b.projectId||t.source_device_id!==b.sourceDeviceId||t.target_device_id!==b.targetDeviceId||
+ t.state!=='ACTIVE'||BigInt(numberText(t.expires_ms))<=BigInt(i.checkedAtMs)||!win(t.source_root)||!win(t.target_root)||
+ !i.sourcePath.toLowerCase().startsWith(t.source_root.toLowerCase()+'\\')||path.win32.dirname(i.targetPath)!==t.target_root)return deny();
+ const s=endpoint(i.source,i.sourceGrant,b,'source',i),d=endpoint(i.target,i.targetGrant,b,'target',i);
+ const sr=i.source.registration,tr=i.target.registration;
+ if(sr.ownerAccountId!==tr.ownerAccountId||sr.ownerEpoch!==tr.ownerEpoch||sr.directoryHead!==tr.directoryHead||sr.directoryId!==tr.directoryId||
+ sr.directoryGeneration!==tr.directoryGeneration||sr.restoreEpoch!==tr.restoreEpoch||sr.registrationSha256===tr.registrationSha256||
+ i.source.principalSha256===i.target.principalSha256||i.source.participantSignerSpkiSha256===i.target.participantSignerSpkiSha256||
+ i.actorDeviceId!==sr.deviceId||i.actorPrincipalSha256!==i.source.principalSha256||i.actorNativeIdentitySha256!==i.source.nativeIdentitySha256)return deny();
+ if(typeof t.target_public_key_pem!=='string'||t.target_public_key_pem.length>4096||!hex(i.targetReceiptSignerSpkiSha256))return deny();
+ const k=createPublicKey(t.target_public_key_pem);
+ if(k.type!=='public'||k.asymmetricKeyType!=='ed25519'||createHash('sha256').update(k.export({type:'spki',format:'der'})).digest('hex')!==i.targetReceiptSignerSpkiSha256||
+ [i.source.participantSignerSpkiSha256,i.target.participantSignerSpkiSha256].includes(i.targetReceiptSignerSpkiSha256))return deny();
+ const operationCandidate:OrdinaryWriterOperation=Object.freeze({writer:'TRANSFER_SOURCE',operationId:i.operationId,operationNonce:i.operationNonce,head:Object.freeze({...i.head}),
+ intentSha256:sha(JSON.stringify(['nexowire.transfer.discovery-correspondence.v1',i.authorityId,i.storeId,i.tenantId,i.head.sequence,i.head.hash,s,d,i.targetReceiptSignerSpkiSha256,
+ b.ownerId,b.projectId,b.sourceDeviceId,b.targetDeviceId,i.sourcePath,i.targetPath,i.maxHashBytes,i.operationId,i.operationNonce]))});
+ return Object.freeze({status:'TRANSFER_DISCOVERY_CORRESPONDENCE_ONLY' as const,operationCandidate,runtimeAuthorized:false as const,effectAuthorized:false as const,settlementAuthorized:false as const});
+}
+export type LockedTransferDiscoveryInput=Omit<TransferDiscoveryInput,'authority'|'transferGrant'|'sourceGrant'|'targetGrant'|'checkedAtMs'>;
+/** Owner already holds authority lock. No job/claim lookup, new lock or mutation. */
+export async function reviewTransferDiscoveryLocked(db:DispatchStoreConnection,i:LockedTransferDiscoveryInput){
+ const one=async(q:string,v?:unknown[])=>{const x=await db.query(q,v);if(x.rows.length!==1)return deny();return x.rows[0]!;};
+ const identity=async()=>{const x=await one("SELECT pg_backend_pid()::text AS pid,pg_current_xact_id_if_assigned()::text AS xid");if(!pos(x.pid)||!pos(x.xid))return deny();return [x.pid,x.xid].join('/');};
+ const before=await identity(),b=i.scope;
+ const a=await one("SELECT to_jsonb(a)||jsonb_build_object('lifecycle_sequence',a.lifecycle_sequence::text,'max_seen_ms',a.max_seen_ms::text) AS row,FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint::text AS now FROM core_dispatch.authorities a WHERE authority_id=$1",[i.authorityId]);
+ const t=await one("SELECT to_jsonb(t) AS row FROM transfer_authority.grants t WHERE authority_id=$1 AND owner_id=$2 AND project_id=$3 AND source_device_id=$4 AND target_device_id=$5",[i.authorityId,b.ownerId,b.projectId,b.sourceDeviceId,b.targetDeviceId]);
+ const grant=async(d:string)=>object((await one("SELECT to_jsonb(g) AS row FROM core_dispatch.grants g WHERE authority_id=$1 AND device_id=$2",[i.authorityId,d])).row);
+ const sourceGrant=await grant(b.sourceDeviceId),targetGrant=await grant(b.targetDeviceId);
+ if(await identity()!==before)return deny();
+ return reviewTransferDiscovery({...i,authority:object(a.row),checkedAtMs:Number(numberText(a.now)),transferGrant:object(t.row),sourceGrant,targetGrant});
+}
+
+export type TransferSourceReadbackInput=Omit<TransferOperationReviewInput,'operation'>&Readonly<{
+ operationId:string;operationNonce:string;kind:'SOURCE_EMPTY'|'SOURCE_RECOVERY_PREFIX';
+ // For a sealed pending original only. No new claim or terminal transition.
+ pending: null|Readonly<{originalClaim:string;originalLease:LargeTransferLease;intent:LargeTransferIntent;claim:TransferNativeClaim}>;
+}>;
+/** Readback correspondence only. The original pending pointer stays intact.
+ * A source prefix cannot prove APPLIED or NO_EFFECT on the target. */
+export function reviewTransferSourceReadback(i:TransferSourceReadbackInput){
+ const b=i.binding,l=i.lease,j=raw(i.originalJob);
+ const discovery=reviewTransferDiscovery({...i,scope:b,sourcePath:b.sourcePath,targetPath:b.targetPath,maxHashBytes:Math.max(1,b.size)});
+ if(!uuid(b.id)||!safe(b.size)||!hex(b.sha256)||(b.size===0&&b.sha256!==sha(''))||
+ b.stagePath!==b.targetPath+'.nexowire-upload-'+b.id+'.part'||!win(b.stagePath)||
+ !safe(l.epoch)||l.epoch<1||typeof l.token!=='string'||!/^[A-Za-z0-9_-]{32,256}$/.test(l.token)||
+ j.id!==b.id||j.authority_id!==i.authorityId||j.owner_id!==b.ownerId||j.project_id!==b.projectId||
+ j.source_device_id!==b.sourceDeviceId||j.target_device_id!==b.targetDeviceId||j.target_path_key!==b.targetPath.toLowerCase()||
+ !sameFields(j.binding,b,fields)||j.state!=='ACTIVE'||numberText(j.epoch)!==String(l.epoch)||j.lease_hash!==sha(l.token)||
+ j.final_receipt!==null||j.final_commit!==null||typeof j.stage_created!=='boolean'||!safe(j.confirmed_offset)||
+ j.confirmed_offset>b.size||j.confirmed_offset>0&&!j.stage_created)return deny();
+ let extent=j.confirmed_offset,original:null|readonly unknown[]=null;
+ if(i.kind==='SOURCE_EMPTY'){
+  if(b.size!==0||j.stage_created!==false||j.pending_id!==null||i.pending!==null||extent!==0)return deny();
+ }else if(i.kind==='SOURCE_RECOVERY_PREFIX'){
+  if(i.pending===null){if(j.pending_id!==null)return deny();}
+  else {
+   const {originalClaim,originalLease:ol,intent:p,claim:c}=i.pending,cr=raw(originalClaim);
+   if(j.pending_id!==p.requestId||cr.state!=='SEALED'||p.kind!=='write'||p.dispatched!==true||
+    p.epoch!==ol.epoch||!safe(ol.epoch)||ol.epoch<1||ol.epoch>=l.epoch||typeof ol.token!=='string'||
+    !/^[A-Za-z0-9_-]{32,256}$/.test(ol.token)||p.offset!==extent||!safe(p.length)||p.length>65536||
+    p.length>b.size-extent||!hex(p.sha256)||!uuid(p.requestId)||!uuid(c.claimId)||c.jobId!==b.id||
+    c.requestId!==p.requestId||c.epoch!==ol.epoch||c.intentSha256!==transferNativeClaimDigest(b,ol,p)||
+    cr.request_id!==p.requestId||cr.job_id!==b.id||cr.claim_id!==c.claimId||numberText(cr.epoch)!==String(ol.epoch)||
+    cr.lease_hash!==sha(ol.token)||cr.intent_hash!==c.intentSha256||!sameFields(cr.intent,p,intentFields))return deny();
+   extent+=p.length;original=[c.claimId,c.requestId,c.epoch,c.intentSha256,sha(originalClaim),p.offset,p.length,p.sha256];
+  }
+ }else return deny();
+ const operationCandidate=Object.freeze({...discovery.operationCandidate,
+  intentSha256:sha(JSON.stringify(['nexowire.transfer.source-readback-correspondence.v1',discovery.operationCandidate.intentSha256,i.kind,
+  fields.map(k=>b[k]),l.epoch,sha(l.token),sha(i.originalJob),extent,original]))});
+ return Object.freeze({status:'TRANSFER_SOURCE_READBACK_CORRESPONDENCE_ONLY' as const,operationCandidate,extent,
+ runtimeAuthorized:false as const,effectAuthorized:false as const,settlementAuthorized:false as const});
+}
+export type LockedTransferSourceReadbackInput=Omit<TransferSourceReadbackInput,'authority'|'transferGrant'|'sourceGrant'|'targetGrant'|'checkedAtMs'|'originalJob'|'pending'>&{
+ pending:null|Omit<NonNullable<TransferSourceReadbackInput['pending']>,'originalClaim'>};
+export async function reviewTransferSourceReadbackLocked(db:DispatchStoreConnection,i:LockedTransferSourceReadbackInput){
+ const one=async(q:string,v?:unknown[])=>{const x=await db.query(q,v);if(x.rows.length!==1)return deny();return x.rows[0]!;};
+ const identity=async()=>{const x=await one("SELECT pg_backend_pid()::text AS pid,pg_current_xact_id_if_assigned()::text AS xid");if(!pos(x.pid)||!pos(x.xid))return deny();return [x.pid,x.xid].join('/');};
+ const before=await identity(),b=i.binding;
+ const a=await one("SELECT to_jsonb(a)||jsonb_build_object('lifecycle_sequence',a.lifecycle_sequence::text,'max_seen_ms',a.max_seen_ms::text) AS row,FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint::text AS now FROM core_dispatch.authorities a WHERE authority_id=$1",[i.authorityId]);
+ const t=await one("SELECT to_jsonb(t) AS row FROM transfer_authority.grants t WHERE authority_id=$1 AND owner_id=$2 AND project_id=$3 AND source_device_id=$4 AND target_device_id=$5",[i.authorityId,b.ownerId,b.projectId,b.sourceDeviceId,b.targetDeviceId]);
+ const grant=async(d:string)=>object((await one("SELECT to_jsonb(g) AS row FROM core_dispatch.grants g WHERE authority_id=$1 AND device_id=$2",[i.authorityId,d])).row);
+ const sourceGrant=await grant(b.sourceDeviceId),targetGrant=await grant(b.targetDeviceId);
+ const j=await one("SELECT row_to_json(j)::text AS raw FROM transfer_authority.jobs j WHERE authority_id=$1 AND id=$2",[i.authorityId,b.id]);if(typeof j.raw!=='string')return deny();
+ let pending:TransferSourceReadbackInput['pending']=null;
+ if(i.pending!==null){const c=await one("SELECT row_to_json(c)::text AS raw FROM transfer_authority.claims c WHERE job_id=$1 AND request_id=$2",[b.id,i.pending.intent.requestId]);if(typeof c.raw!=='string')return deny();pending={...i.pending,originalClaim:c.raw};}
+ if(await identity()!==before)return deny();
+ return reviewTransferSourceReadback({...i,authority:object(a.row),checkedAtMs:Number(numberText(a.now)),transferGrant:object(t.row),sourceGrant,targetGrant,originalJob:j.raw,pending});
 }

@@ -1,0 +1,48 @@
+name: AI07 Transfer real custody review
+on:
+  push:
+    branches:
+      - agent/nx-07-transfer-real-custody-review-20261208
+permissions:
+  contents: read
+jobs:
+  transfer-real-custody:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - name: Verify preserved owner sources and compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git hash-object src/security/postgres-protected-transfer-authority.ts)" = 69d5dbcb1076736a9b17fae51c0ab3bf13cefbca
+          test "$(git hash-object src/security/protected-transfer-authority.ts)" = 7296d6f9c415aa18b735bbf01b95fb6daf52168d
+          test "$(git hash-object src/security/recovery-provider-runtime-admission.ts)" = 9e7c69f8476b6e13c5f8df37e580570a2c54e0a7
+          test "$(git hash-object src/security/protected-transfer-services-startup.ts)" = f0887b0c00d08de7ded2af950f3d45e82f31671a
+          test "$(git hash-object src/agent/native-transfer-publisher.ts)" = e920d8a736aacc81882baefea156329b9d580ec5
+          test "$(git hash-object src/mcp/durable-large-transfer.ts)" = 5e5f5873fefba4724ee83bf7ac80a6296cbed726
+          test "$(git hash-object test/ai07/transfer-operation-intent-review.test.cjs)" = 849b83262f2048bb12acb6ba35b05965a0b91f44
+          npm run typecheck
+      - name: New held handle signed evidence and real PG review only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          node --import tsx --test test/ai07/transfer-real-custody-review.test.cjs | tee "$RUNNER_TEMP/nx07-real-custody.tap"
+          grep -Fx '# tests 9' "$RUNNER_TEMP/nx07-real-custody.tap"
+          grep -Fx '# pass 9' "$RUNNER_TEMP/nx07-real-custody.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-real-custody.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-real-custody.tap"
+          for role in DISCOVERY EMPTY SEALED_PREFIX; do
+            grep -Fx "# NX07_REAL_CUSTODY_PG_${role} PASS" "$RUNNER_TEMP/nx07-real-custody.tap"
+          done
