@@ -1,3 +1,37 @@
+import {verifyAcceptedCoreRuntimePackage,type CoreRuntimePackageVerificationOptions} from './core-runtime-package-manifest.js';
+
+/** Independently enrolled installed release identity, not request data.
+ * Only a startup prerequisite; native protected loading, task/boot identity
+ * and independent lifecycle authority remain separately mandatory. */
+export type MachineStartupAcceptedRelease=Readonly<{
+  manifestSha256:string;sourceCommit:string;releaseSequence:number;
+}>;
+
+export async function reviewMachineStartupAcceptedRuntime(
+  options:CoreRuntimePackageVerificationOptions,
+  approved:MachineStartupAcceptedRelease,
+  signal?:AbortSignal,
+){
+  signal?.throwIfAborted();
+  const pin=Object.freeze({...approved});
+  if(!/^[a-f0-9]{64}$/.test(pin.manifestSha256)||pin.manifestSha256==='0'.repeat(64)||
+     !/^[a-f0-9]{40}$/.test(pin.sourceCommit)||pin.sourceCommit!==options.expectedSourceCommit||
+     !Number.isSafeInteger(pin.releaseSequence)||pin.releaseSequence<1)
+    throw Error('MACHINE_STARTUP_ACCEPTED_RELEASE_PIN_REQUIRED');
+  const read=options.readReleaseAnchor;
+  const evidence=await verifyAcceptedCoreRuntimePackage({...options,manifestUtf8:Buffer.from(options.manifestUtf8),
+    readReleaseAnchor:async()=>{
+      signal?.throwIfAborted();const anchor=await read();signal?.throwIfAborted();
+      return anchor;
+    }});
+  signal?.throwIfAborted();
+  if(evidence.manifestSha256!==pin.manifestSha256||evidence.sourceCommit!==pin.sourceCommit||
+     evidence.releaseSequence!==pin.releaseSequence)
+    throw Error('MACHINE_STARTUP_ACCEPTED_RELEASE_PIN_MISMATCH');
+  return Object.freeze({...evidence,status:'MACHINE_STARTUP_ACCEPTED_RUNTIME_REVIEW_ONLY' as const,
+    startupAuthorized:false as const,activationAuthorized:false as const,effectAuthorized:false as const});
+}
+
 /**
  * The existing SYSTEM Hub and Highest Broker launchers share this admission
  * boundary. It does not launch a process, repair ACLs, delete a fence, or

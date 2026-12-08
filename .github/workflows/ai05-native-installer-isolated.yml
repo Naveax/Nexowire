@@ -3,6 +3,10 @@ on:
   push:
     branches: ['agent/nx-05-native-installer-20261202']
     paths:
+      - 'src/security/core-runtime-package-manifest.ts'
+      - 'src/security/windows-machine-startup-admission.ts'
+      - 'test/core-runtime-package-manifest.test.ts'
+      - 'test/ai05/accepted-installer-startup-runtime.test.ts'
       - 'scripts/native-installer-release-review.mjs'
       - 'scripts/native-installer-product-correspondence.mjs'
       - 'src/security/installer-observer-correspondence.ts'
@@ -29,6 +33,14 @@ jobs:
           node-version: '22'
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
+      - name: Accepted-only startup delta and shared candidate verifier regression
+        shell: pwsh
+        run: |
+          if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'EXACT_HEAD_MISMATCH'}
+          if((git rev-parse 'HEAD:src/security/core-runtime-package-manifest.ts').Trim() -cne 'ea800b9c837a46a4f96e926679b2913993b87f0c'){throw 'MANIFEST_OWNER_PIN'}
+          if((git rev-parse 'HEAD:test/core-runtime-package-manifest.test.ts').Trim() -cne 'd61896360a03993db1075e86a25127fcb6661bcf'){throw 'MANIFEST_TEST_OWNER_PIN'}
+          node --import tsx --test --test-name-pattern='^startup requires|^accepted startup|^AI05 accepted-only' test/core-runtime-package-manifest.test.ts test/ai05/accepted-installer-startup-runtime.test.ts
+          if($LASTEXITCODE -ne 0){throw 'ACCEPTED_STARTUP_DELTA_FAILED'}
       - name: Build exact precise clock (unsigned LAB)
         shell: powershell
         run: |
@@ -48,7 +60,7 @@ jobs:
             'src/security/recovery-runtime-clock.ts'='ebc7a534ecda96428d0b2f726cc1df70e06d674b'
             'scripts/native-installer-release-review.mjs'='36c9156446489110c61d1afcbc6f918d0c06b22a'
             'src/agent/windows-scheduled-v6-evidence.ts'='7dfb569b7a08917b556ed92a624787359a6e028d'
-            'src/security/core-runtime-package-manifest.ts'='5f432bfe8cfe2f83095c0b4ad1698a0da367e083'
+            'src/security/core-runtime-package-manifest.ts'='ea800b9c837a46a4f96e926679b2913993b87f0c'
             'scripts/ai05-signed-sqlite-helper-review.ts'='bc74bfd70cdc6c92c88f992aa2c12775e1c527c1'
             'scripts/ai02-signed-sqlite-rollback-review.ts'='0be381cafd8c99fbb99e1bb082752b0f0a563bbe'
             'scripts/ai02-offline-recovery-evidence.ts'='b1633ccab142c9c04e27c709561b5b366f9c1d8e'
