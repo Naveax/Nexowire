@@ -1,10 +1,6 @@
 name: AI02 latest Transfer custody and current native runtime joint LAB
 on:
-  push:
-    branches: [agent/nx-02-r9-rollback-status-20261206]
-    paths:
-      - 'test/ai02/latest-transfer-custody-union.test.mjs'
-      - '.github/workflows/ai02-latest-transfer-custody-union.yml'
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
