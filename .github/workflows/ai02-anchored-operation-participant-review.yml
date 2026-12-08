@@ -1,0 +1,61 @@
+name: AI02 enrolled operation-specific PG correspondence and generic effect denial LAB
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - 'test/ai02/anchored-operation-participant-review.test.mjs'
+      - '.github/workflows/ai02-anchored-operation-participant-review.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-anchored-operation-participant-review-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ai02
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: b36fdb53a9826466d4e4941b0a9f2b90db6b8f21
+          path: ai07
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ac1f6372545cfb247ae4eff68846d507551fb72d
+          path: ai05
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact independent owner inputs, disposable workspace only
+        shell: bash
+        run: |
+          set -euo pipefail
+          p='src/security/transfer-operation-intent.ts'
+          test "$(git -C ai07 rev-parse HEAD:$p)" = 'c1f1420e8dbd37de5eb171f28de2a31857749c46'
+          cp "ai07/$p" "ai02/$p"
+          test "$(git -C ai02 hash-object "$p")" = 'c1f1420e8dbd37de5eb171f28de2a31857749c46'
+          p='src/agent/windows-scheduled-v6-registered-use.ts'
+          test "$(git -C ai05 rev-parse HEAD:$p)" = '9ebd4e49b02e0bf55cbd0bf9d44363d4fd151e4e'
+          cp "ai05/$p" "ai02/$p"
+          test "$(git -C ai02 hash-object "$p")" = '9ebd4e49b02e0bf55cbd0bf9d44363d4fd151e4e'
+          test "$(git -C ai02 rev-parse HEAD:src/agent/windows-scheduled-v6-use-ledger.ts)" = 'a1582cd77a0f2de1e4faca19c010c2eee5084332'
+          test "$(git -C ai02 rev-parse HEAD:sql/scheduled-agent-v6-use-ledger.sql)" = '89c5bbb576a12c945c2413ea78fe36c54d2170dc'
+          test "$(git -C ai02 rev-parse HEAD:src/security/recovery-provider-runtime-admission.ts)" = 'f9ae948336ba49916e166f3c44ebf9a943538b23'
+      - run: npm ci --ignore-scripts
+        working-directory: ai02
+      - run: npm run typecheck
+        working-directory: ai02
+      - name: New role-specific real PG and signed mTLS LAB only
+        shell: bash
+        working-directory: ai02
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          node --import tsx --test test/ai02/anchored-operation-participant-review.test.mjs
