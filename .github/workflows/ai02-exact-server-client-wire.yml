@@ -1,0 +1,48 @@
+name: AI02 exact new AI03 server and TS consumer joint LAB
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - 'test/ai02/exact-writer-evidence-consumer.py'
+      - 'test/ai02/fixtures/ai03-writer-evidence-exact/**'
+      - '.github/workflows/ai02-exact-server-client-wire.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-ai03-exact-server-client-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  joint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: carrier
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 2250e45e274675cef56614fbd0e22ead2e15c1dd
+          path: consumer
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 571fe0ee4e268fdf465908c3ac6881bd3f9d60eb
+          path: ai01
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: npm ci --ignore-scripts
+        working-directory: consumer
+      - run: npm run typecheck
+        working-directory: consumer
+      - run: python -m pip install --disable-pip-version-check cryptography==46.0.4
+      - name: Single actual AI03 server plus exact AI02 consumer case
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u carrier/test/ai02/exact-writer-evidence-consumer.py "$PWD/carrier" "$PWD/ai01" "$PWD/consumer"
