@@ -37,7 +37,7 @@ jobs:
           $pins=@{
             'native/windows-protected-supervisor-service-custody.h'='44afc1dbf82cd70de77825a8d6e1a454ee78b0e7'
             'test/fixtures/windows-protected-supervisor-scm-custody-lab.c'='632459468570495c82be9cf5039881a54684a72b'
-            'test/ai01/protected-supervisor-scm-custody.py'='ab3a75adf8b2d30a649c994594c31386893d339a'
+            'test/ai01/protected-supervisor-scm-custody.py'='e7d41672dbe3cb39042e080d7e6f93627227186d'
             'native/windows-protected-supervisor-worker-launch.h'='cc7fd83bc7648d8abc9caafc66212b3fa537b617'
             'native/windows-protected-supervisor-worker.c'='ffcbf9d3abe509c27dd61b7d42e2c8cf16249f9b'
             'native/windows-recovery-precise-clock-load-custody.h'='907dd155901d9edb63891714d17d1df8a410a8ab'

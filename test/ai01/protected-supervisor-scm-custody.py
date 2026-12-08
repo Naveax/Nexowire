@@ -30,8 +30,15 @@ def main():
             run(SC,'sdset',SERVICE,'D:(A;;GA;;;SY)(A;;GA;;;BA)')
             start=run(SC,'start',SERVICE,check=False)
             result=root/'result.txt';end=time.monotonic()+15
-            while not result.exists() and time.monotonic()<end:time.sleep(.05)
-            if not result.exists():raise RuntimeError((start.stdout,start.stderr,run(SC,'queryex',SERVICE,check=False).stdout))
+            # The native fixture publishes with share mode zero and reports
+            # STOPPED only after closing the result HANDLE. File existence
+            # alone is not completion; do not retry or waive access errors.
+            while True:
+                q=run(SC,'query',SERVICE)
+                if 'STOPPED' in q.stdout:break
+                if time.monotonic()>=end:
+                    raise RuntimeError(('LAB_RESULT_READBACK_TIMEOUT',start.stdout,start.stderr,q.stdout))
+                time.sleep(.05)
             out=result.read_text(encoding='ascii');print(out,flush=True)
             assert out=='NX_SCM_CUSTODY actual_service_sid_pid_dacl_closed_inventory_competing_writer_and_late_file_sticky_denial PASS'
         finally:
