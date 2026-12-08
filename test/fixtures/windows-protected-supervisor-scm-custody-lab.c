@@ -184,6 +184,39 @@ done:
 /* Scoped Windows process readback: no child instructions, no signed peer,
  * no transfer mutation. Actual 4GiB sparse object is supplied by LAB runner. */
 static const char *transfer_failure="TRANSFER_SETUP_DENIED";
+static char transfer_detail[256];
+/* LAB diagnostics only. No SID/path output, no policy bypass. */
+static void lab_parent_failure(NX_TRANSFER_TARGET_STAGE_READBACK *t,const wchar_t *parent){
+  DWORD rc=0,reason=0,mask=0;PSECURITY_DESCRIPTOR sd=NULL;PSID owner=NULL;PACL dacl=NULL;
+  SECURITY_DESCRIPTOR_CONTROL control=0;DWORD revision=0;
+  HANDLE dir=CreateFileW(parent,READ_CONTROL|FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+  if(dir==INVALID_HANDLE_VALUE){rc=GetLastError();reason=1;goto done;}
+  rc=GetSecurityInfo(dir,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,NULL,&dacl,NULL,&sd);
+  if(rc||!sd||!IsValidSecurityDescriptor(sd)){reason=2;goto done;}
+  if(!nx_supervisor_trusted_sid(owner)){reason=3;goto done;}
+  if(!dacl||!IsValidAcl(dacl)){reason=4;goto done;}
+  if(!GetSecurityDescriptorControl(sd,&control,&revision)||!(control&SE_DACL_PROTECTED)){reason=5;goto done;}
+  const DWORD writes=FILE_ADD_FILE|FILE_ADD_SUBDIRECTORY|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES|
+    FILE_DELETE_CHILD|DELETE|WRITE_DAC|WRITE_OWNER|GENERIC_WRITE|GENERIC_ALL;
+  for(DWORD n=0;n<dacl->AceCount;n++){
+    void *raw=NULL;if(!GetAce(dacl,n,&raw)||!raw){reason=6;break;}
+    ACE_HEADER *head=(ACE_HEADER*)raw;
+    if((head->AceType!=ACCESS_ALLOWED_ACE_TYPE&&head->AceType!=ACCESS_DENIED_ACE_TYPE)||
+       head->AceSize<sizeof(ACCESS_ALLOWED_ACE)){reason=7;break;}
+    ACCESS_ALLOWED_ACE *ace=(ACCESS_ALLOWED_ACE*)raw;PSID sid=(PSID)&ace->SidStart;
+    if(!IsValidSid(sid)||GetLengthSid(sid)>(DWORD)head->AceSize-(DWORD)FIELD_OFFSET(ACCESS_ALLOWED_ACE,SidStart)){reason=8;break;}
+    if(head->AceType==ACCESS_ALLOWED_ACE_TYPE&&(ace->Mask&writes)&&!nx_supervisor_trusted_sid(sid)){
+      reason=9;mask=ace->Mask;break;
+    }
+  }
+done:
+  if(sd)LocalFree(sd);
+  if(dir!=INVALID_HANDLE_VALUE)CloseHandle(dir);
+  sprintf_s(transfer_detail,sizeof(transfer_detail),"TRANSFER_PARENT_PIN_DENIED predicate=%u win32=%lu acl_rc=%lu acl_reason=%lu ace_mask=%08lx",
+    (unsigned)t->parent_check,(unsigned long)t->parent_error,(unsigned long)rc,(unsigned long)reason,(unsigned long)mask);
+  transfer_failure=transfer_detail;
+}
 static BOOL lab_transfer_process(NX_SCM_IDENTITY *identity,const wchar_t *parent){
   NX_TRANSFER_SOURCE_READBACK source={0};NX_TRANSFER_TARGET_STAGE_READBACK target={0};
   NX_TRANSFER_READ_OBJECT over={0};HANDLE job=NULL,target_job=NULL,remote=NULL,stage_remote=NULL,original=NULL;
@@ -202,7 +235,7 @@ static BOOL lab_transfer_process(NX_SCM_IDENTITY *identity,const wchar_t *parent
   if(file==INVALID_HANDLE_VALUE)goto done;
   got=GetFileInformationByHandleEx(file,FileIdInfo,&parent_id,sizeof(parent_id));CloseHandle(file);if(!got)goto done;
   transfer_failure="TRANSFER_PARENT_PIN_DENIED";
-  if(!nx_transfer_target_stage_pin_parent(&target,stage,&parent_id))goto done;
+  if(!nx_transfer_target_stage_pin_parent(&target,stage,&parent_id)){lab_parent_failure(&target,parent);goto done;}
   transfer_failure="TRANSFER_OVER_POLICY_ACCEPTED";
   if(nx_transfer_read_object_open(&over,path,&source_id,NX_TRANSFER_DEFAULT_BYTES+1,NX_TRANSFER_DEFAULT_BYTES))goto done;
   transfer_failure="TRANSFER_SOURCE_LOCAL_HOLD_DENIED";

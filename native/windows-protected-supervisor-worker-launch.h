@@ -664,7 +664,15 @@ static BOOL nx_transfer_node_runtime_live(NX_TRANSFER_PROCESS_READBACK *v){
     nx_scm_held_path(f->file,path,(DWORD)(sizeof(path)/sizeof(path[0])))&&!_wcsicmp(path+4,v->identity.image);
 }
 typedef struct NX_TRANSFER_SOURCE_READBACK { NX_TRANSFER_PROCESS_READBACK read; } NX_TRANSFER_SOURCE_READBACK;
-typedef struct NX_TRANSFER_TARGET_STAGE_READBACK { NX_TRANSFER_PROCESS_READBACK read; FILE_ID_INFO parent; HANDLE parent_acl; } NX_TRANSFER_TARGET_STAGE_READBACK;
+typedef enum NX_TRANSFER_PARENT_CHECK {
+  NX_PARENT_NONE=0,NX_PARENT_INPUT,NX_PARENT_PATH,NX_PARENT_SPLIT,NX_PARENT_OPEN,
+  NX_PARENT_HANDLE_FLAGS,NX_PARENT_INHERIT,NX_PARENT_ATTRIBUTES,NX_PARENT_NOT_DIRECTORY,
+  NX_PARENT_REPARSE,NX_PARENT_FILE_ID,NX_PARENT_ID_MISMATCH,NX_PARENT_ACL,NX_PARENT_OK
+} NX_TRANSFER_PARENT_CHECK;
+typedef struct NX_TRANSFER_TARGET_STAGE_READBACK {
+  NX_TRANSFER_PROCESS_READBACK read; FILE_ID_INFO parent; HANDLE parent_acl;
+  NX_TRANSFER_PARENT_CHECK parent_check; DWORD parent_error;
+} NX_TRANSFER_TARGET_STAGE_READBACK;
 /* SOURCE only. No target claim or target write access. */
 static BOOL nx_transfer_source_readback_open(NX_TRANSFER_SOURCE_READBACK *s,NX_SCM_RUNTIME_OWNER *o,
     HANDLE *process,HANDLE *job,const wchar_t *path,const FILE_ID_INFO *id,ULONGLONG extent,
@@ -691,19 +699,37 @@ static BOOL nx_transfer_target_stage_parent_live(NX_TRANSFER_TARGET_STAGE_READBA
     nx_scm_held_path(t->parent_acl,actual,(DWORD)(sizeof(actual)/sizeof(actual[0])))&&!_wcsicmp(actual+4,parent)&&
     nx_supervisor_protected_file_acl(t->read.object.file.file)&&nx_supervisor_protected_file_acl(t->parent_acl);
 }
+/* Directory semantics: FILE_ADD_FILE/FILE_ADD_SUBDIRECTORY alias
+ * FILE_WRITE_DATA/FILE_APPEND_DATA. Existing ACL verifier also rejects
+ * FILE_DELETE_CHILD and non-admin ACL/owner changes. No relaxed policy. */
 static BOOL nx_transfer_target_stage_pin_parent(NX_TRANSFER_TARGET_STAGE_READBACK *t,const wchar_t *stage,
     const FILE_ID_INFO *expected){
-  wchar_t path[PATH_CAP];FILE_ID_INFO id={0};FILE_ATTRIBUTE_TAG_INFO tag={0};
-  if(!t||t->parent_acl||!expected||!plain_path(stage)||wcscpy_s(path,PATH_CAP,stage))return FALSE;
+  wchar_t path[PATH_CAP];FILE_ID_INFO id={0};FILE_ATTRIBUTE_TAG_INFO tag={0};DWORD flags=0;
+  if(!t)return FALSE;
+  t->parent_check=NX_PARENT_INPUT;t->parent_error=0;
+  if(t->parent_acl||!expected||!stage)return FALSE;
+  t->parent_check=NX_PARENT_PATH;
+  if(!plain_path(stage)||wcscpy_s(path,PATH_CAP,stage))return FALSE;
+  t->parent_check=NX_PARENT_SPLIT;
   wchar_t *slash=wcsrchr(path,L'\\');if(!slash||slash==path+2)return FALSE;*slash=0;
+  t->parent_check=NX_PARENT_OPEN;
   HANDLE dir=CreateFileW(path,READ_CONTROL|FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
     FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
-  if(dir==INVALID_HANDLE_VALUE)return FALSE;
-  if(!nx_noninheritable(dir)||!GetFileInformationByHandleEx(dir,FileAttributeTagInfo,&tag,sizeof(tag))||
-     !(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||
-     !GetFileInformationByHandleEx(dir,FileIdInfo,&id,sizeof(id))||!nx_r6_archive_same_id(&id,expected)||
-     !nx_supervisor_protected_file_acl(dir)){CloseHandle(dir);return FALSE;}
-  t->parent=*expected;t->parent_acl=dir;return TRUE;
+  if(dir==INVALID_HANDLE_VALUE){t->parent_error=GetLastError();return FALSE;}
+  t->parent_check=NX_PARENT_HANDLE_FLAGS;
+  if(!GetHandleInformation(dir,&flags)){t->parent_error=GetLastError();goto fail;}
+  t->parent_check=NX_PARENT_INHERIT;if(flags&HANDLE_FLAG_INHERIT)goto fail;
+  t->parent_check=NX_PARENT_ATTRIBUTES;
+  if(!GetFileInformationByHandleEx(dir,FileAttributeTagInfo,&tag,sizeof(tag))){t->parent_error=GetLastError();goto fail;}
+  t->parent_check=NX_PARENT_NOT_DIRECTORY;if(!(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY))goto fail;
+  t->parent_check=NX_PARENT_REPARSE;if(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)goto fail;
+  t->parent_check=NX_PARENT_FILE_ID;
+  if(!GetFileInformationByHandleEx(dir,FileIdInfo,&id,sizeof(id))){t->parent_error=GetLastError();goto fail;}
+  t->parent_check=NX_PARENT_ID_MISMATCH;if(!nx_r6_archive_same_id(&id,expected))goto fail;
+  t->parent_check=NX_PARENT_ACL;if(!nx_supervisor_protected_file_acl(dir))goto fail;
+  t->parent=*expected;t->parent_acl=dir;t->parent_check=NX_PARENT_OK;return TRUE;
+fail:
+  CloseHandle(dir);return FALSE;
 }
 static void nx_transfer_target_stage_readback_close(NX_TRANSFER_TARGET_STAGE_READBACK *t){
   if(!t)return;
