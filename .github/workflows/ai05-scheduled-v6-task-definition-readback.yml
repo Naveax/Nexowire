@@ -5,6 +5,7 @@ on:
     paths:
       - 'src/agent/windows-prelogin-lifecycle.ts'
       - 'test/ai05/scheduled-v6-task-definition-readback.test.ts'
+      - 'test/ai05/scheduled-v6-task-definition-lab.ps1'
       - '.github/workflows/ai05-scheduled-v6-task-definition-readback.yml'
 permissions:
   contents: read
@@ -26,7 +27,8 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - name: Exact existing scheduled authority sources and local task readback
-        shell: pwsh
+        shell: powershell
+        timeout-minutes: 4
         env:
           NX_AI05_DISPOSABLE_SCHEDULER_LAB: '1'
         run: |
@@ -38,5 +40,4 @@ jobs:
             'src/agent/windows-job-owner.ts'='1267f9ba98809d23562b4ca3987d0286a22deb59'
           }
           foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "PIN_MISMATCH $p"}}
-          node --import tsx --test test/ai05/scheduled-v6-task-definition-readback.test.ts
-          if($LASTEXITCODE -ne 0){throw 'TASK_DEFINITION_READBACK_FAILED'}
+          & ./test/ai05/scheduled-v6-task-definition-lab.ps1
