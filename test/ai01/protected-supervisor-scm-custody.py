@@ -40,7 +40,7 @@ def main():
                     raise RuntimeError(('LAB_RESULT_READBACK_TIMEOUT',start.stdout,start.stderr,q.stdout))
                 time.sleep(.05)
             out=result.read_text(encoding='ascii');print(out,flush=True)
-            assert out=='NX_SCM_CUSTODY actual_service_sid_pid_dacl_closed_inventory_competing_writer_and_late_file_sticky_denial PASS'
+            assert out=='NX_SCM_CUSTODY actual_service_identity_inventory_measurement_and_late_file_sticky_denial PASS'
         finally:
             if created:
                 run(SC,'stop',SERVICE,check=False)

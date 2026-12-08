@@ -4,8 +4,8 @@ import {createHash,generateKeyPairSync,randomUUID,sign} from 'node:crypto';
 import {mkdtemp,mkdir,writeFile,realpath,rm} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import {coreRuntimeManifestBytes,coreRuntimeManifestSigningBytes,type CoreRuntimeManifest,type CoreRuntimeReleaseAnchor} from '../../src/security/core-runtime-package-manifest.js';
-import {reviewMachineStartupAcceptedRuntime,assertMachineStartupStateReadOnly,assertOnlineMachineCutoverAdmission,assertNewSystemHubCutoverAdmission} from '../../src/security/windows-machine-startup-admission.js';
+import {coreRuntimeManifestBytes,coreRuntimeManifestSigningBytes,coreRuntimeHeldInventorySha256,type CoreRuntimeManifest,type CoreRuntimeReleaseAnchor} from '../../src/security/core-runtime-package-manifest.js';
+import {reviewMachineStartupAcceptedRuntime,reviewMachineStartupHeldRuntime,assertMachineStartupStateReadOnly,assertOnlineMachineCutoverAdmission,assertNewSystemHubCutoverAdmission} from '../../src/security/windows-machine-startup-admission.js';
 
 // Disposable software keys and independent-input fixtures only; no native
 // loader, real service, task, anchor write or runtime launch.
@@ -31,6 +31,11 @@ test('AI05 accepted-only startup prerequisite binds independent installed pin an
   assert.equal(result.acceptedReleaseMatches,true);assert.equal(result.manifestSha256,pin.manifestSha256);
   for(const k of ['startupAuthorized','activationAuthorized','effectAuthorized','canAuthorizeCore','runtimeInstalled','protectedAclVerified','releaseAnchorAdvanced'] as const)assert.equal(result[k],false);
   assert.ok(Object.isFrozen(result));
+  const signature=Buffer.from(options.signatureBase64+'\n');
+  const measured={manifestSha256:pin.manifestSha256,signatureFileSha256:sha(signature),inventorySha256:coreRuntimeHeldInventorySha256(manifest),files:1,payloadBytes:bytes.length};
+  const held=await reviewMachineStartupHeldRuntime(options,pin,signature,measured);
+  assert.equal(held.nativeCustodyVerified,false);assert.equal(held.startupAuthorized,false);
+  await assert.rejects(reviewMachineStartupHeldRuntime(options,pin,signature,{...measured,inventorySha256:'f'.repeat(64)}),/HELD_INVENTORY_CORRESPONDENCE_DENIED/);
   await assert.rejects(reviewMachineStartupAcceptedRuntime(options,{...pin,manifestSha256:'c'.repeat(64)}),/MACHINE_STARTUP_ACCEPTED_RELEASE_PIN_MISMATCH/);
   await assert.rejects(reviewMachineStartupAcceptedRuntime(options,{...pin,releaseSequence:8}),/MACHINE_STARTUP_ACCEPTED_RELEASE_PIN_MISMATCH/);
   await assert.rejects(reviewMachineStartupAcceptedRuntime(options,{...pin,sourceCommit:'c'.repeat(40)}),/MACHINE_STARTUP_ACCEPTED_RELEASE_PIN_REQUIRED/);

@@ -61,12 +61,19 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   out="INVENTORY_HOLD_DENIED";
   if(!nx_scm_inventory_hold(&inventory,root,pins,2)||inventory.found!=2||inventory.dir_count!=2||
      inventory.bytes!=9||!nx_scm_inventory_live(&inventory))goto done;
+  out="INVENTORY_MEASUREMENT_DENIED";
+  BYTE measured[32],expected[32]={
+    0x94,0xf7,0x46,0x2a,0x21,0x74,0x0d,0xcf,0x37,0x7e,0x87,0x7d,0xc0,0x29,0xac,0x31,
+    0x2c,0x72,0xd8,0x1e,0x12,0x16,0x90,0xbe,0x53,0xeb,0x8a,0x13,0x04,0x95,0xee,0x7a};
+  NX_SCM_RUNTIME_OWNER empty={0};NX_SCM_RUNTIME_MEASUREMENT observation={0};
+  if(!nx_scm_inventory_measure(&inventory,measured)||memcmp(measured,expected,32)||
+     nx_scm_runtime_owner_measure(&empty,&observation))goto done;
   out="INVENTORY_COMPETING_WRITER_NOT_DENIED";
   if(!lab_write_denied(a)||!lab_write_denied(b)||!nx_scm_identity_live(&identity))goto done;
   out="LIVE_UNLISTED_FILE_SETUP_DENIED";
   if(!lab_write(extra,"extra"))goto done;
   out="LIVE_UNLISTED_FILE_ACCEPTED";
-  if(nx_scm_inventory_live(&inventory)||!inventory.failed)goto done;
+  if(nx_scm_inventory_measure(&inventory,measured)||!inventory.failed||nx_ordinary_nonzero(measured))goto done;
   out="LIVE_NAMESPACE_FAILURE_NOT_STICKY";
   if(!DeleteFileW(extra)||nx_scm_inventory_live(&inventory))goto done;
   nx_scm_inventory_close(&inventory);
@@ -75,7 +82,7 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   out="UNLISTED_FILE_ACCEPTED";
   if(nx_scm_inventory_hold(&second,root,pins,2))goto done;
   DeleteFileW(extra);
-  out="NX_SCM_CUSTODY actual_service_sid_pid_dacl_closed_inventory_competing_writer_and_late_file_sticky_denial PASS";
+  out="NX_SCM_CUSTODY actual_service_identity_inventory_measurement_and_late_file_sticky_denial PASS";
 done:
   nx_scm_inventory_close(&second);nx_scm_inventory_close(&inventory);nx_scm_identity_close(&identity);
   DeleteFileW(extra);lab_write(result,out);

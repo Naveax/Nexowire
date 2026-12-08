@@ -5,7 +5,7 @@ import {mkdir,mkdtemp,writeFile,readFile,rm,link,symlink,realpath} from 'node:fs
 import path from 'node:path';
 import os from 'node:os';
 import {CoreRuntimeManifestSchema,coreRuntimeManifestBytes,coreRuntimeManifestSigningBytes,
-  verifyCoreRuntimePackageCandidate,verifyAcceptedCoreRuntimePackage,type CoreRuntimeManifest,type CoreRuntimeReleaseAnchor}
+  verifyCoreRuntimePackageCandidate,verifyAcceptedCoreRuntimePackage,coreRuntimeHeldInventorySha256,compareAcceptedCoreRuntimeHeldInventory,type CoreRuntimeManifest,type CoreRuntimeReleaseAnchor}
   from '../src/security/core-runtime-package-manifest.js';
 
 // Test-only software signer and fake anchor readback: no production publisher
@@ -208,5 +208,34 @@ test('accepted startup rechecks independent anchor and cannot use stale signed b
     await assert.rejects(verifyAcceptedCoreRuntimePackage(invalid),/CORE_RELEASE_NEXOWIRE_MANIFEST_SIGNATURE_REQUIRED/);
     await writeFile(path.join(f.payload,'app','dist','cli.js'),'changed after signed acceptance');
     await assert.rejects(verifyAcceptedCoreRuntimePackage(f.options()),/CORE_RELEASE_PAYLOAD_DIGEST_MISMATCH/);
+  }finally{await f.close();}
+});
+
+test('native held inventory codec matches independent alpha/beta Windows LAB vector',()=>{
+  const files=[['alpha.bin','alpha'],['sub/beta.bin','beta']].map(([p,v])=>({
+    path:p!,bytes:Buffer.byteLength(v!),sha256:createHash('sha256').update(v!).digest('hex')}));
+  const manifest:CoreRuntimeManifest={version:1,kind:'nexowire_core_runtime_manifest_v1',
+    sourceRepository:'Naveax/Nexowire',sourceCommit:'a'.repeat(40),releaseVersion:'1.0.9',releaseSequence:1,
+    previousManifestSha256:null,entrypoint:'alpha.bin',files};
+  assert.equal(coreRuntimeHeldInventorySha256(manifest),'94f7462a21740dcf377e877dc029ac312c72d81e121690be53eb8a130495ee7a');
+  assert.notEqual(coreRuntimeHeldInventorySha256({...manifest,files:[files[0]!,{...files[1]!,path:'sub/Beta.bin'}]}),
+    coreRuntimeHeldInventorySha256(manifest));
+});
+
+test('accepted manifest and native measurement must match exact bytes, count, size and inventory; never grant custody',async()=>{
+  const f=await fixture();try{
+    const options=f.options(),sig=Buffer.from(options.signatureBase64+'\n','ascii'),sha=(b:Uint8Array)=>createHash('sha256').update(b).digest('hex');
+    const measured={manifestSha256:sha(options.manifestUtf8),signatureFileSha256:sha(sig),
+      inventorySha256:coreRuntimeHeldInventorySha256(f.manifest),files:f.manifest.files.length,
+      payloadBytes:f.manifest.files.reduce((n,v)=>n+v.bytes,0)};
+    await assert.rejects(compareAcceptedCoreRuntimeHeldInventory(options,sig,measured),/CORE_RELEASE_ACCEPTED_RELEASE_REQUIRED/);
+    f.setAnchor({...f.anchor(),acceptedSequence:9,acceptedManifestSha256:measured.manifestSha256});
+    const result=await compareAcceptedCoreRuntimeHeldInventory(options,sig,measured);
+    assert.equal(result.nativeCustodyVerified,false);assert.equal(result.activationAuthorized,false);
+    assert.equal(result.effectAuthorized,false);assert.equal(result.canAuthorizeCore,false);
+    for(const patch of [{manifestSha256:'f'.repeat(64)},{signatureFileSha256:'f'.repeat(64)},
+      {inventorySha256:'f'.repeat(64)},{files:measured.files+1},{payloadBytes:measured.payloadBytes+1},{nativeCustodyVerified:true}])
+      await assert.rejects(compareAcceptedCoreRuntimeHeldInventory(options,sig,{...measured,...patch}),/CORE_RELEASE_HELD_INVENTORY_CORRESPONDENCE_DENIED/);
+    await assert.rejects(compareAcceptedCoreRuntimeHeldInventory(options,Buffer.from(options.signatureBase64+' '),measured),/CORE_RELEASE_HELD_SIGNATURE_BYTES_MISMATCH/);
   }finally{await f.close();}
 });

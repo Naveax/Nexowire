@@ -183,3 +183,52 @@ async function verifyCoreRuntimePackage(options:CoreRuntimePackageVerificationOp
     protectedAclVerified:false,runtimeInstalled:false,canAuthorizeCore:false,
     physicalAcceptance:'NOT_PROVEN',productionCore:'NO_GO'};
 }
+
+/** Byte-level correspondence with the existing native retained inventory.
+ * Ordering is ASCII case-folded, but path bytes themselves are case exact.
+ * This is a measurement codec, not a signature or native custody receipt. */
+export function coreRuntimeHeldInventorySha256(value:CoreRuntimeManifest):string{
+  canonical(value);
+  const files=[...CoreRuntimeManifestSchema.parse(value).files].sort((a,b)=>{
+    const x=a.path.toLowerCase(),y=b.path.toLowerCase();return x<y?-1:x>y?1:0;
+  });
+  const h=createHash('sha256').update('nexowire.core.runtime.held-inventory.v1\0');
+  const count=Buffer.alloc(4);count.writeUInt32LE(files.length);h.update(count);
+  for(const file of files){
+    const p=Buffer.from(file.path,'ascii'),size=Buffer.alloc(8),length=Buffer.alloc(4);
+    length.writeUInt32LE(p.length);size.writeBigUInt64LE(BigInt(file.bytes));
+    h.update(length).update(p).update(size).update(Buffer.from(file.sha256,'hex'));
+  }
+  return h.digest('hex');
+}
+
+export type CoreRuntimeHeldInventoryObservation=Readonly<{
+  manifestSha256:string;signatureFileSha256:string;inventorySha256:string;
+  files:number;payloadBytes:number;
+}>;
+
+/** Startup correspondence ONLY: no proof of where the observation originated.
+ * The protected host and existing independent observer must authenticate the
+ * live native measurement and its freshness. Never accept this result as
+ * native admission, an execution token or a permanent fence. */
+export async function compareAcceptedCoreRuntimeHeldInventory(
+  options:CoreRuntimePackageVerificationOptions,signatureFileBytes:Uint8Array,
+  observed:CoreRuntimeHeldInventoryObservation,
+){
+  const o=Object.freeze({...observed}),raw=Buffer.from(options.manifestUtf8),
+    signature=Buffer.from(signatureFileBytes),snapshot={...options,manifestUtf8:raw};
+  const text=signature.toString('ascii');
+  if(signature.length>90||!signature.equals(Buffer.from(text,'ascii'))||
+     ![snapshot.signatureBase64,snapshot.signatureBase64+'\n',snapshot.signatureBase64+'\r\n'].includes(text))
+    fail('HELD_SIGNATURE_BYTES_MISMATCH');
+  const evidence=await verifyAcceptedCoreRuntimePackage(snapshot);
+  const manifest=CoreRuntimeManifestSchema.parse(JSON.parse(raw.toString('utf8')));
+  if(Object.keys(o).length!==5||o.manifestSha256!==evidence.manifestSha256||
+     o.signatureFileSha256!==createHash('sha256').update(signature).digest('hex')||
+     o.inventorySha256!==coreRuntimeHeldInventorySha256(manifest)||
+     o.files!==evidence.verifiedFiles||o.payloadBytes!==evidence.verifiedPayloadBytes)
+    fail('HELD_INVENTORY_CORRESPONDENCE_DENIED');
+  return Object.freeze({...evidence,status:'ACCEPTED_RUNTIME_HELD_INVENTORY_MATCHED_STATUS_ONLY' as const,
+    inventorySha256:o.inventorySha256,signatureFileSha256:o.signatureFileSha256,
+    nativeCustodyVerified:false as const,activationAuthorized:false as const,effectAuthorized:false as const});
+}

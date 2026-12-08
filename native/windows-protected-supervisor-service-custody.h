@@ -250,6 +250,60 @@ static BOOL nx_scm_inventory_hold(NX_SCM_INVENTORY *i,const wchar_t *root,const 
   nx_scm_inventory_close(i);return FALSE;
 }
 
+/* Hash exact relative ASCII paths, sizes and held file digests. Only the
+ * existing private owner can supply these handles. No signature, grant,
+ * permanent fence or claim of atomic prevention of privileged changes. */
+static BOOL nx_scm_held_path(HANDLE file,wchar_t *path,DWORD cap){
+  DWORD len=GetFinalPathNameByHandleW(file,path,cap,FILE_NAME_NORMALIZED|VOLUME_NAME_DOS);
+  return len>=5&&len<cap&&!wcsncmp(path,L"\\\\?\\",4);
+}
+static BOOL nx_scm_hash_le(BCRYPT_HASH_HANDLE h,ULONGLONG v,DWORD bytes){
+  BYTE raw[8]={0};
+  if(bytes!=4&&bytes!=8)return FALSE;
+  for(DWORD n=0;n<bytes;n++){raw[n]=(BYTE)(v&255);v>>=8;}
+  return !v&&BCryptHashData(h,raw,bytes,0)>=0;
+}
+static BOOL nx_scm_inventory_measure(NX_SCM_INVENTORY *i,BYTE result[32]){
+  static const BYTE domain[]="nexowire.core.runtime.held-inventory.v1";
+  BCRYPT_ALG_HANDLE alg=NULL;BCRYPT_HASH_HANDLE hash=NULL;BOOL ok=FALSE;
+  BYTE digest[32]={0};wchar_t root[PATH_CAP+4],full[PATH_CAP+4];char previous[241]={0};
+  if(!result)return FALSE;
+  SecureZeroMemory(result,32);
+  if(!nx_scm_inventory_live(i)||!nx_scm_held_path(i->dirs[0].handle,root,(DWORD)(sizeof(root)/sizeof(root[0]))))return FALSE;
+  size_t base=wcslen(root);
+  if(BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,NULL,0)<0||
+     BCryptCreateHash(alg,&hash,NULL,0,NULL,0,0)<0||
+     BCryptHashData(hash,(PUCHAR)domain,(ULONG)sizeof(domain),0)<0||
+     !nx_scm_hash_le(hash,i->count,4))goto done;
+  ULONGLONG total=0;
+  for(DWORD n=0;n<i->count;n++){
+    LARGE_INTEGER bytes={0};char name[241]={0},folded[241]={0};
+    NX_HELD_FILE *f=&i->files[n];
+    if(!active()||!nx_scm_held_path(f->file,full,(DWORD)(sizeof(full)/sizeof(full[0])))||
+       wcslen(full)<=base||_wcsnicmp(root,full,base)||full[base]!=L'\\'||
+       !GetFileSizeEx(f->file,&bytes)||bytes.QuadPart<=0||
+       (ULONGLONG)bytes.QuadPart>NX_SCM_TOTAL_MAX-total)goto done;
+    const wchar_t *rel=full+base+1;size_t count=wcslen(rel);
+    if(!count||count>240)goto done;
+    for(size_t k=0;k<count;k++){
+      wchar_t x=rel[k];if(x==L'\\')x=L'/';
+      if(!((x>=L'A'&&x<=L'Z')||(x>=L'a'&&x<=L'z')||(x>=L'0'&&x<=L'9')||x==L'.'||x==L'_'||x==L'-'||x==L'/'))goto done;
+      name[k]=(char)x;folded[k]=(char)(x>=L'A'&&x<=L'Z'?x+32:x);
+    }
+    if(n&&strcmp(previous,folded)>=0)goto done;
+    memcpy(previous,folded,count+1);
+    if(!nx_scm_hash_le(hash,(ULONGLONG)count,4)||BCryptHashData(hash,(PUCHAR)name,(ULONG)count,0)<0||
+       !nx_scm_hash_le(hash,(ULONGLONG)bytes.QuadPart,8)||BCryptHashData(hash,f->sha256,32,0)<0)goto done;
+    total+=(ULONGLONG)bytes.QuadPart;
+  }
+  if(total!=i->bytes||BCryptFinishHash(hash,digest,32,0)<0||!nx_scm_inventory_live(i))goto done;
+  memcpy(result,digest,32);ok=TRUE;
+done:
+  if(hash)BCryptDestroyHash(hash);
+  if(alg)BCryptCloseAlgorithmProvider(alg,0);
+  return ok;
+}
+
 /* Same independent publisher pins used by AI05. The file MUST already be
  * in the retained inventory; signature is checked on that actual handle. */
 static BOOL nx_scm_inventory_pe(NX_SCM_INVENTORY *i,DWORD index,const wchar_t *path,publisher_pin pin,BOOL dll){
@@ -281,6 +335,22 @@ static BOOL nx_scm_runtime_owner_live(NX_SCM_RUNTIME_OWNER *o){
   if(!ok&&o)o->failed=TRUE;
   return ok;
 }
+typedef struct NX_SCM_RUNTIME_MEASUREMENT {
+  BYTE manifest_sha[32],signature_file_sha[32],inventory_sha[32];
+  DWORD files;
+  ULONGLONG payload_bytes;
+} NX_SCM_RUNTIME_MEASUREMENT;
+/* Read-only native measurement from the already retained owner. Does not
+ * authenticate an independent anchor or manufacture an observer signature. */
+static BOOL nx_scm_runtime_owner_measure(NX_SCM_RUNTIME_OWNER *o,NX_SCM_RUNTIME_MEASUREMENT *out){
+  if(!out)return FALSE;
+  SecureZeroMemory(out,sizeof(*out));
+  NX_SCM_RUNTIME_MEASUREMENT next={0};
+  if(!nx_scm_runtime_owner_live(o)||!nx_scm_inventory_measure(o->inventory,next.inventory_sha)||
+     !nx_scm_runtime_owner_live(o))return FALSE;
+  memcpy(next.manifest_sha,o->manifest_sha,32);memcpy(next.signature_file_sha,o->signature_sha,32);
+  next.files=o->inventory->count;next.payload_bytes=o->inventory->bytes;*out=next;return TRUE;
+}
 /* This source only joins actual SCM identity, the retained closed inventory,
  * the exact signed native executables, signed clock preload, and previously
  * independently authenticated manifest bytes. It does not run Node/Python
@@ -297,6 +367,9 @@ static BOOL nx_scm_runtime_owner_attach(NX_SCM_RUNTIME_OWNER *o,NX_SCM_IDENTITY 
     DWORD j=indices[n];if(j>=inventory->count||!pins[j].path||
        !nx_r6_archive_same_id(&pins[j].id,&inventory->files[j].id)||
        memcmp(pins[j].sha256,inventory->files[j].sha256,32))return FALSE;
+    wchar_t actual[PATH_CAP+4];
+    if(!nx_scm_held_path(inventory->files[j].file,actual,(DWORD)(sizeof(actual)/sizeof(actual[0])))||
+       _wcsicmp(actual+4,pins[j].path))return FALSE;
     for(DWORD k=0;k<n;k++)if(indices[k]==j)return FALSE;
   }
   static const wchar_t *const names[]={L"node.exe",L"python.exe",L"windows-protected-supervisor-worker.exe",NULL,L"protected-supervisor-transport.py",L"recovery-provider-runtime-admission.js"};

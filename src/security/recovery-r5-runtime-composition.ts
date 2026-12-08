@@ -53,7 +53,9 @@ export function bindR6ThreeListenerRuntimeConfiguration(c:ProtectedTransferServi
   return Object.freeze({...bound,r6RuntimeAdmission:provider});
 }
 
-/** Existing composition and existing independent recovery observer pin.
+/** LAB compatibility only: existing callback-based signed evidence tests.
+ * Do not use for product observer enrollment; use the authenticated method below.
+ * Existing composition and existing independent recovery observer pin.
  * The new action must be provided by that protected observer, not by an
  * alternate signer or ledger. This pre-reservation evidence cannot open the
  * anchored startup gate or replace operation-specific native custody. */
@@ -61,6 +63,7 @@ export async function prepareR6InstallerObserverCorrespondence(c:ProtectedTransf
   provider:ProtectedRecoveryRuntimeAdmission,input:InstallerObserverCorrespondenceInput,
   requestProof:InstallerObserverCorrespondenceRequest,signal?:AbortSignal){
   signal?.throwIfAborted();
+  if(provider.hasAuthenticatedInstallerObserverEnrollment())throw Error('INSTALLER_OBSERVER_CALLBACK_DENIED');
   const bound=bindR6ThreeListenerRuntimeConfiguration(c,provider),before=inspect(c);
   const guard=c.rollbackGuard,approved=JSON.stringify(guard.approved);
   const operation=Object.freeze({...input.operation,head:Object.freeze({...input.operation.head})});
@@ -74,6 +77,23 @@ export async function prepareR6InstallerObserverCorrespondence(c:ProtectedTransf
   provider.assertComposition(c);const after=inspect(c);
   if(before.length!==after.length||before.some((v,i)=>!Object.is(v,after[i]))||
      approved!==JSON.stringify(c.rollbackGuard.approved))throw Error('R5_COMPOSITION_CHANGED_DURING_READBACK');
+  signal?.throwIfAborted();
+  if(result.expiresMs<=provider.runtimeClock().now())throw Error('INSTALLER_OBSERVER_CORRESPONDENCE_DENIED');
+  return result;
+}
+
+/** Product-facing read-only correspondence via the already enrolled provider.
+ * No callback or endpoint supplied at the operation boundary. Positive native
+ * custody and real anchored activation remain independent mandatory gates. */
+export async function prepareR6AuthenticatedInstallerObserverCorrespondence(c:ProtectedTransferServicesStartup,
+  provider:ProtectedRecoveryRuntimeAdmission,input:InstallerObserverCorrespondenceInput,signal?:AbortSignal){
+  signal?.throwIfAborted();
+  bindR6ThreeListenerRuntimeConfiguration(c,provider);const before=inspect(c);
+  const approved=JSON.stringify(c.rollbackGuard.approved),guard=c.rollbackGuard;
+  const result=await provider.observeAuthenticatedInstallerCorrespondence(input,guard,signal);
+  provider.assertComposition(c);const after=inspect(c);
+  if(before.length!==after.length||before.some((v,i)=>!Object.is(v,after[i]))||
+    approved!==JSON.stringify(c.rollbackGuard.approved))throw Error('R5_COMPOSITION_CHANGED_DURING_READBACK');
   signal?.throwIfAborted();
   if(result.expiresMs<=provider.runtimeClock().now())throw Error('INSTALLER_OBSERVER_CORRESPONDENCE_DENIED');
   return result;

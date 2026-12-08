@@ -196,16 +196,23 @@ test('P0 new 256 MiB stored archive cap exact and plus-one across Node native an
 async function productObserverFixture(t,f,intent,input,baseline){
  const {X509Certificate}=await import('node:crypto');
  const {PassThrough}=await import('node:stream');
+ const {createServer}=await import('node:https');
  const {createRecoveryRuntimeClock}=await import('../../src/security/recovery-runtime-clock.js');
  const {ProtectedRecoveryRuntimeAdmission,ProtectedSupervisorStatusPipe}=await import('../../src/security/recovery-provider-runtime-admission.js');
  const {ProtectedRecoveryWitnessReadback}=await import('../../src/security/recovery-provider-readback.js');
  const modulePath=process.env.NX_TEST_PRECISE_CLOCK_PATH;assert.ok(modulePath);
  const clock=createRecoveryRuntimeClock({modulePath,moduleSha256:sha(await readFile(modulePath))});
  const dir=path.join(f.root,'observer-tls');await mkdir(dir);
- await run('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout','key.pem','-out','cert.pem','-days','1','-subj','/CN=NX observer LAB'],{cwd:dir,windowsHide:true});
- const certificate=await readFile(path.join(dir,'cert.pem'),'utf8'),privateKey=await readFile(path.join(dir,'key.pem'),'utf8');
- const serverSpkiSha256=sha(new X509Certificate(certificate).publicKey.export({type:'spki',format:'der'}));
- const tls={caPem:certificate,clientCertificatePem:certificate,clientKeyPem:privateKey,serverSpkiSha256};
+ const openssl=(...args)=>run('openssl',args,{cwd:dir,windowsHide:true});
+ await openssl('req','-x509','-newkey','rsa:2048','-nodes','-keyout','ca.key','-out','ca.pem','-days','1','-subj','/CN=NX LAB CA');
+ for(const side of ['server','client']){
+  await openssl('req','-newkey','rsa:2048','-nodes','-keyout',side+'.key','-out',side+'.csr','-subj','/CN='+side);
+  await writeFile(path.join(dir,side+'.ext'),side==='server'?'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n':'extendedKeyUsage=clientAuth\n');
+  await openssl('x509','-req','-in',side+'.csr','-CA','ca.pem','-CAkey','ca.key','-CAcreateserial','-out',side+'.pem','-days','1','-extfile',side+'.ext');
+ }
+ const readTls=p=>readFile(path.join(dir,p),'utf8');
+ const certificate=await readTls('ca.pem'),serverCert=await readTls('server.pem'),serverKey=await readTls('server.key');
+ const tls={caPem:certificate,clientCertificatePem:await readTls('client.pem'),clientKeyPem:await readTls('client.key'),serverSpkiSha256:sha(new X509Certificate(serverCert).publicKey.export({type:'spki',format:'der'}))};
  const key=()=>{const pair=generateKeyPairSync('ed25519');return {...pair,pin:{publicKeyPem:pair.publicKey.export({type:'spki',format:'pem'}).toString(),spkiSha256:sha(pair.publicKey.export({type:'spki',format:'der'}))}};};
  const directory=key(),originalSigner=key(),ack=key(),restore=key(),consent=key(),effectSigner=key(),observer=key(),helper=key(),coreObserver=key(),dispatch=key();
  const writers=['PRELOGIN_AGENT','NATIVE_AGENT','SYSTEM_HUB','BROKER','HELPER_RUNTIME','HELPER_DEPLOYMENT','MANUAL','SCHEDULER_FORWARD','SCHEDULER_RELEASE','TRANSFER_SOURCE','TRANSFER_TARGET','CORE_WRITER','OWNER_DIRECTORY'];
@@ -215,9 +222,49 @@ async function productObserverFixture(t,f,intent,input,baseline){
   bootId:randomUUID(),sessionEpoch:randomUUID(),generation:'7',directoryId:randomUUID(),directoryGeneration:'11',
   restoreEpoch:randomUUID(),registrationSha256:intent.binding.registrationSha256,installationId:randomUUID(),
   enrollmentId:randomUUID(),grantOwnerId:randomUUID(),deviceEpoch:randomUUID()};
- const ep=(k,p)=>({...k.pin,...tls,endpoint:'https://127.0.0.1:1'+p});
+ const approved={runtime:input.recovery.reviewedRuntime,helperPin:input.recovery.reviewedHelper.pin,
+  approvedStateSha256:sha('independently-enrolled-state'),sqliteTreeSha256:baseline.treeSha256,sqliteRecords:baseline.sqliteRecords};
+ const sorted=v=>Array.isArray(v)?v.map(sorted):v!==null&&typeof v==='object'?
+  Object.fromEntries(Object.entries(v).sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,x])=>[k,sorted(x)])):v;
+ const canonical=v=>JSON.stringify(sorted(v)),mode={replay:false},failures=[];
+ let calls=0,receipt;
+ const server=createServer({key:serverKey,cert:serverCert,ca:certificate,requestCert:true,rejectUnauthorized:true,minVersion:'TLSv1.3',maxVersion:'TLSv1.3'},async(req,res)=>{
+  try{
+   assert.equal(req.socket.authorized,true);assert.equal(req.socket.getProtocol(),'TLSv1.3');
+   assert.equal(sha(req.socket.getPeerCertificate().raw),sha(new X509Certificate(tls.clientCertificatePem).raw));
+   assert.equal(req.url,'/v1/lifecycle/writer-evidence');assert.equal(req.method,'POST');
+   const parts=[];for await(const chunk of req)parts.push(chunk);const raw=Buffer.concat(parts),outerRequest=JSON.parse(raw);
+   assert.equal(raw.toString(),canonical(outerRequest));calls++;
+   assert.equal(outerRequest.domain,'nexowire.lifecycle.boundary.provider.v1');
+   assert.equal(outerRequest.action,'READ_INSTALLER_OBSERVER_CORRESPONDENCE');
+   assert.equal(outerRequest.authorityId,r.authorityId);assert.equal(outerRequest.storeId,r.storeId);
+   const p=outerRequest.payload,q=p.challenge;
+   assert.equal(p.writer,'MANUAL');assert.equal(p.observerSpkiSha256,observer.pin.spkiSha256);
+   assert.equal(p.scope.registrationSha256,r.registrationSha256);assert.equal(p.scope.intentSha256,input.operation.intentSha256);
+   assert.deepEqual(q.originalBinding,intent.binding);assert.deepEqual(q.operation,input.operation);
+   assert.equal(q.domain,'nexowire.installer.ledger-sqlite-correspondence.v1');
+   // Fixture reads separate actual offline bytes; it is not a live Windows collector.
+   const {captureLegacyHubStateSnapshotProof}=await import('../../scripts/ai04-state-snapshot-proof.js');
+   const measured=await captureLegacyHubStateSnapshotProof(input.recovery.currentOfflineRoot);
+   const ledger=sha(await readFile(path.join(f.root,'original-ledger-evidence.bin')));
+   const now=clock.now(),payload=canonical({domain:q.domain,decision:'INSTALLER_LEDGER_SQLITE_CORRESPONDENCE_STATUS_ONLY',
+    nonce:q.nonce,requestSha256:sha(canonical(q)),observerSpkiSha256:observer.pin.spkiSha256,
+    observedLedgerEvidenceSha256:ledger,observedSqliteBaselineSha256:measured.treeSha256,
+    observedApprovedStateSha256:approved.approvedStateSha256,nativeObservationSha256:sha('fixture-only-observation'),
+    effectAuthorized:false,issuedMs:now,expiresMs:now+1000});
+   const result=mode.replay&&receipt?receipt:{payload,proof:sign(null,Buffer.from(payload),observer.privateKey).toString('base64url')};receipt=result;
+   const outer=canonical({domain:outerRequest.domain,action:outerRequest.action,authorityId:r.authorityId,storeId:r.storeId,
+    nonce:outerRequest.nonce,requestSha256:sha(raw),issuedMs:now,expiresMs:now+1500,result});
+   const body=Buffer.from(canonical({payload:Buffer.from(outer).toString('base64url'),signature:sign(null,Buffer.from(outer),participants.MANUAL.privateKey).toString('base64url')}));
+   res.writeHead(200,{'content-type':'application/json','content-length':body.length});res.end(body);
+  }catch(error){failures.push(error);res.destroy();}
+ });
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));assert.deepEqual(failures,[]);});
+ const origin='https://127.0.0.1:'+server.address().port;
+ const ep=(k,p)=>({...k.pin,...tls,endpoint:origin+p});
  const witness=new ProtectedRecoveryWitnessReadback({...tls,authorityId:r.authorityId,storeId:r.storeId,
-  endpoint:'https://127.0.0.1:1/v1/lifecycle/readback',witnessPublicKeyPem:restore.pin.publicKeyPem,
+  endpoint:origin+'/v1/lifecycle/readback',witnessPublicKeyPem:restore.pin.publicKeyPem,
   witnessSpkiSha256:restore.pin.spkiSha256,recoveryAckSpkiSha256:ack.pin.spkiSha256});
  const readPipe=new PassThrough(),writePipe=new PassThrough();let pipeBytes=0;
  writePipe.on('data',b=>{pipeBytes+=b.length;});const pipe=new ProtectedSupervisorStatusPipe(readPipe,writePipe);
@@ -235,11 +282,10 @@ async function productObserverFixture(t,f,intent,input,baseline){
   durableOperations:{tenantId:randomUUID(),fileIdentitySha256:intent.binding.fileIdentitySha256,
    writer:ep(restore,'/v1/lifecycle/ordinary-writer'),issuance:ep(restore,'/v1/lifecycle/ack-issuance'),
    supervisorStatusPipe:pipe,ordinaryEffect:{consentKey:consent.pin,signerKey:effectSigner.pin,
-    installerIntent:{binding:intent.binding,original:input.original}}}});
+    installerIntent:{binding:intent.binding,original:input.original}}},installerObserver:{observer:observer.pin,approved}});
  const forbidden=()=>assert.fail('preparation cannot start a writer or native effect');
  const database={host:'127.0.0.1',port:5432,database:'fixture',caPem:certificate};
- const approved={runtime:input.recovery.reviewedRuntime,helperPin:input.recovery.reviewedHelper.pin,
-  approvedStateSha256:sha('independently-enrolled-state'),sqliteTreeSha256:baseline.treeSha256,sqliteRecords:baseline.sqliteRecords};
+
  const composition={core:{authorityId:r.authorityId,recoveryWitness:witness,database,host:'127.0.0.1',port:12341,
   privateKeyPem:dispatch.privateKey.export({type:'pkcs8',format:'pem'}).toString(),
   nativeCompletion:{observerPublicKeyPem:coreObserver.pin.publicKeyPem},verifyProvenance:forbidden,
@@ -252,23 +298,7 @@ async function productObserverFixture(t,f,intent,input,baseline){
   rollbackGuard:{observerPublicKeyPem:observer.pin.publicKeyPem,approved,requestProof:forbidden},
   transferHost:'127.0.0.1',transferPort:12342,selectionHost:'127.0.0.1',selectionPort:12343,
   startupScope:{ownerId:r.grantOwnerId,targetDeviceId:r.deviceId},verifyTransferRuntimeDrain:forbidden};
- const sorted=v=>Array.isArray(v)?v.map(sorted):v!==null&&typeof v==='object'?
-  Object.fromEntries(Object.entries(v).sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,x])=>[k,sorted(x)])):v;
- const canonical=v=>JSON.stringify(sorted(v));
- let calls=0,receipt;
- const requestProof=async(q,signal)=>{
-  signal.throwIfAborted();calls++;assert.equal(q.domain,'nexowire.installer.ledger-sqlite-correspondence.v1');
-  assert.equal(q.originalBinding.ledgerEvidenceSha256,intent.binding.ledgerEvidenceSha256);
-  assert.equal(q.preparation.sqliteBaselineSha256,baseline.treeSha256);
-  assert.ok(Object.isFrozen(q)&&Object.isFrozen(q.preparation));
-  const now=clock.now(),payload=canonical({domain:q.domain,decision:'INSTALLER_LEDGER_SQLITE_CORRESPONDENCE_STATUS_ONLY',
-   nonce:q.nonce,requestSha256:sha(canonical(q)),observerSpkiSha256:observer.pin.spkiSha256,
-   observedLedgerEvidenceSha256:q.originalBinding.ledgerEvidenceSha256,
-   observedSqliteBaselineSha256:q.preparation.sqliteBaselineSha256,observedApprovedStateSha256:q.approvedStateSha256,
-   nativeObservationSha256:sha('fixture-only-observation'),effectAuthorized:false,issuedMs:now,expiresMs:now+2000});
-  receipt={payload,proof:sign(null,Buffer.from(payload),observer.privateKey).toString('base64url')};return receipt;
- };
- return {provider,composition,requestProof,receipt:()=>receipt,calls:()=>calls,pipeBytes:()=>pipeBytes};
+ return {provider,composition,mode,calls:()=>calls,pipeBytes:()=>pipeBytes};
 }
 
 test('P0 product preparation: same original attempt, signed NWJOB6 and both actual ZIP-contained runtimes, preserved SQLite',async t=>{
@@ -288,7 +318,8 @@ test('P0 product preparation: same original attempt, signed NWJOB6 and both actu
  const old=f.product.rollback,target=f.product.target;
  const ledger=path.join(current,'idempotency-records.sqlite'),saved=path.join(preserved,'idempotency-records.sqlite');
  const before=[sha(await readFile(ledger)),sha(await readFile(saved))];
- const original={action:'update',attemptId:randomUUID(),operationNonce:'1'.repeat(64),registrationSha256:'2'.repeat(64),fileIdentitySha256:'3'.repeat(64),ledgerEvidenceSha256:'4'.repeat(64)};
+ const originalLedger=Buffer.from('independent original ledger evidence fixture');await writeFile(path.join(f.root,'original-ledger-evidence.bin'),originalLedger);
+ const original={action:'update',attemptId:randomUUID(),operationNonce:'1'.repeat(64),registrationSha256:'2'.repeat(64),fileIdentitySha256:'3'.repeat(64),ledgerEvidenceSha256:sha(originalLedger)};
  const intent=buildInstallerOriginalIntent(review,original),head={sequence:'7',hash:'9'.repeat(64)},operation=installerOrdinaryOperation(intent,head);
  const enrolled={...original,policySha256:intent.binding.policySha256,releaseFileSha256:[1,6,11,16,18,20,22,24,26,28,30,32,34].map(i=>review.nativeArguments[i]),head};
  const forwardKey=generateKeyPairSync('ed25519'),releaseKey=generateKeyPairSync('ed25519');
@@ -329,10 +360,14 @@ test('P0 product preparation: same original attempt, signed NWJOB6 and both actu
  for(const k of ['reservationStarted','activationAuthorized','rollbackAuthorized','effectAuthorized','writerQuiescenceVerified','productionApproved'])assert.equal(combined.correspondence[k],false);
  assert.equal(observer.calls(),1);assert.equal(observer.pipeBytes(),0);
  assert.ok(Object.isFrozen(combined)&&Object.isFrozen(combined.correspondence));
- await assert.rejects(reviewInstallerProductObserverCorrespondence(review,intent,input,{...observer,requestProof:async()=>observer.receipt()}),/INSTALLER_OBSERVER_CORRESPONDENCE_DENIED/);
+ await assert.rejects(reviewInstallerProductObserverCorrespondence(review,intent,input,{...observer,requestProof:async()=>assert.fail('caller callback used')}),/INSTALLER_OBSERVER_CALLBACK_DENIED/);
+ assert.equal(observer.calls(),1);
+ observer.mode.replay=true;
+ await assert.rejects(reviewInstallerProductObserverCorrespondence(review,intent,input,observer),/INSTALLER_OBSERVER_CORRESPONDENCE_DENIED/);
+ assert.equal(observer.calls(),2);
  assert.equal(observer.pipeBytes(),0);
  assert.deepEqual([sha(await readFile(ledger)),sha(await readFile(saved))],before);
- t.diagnostic('Actual AI05 preparation -> enrolled AI02 composition -> signed correspondence status; replay denied; no writer or effect pipe');
+ t.diagnostic('Actual AI05 preparation -> enrolled AI02 mTLS MANUAL route -> two signatures; callback and replay denied; no effect pipe');
  for(const key of ['reservationStarted','activationAuthorized','rollbackAuthorized','effectAuthorized','writerQuiescenceVerified','productionApproved'])assert.equal(actual[key],false);
  assert.deepEqual([sha(await readFile(ledger)),sha(await readFile(saved))],before);
  const other={...observed,attemptId:randomUUID()};

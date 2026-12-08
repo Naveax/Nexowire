@@ -1,4 +1,4 @@
-import {verifyAcceptedCoreRuntimePackage,type CoreRuntimePackageVerificationOptions} from './core-runtime-package-manifest.js';
+import {verifyAcceptedCoreRuntimePackage,compareAcceptedCoreRuntimeHeldInventory,type CoreRuntimeHeldInventoryObservation,type CoreRuntimePackageVerificationOptions} from './core-runtime-package-manifest.js';
 
 /** Independently enrolled installed release identity, not request data.
  * Only a startup prerequisite; native protected loading, task/boot identity
@@ -153,4 +153,17 @@ export function assertOnlineMachineCutoverAdmission():void{
  * authorized admission, with no positive fallback or caller override. */
 export function assertNewSystemHubCutoverAdmission():void{
   throw Error('AI04_SIGNED_SQLITE_RECOVERY_AUTHORITY_REQUIRED');
+}
+
+/** Compare the independently enrolled installed release with the native held
+ * inventory measurement. A matching measurement is not authenticated custody.
+ * The protected owner must separately establish the live measurement origin. */
+export async function reviewMachineStartupHeldRuntime(options:CoreRuntimePackageVerificationOptions,approved:MachineStartupAcceptedRelease,
+  signatureFileBytes:Uint8Array,observed:CoreRuntimeHeldInventoryObservation,signal?:AbortSignal){
+  signal?.throwIfAborted();const pin=Object.freeze({...approved});
+  const evidence=await compareAcceptedCoreRuntimeHeldInventory(options,signatureFileBytes,observed);
+  signal?.throwIfAborted();
+  if(evidence.manifestSha256!==pin.manifestSha256||evidence.sourceCommit!==pin.sourceCommit||evidence.releaseSequence!==pin.releaseSequence)
+    throw Error('MACHINE_STARTUP_ACCEPTED_RELEASE_PIN_MISMATCH');
+  return Object.freeze({...evidence,startupAuthorized:false as const});
 }
