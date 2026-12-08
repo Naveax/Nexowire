@@ -1,0 +1,42 @@
+name: AI05 scheduled task definition readback
+on:
+  push:
+    branches: ['agent/nx-05-native-installer-20261202']
+    paths:
+      - 'src/agent/windows-prelogin-lifecycle.ts'
+      - 'test/ai05/scheduled-v6-task-definition-readback.test.ts'
+      - '.github/workflows/ai05-scheduled-v6-task-definition-readback.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai05-task-definition-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Exact existing scheduled authority sources and local task readback
+        shell: pwsh
+        env:
+          NX_AI05_DISPOSABLE_SCHEDULER_LAB: '1'
+        run: |
+          if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_MISMATCH'}
+          $pins=@{
+            'src/agent/windows-scheduled-v6-evidence.ts'='7dfb569b7a08917b556ed92a624787359a6e028d'
+            'src/agent/windows-scheduled-v6-use-ledger.ts'='a1582cd77a0f2de1e4faca19c010c2eee5084332'
+            'src/agent/windows-scheduled-v6-registered-use.ts'='9ebd4e49b02e0bf55cbd0bf9d44363d4fd151e4e'
+            'src/agent/windows-job-owner.ts'='1267f9ba98809d23562b4ca3987d0286a22deb59'
+          }
+          foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "PIN_MISMATCH $p"}}
+          node --import tsx --test test/ai05/scheduled-v6-task-definition-readback.test.ts
+          if($LASTEXITCODE -ne 0){throw 'TASK_DEFINITION_READBACK_FAILED'}

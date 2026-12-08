@@ -158,13 +158,28 @@ async function reviewPreloginSignedInstalledBinding(
   if(binding.taskName!==plan.taskName||binding.sessionId!==0||
      binding.principalSid!=='S-1-5-18')
     throw Error('PRELOGIN_AGENT_V6_TASK_BINDING_MISMATCH');
+  // The existing stage ACL/manifest read is local evidence only. Check
+  // every plan field before reading any supplied path. Reuse the existing
+  // signed launcher/helper and exact COM XML readback at both boundaries.
+  const canonical=planSystemAgentPrelogin(plan.executable,plan.cliEntrypoint);
+  if((Object.keys(canonical) as (keyof SystemAgentPreloginPlan)[]).some(k=>plan[k]!==canonical[k]))
+    throw Error('PRELOGIN_AGENT_V6_PLAN_IDENTITY_MISMATCH');
+  const stage=await assertOwnedStage(plan);
+  if(stage.runtimeSha256!==binding.launcherSha256)
+    throw Error('PRELOGIN_AGENT_V6_INSTALLED_IDENTITY_MISMATCH');
+  const before=reviewSystemAgentV6TaskDefinition(stage.marker,binding.taskDefinitionSha256);
   const installed=await reviewSystemAgentV6InstalledIdentity(plan,{
     launcherSha256:binding.launcherSha256,helperSha256:binding.helperSha256,
   });
+  const current=await assertOwnedStage(plan);
+  const after=reviewSystemAgentV6TaskDefinition(current.marker,binding.taskDefinitionSha256);
   if(installed.launcherIdentity!==binding.launcherIdentity||
-     installed.helperIdentity!==binding.helperIdentity)
+     installed.helperIdentity!==binding.helperIdentity||
+     current.marker!==stage.marker||current.runtimeSha256!==stage.runtimeSha256||
+     before.marker!==after.marker||before.lastRunTimeTicks!==after.lastRunTimeTicks||
+     before.taskState!==after.taskState)
     throw Error('PRELOGIN_AGENT_V6_INSTALLED_IDENTITY_MISMATCH');
-  return installed;
+  return Object.freeze({...installed,taskDefinition:after});
 }
 
 /** Forward review before any native process creation. Not activation. */
@@ -513,11 +528,7 @@ function ownedTaskScript(expected:string):string[]{
     "  if([int]($d.Actions.Count) -ne 1 -or [int]($d.Actions.Item(1).Type) -ne 0 -or ([string]$d.Actions.Item(1).Path) -ine "+ps(POWERSHELL)+" -or ([string]$d.Actions.Item(1).Arguments) -cne "+ps(LAUNCH_ARGS)+"){throw 'PRELOGIN_AGENT_TASK_COM_ACTION_UNVERIFIED'}",
     "  return $r",
     "}",
-    "function Read-DisabledPreloginRegistration {",
-    "  $t=Read-OwnedPreloginTask",
-    "  $r=Read-PreloginRegistration",
-    "  $instances=$r.GetInstances(0)",
-    "  if(([string]$t.State) -cne 'Disabled' -or $t.Settings.Enabled -ne $false -or $r.Enabled -ne $false -or [int]($r.State) -ne 1 -or $null -eq $instances -or $null -eq $instances.Count -or [int]($instances.Count) -ne 0){throw 'PRELOGIN_AGENT_TASK_CONTAINMENT_UNCONFIRMED'}",
+    "function Read-PreloginRegistrationReceipt($r) {",
     "  $xml=[string]$r.Xml",
     "  if([string]::IsNullOrWhiteSpace($xml)){throw 'PRELOGIN_AGENT_TASK_DEFINITION_UNVERIFIED'}",
     "  $sha=[Security.Cryptography.SHA256]::Create()",
@@ -525,7 +536,39 @@ function ownedTaskScript(expected:string):string[]{
     "  if($null -eq $r.LastRunTime){throw 'PRELOGIN_AGENT_TASK_HISTORY_UNVERIFIED'}",
     "  [pscustomobject]@{registered=$true;marker=$expected;definitionSha256=$digest;lastRunTimeTicks=([DateTime]$r.LastRunTime).Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)}",
     "}",
+    "function Read-DisabledPreloginRegistration {",
+    "  $t=Read-OwnedPreloginTask",
+    "  $r=Read-PreloginRegistration",
+    "  $instances=$r.GetInstances(0)",
+    "  if(([string]$t.State) -cne 'Disabled' -or $t.Settings.Enabled -ne $false -or $r.Enabled -ne $false -or [int]($r.State) -ne 1 -or $null -eq $instances -or $null -eq $instances.Count -or [int]($instances.Count) -ne 0){throw 'PRELOGIN_AGENT_TASK_CONTAINMENT_UNCONFIRMED'}",
+    "  Read-PreloginRegistrationReceipt $r",
+    "}",
   ];
+}
+
+/** Existing COM task readback, bound to the independently reviewed signed
+ * definition digest. No registration, start, release, kernel isolation or
+ * native authority is established. A trusted owner must supply the expected
+ * digest from its enrolled signed NWJOB6 binding, not from this task itself. */
+export function reviewSystemAgentV6TaskDefinition(stageMarker:string,expectedSha256:string){
+  assertWindowsElevation();
+  if(typeof stageMarker!=='string'||!stageMarker.startsWith(MARKER_PREFIX)||
+     !ATTEMPT_UUID.test(stageMarker.slice(MARKER_PREFIX.length))||
+     typeof expectedSha256!=='string'||!/^[a-f0-9]{64}$/.test(expectedSha256)||expectedSha256==='0'.repeat(64))
+    throw Error('PRELOGIN_AGENT_V6_TASK_DEFINITION_PIN_REQUIRED');
+  const before=queryTaskState(),marker=reviewPreloginContainmentTask(before,stageMarker);
+  if(marker===null)throw Error('PRELOGIN_AGENT_V6_TASK_DEFINITION_ABSENT');
+  const receipt=parseDisabledRegistrationReceipt(taskShell([
+    "$ErrorActionPreference='Stop'",...ownedTaskScript(marker),
+    "Read-PreloginRegistrationReceipt (Read-PreloginRegistration)|ConvertTo-Json -Compress",
+  ].join('\n')),marker);
+  const after=queryTaskState();
+  if(reviewPreloginContainmentTask(after,stageMarker)!==marker||before.state!==after.state||
+     receipt.definitionSha256!==expectedSha256)
+    throw Error('PRELOGIN_AGENT_V6_TASK_DEFINITION_MISMATCH');
+  return Object.freeze({status:'PRELOGIN_AGENT_V6_TASK_DEFINITION_MATCHED_STATUS_ONLY' as const,
+    ...receipt,taskState:after.state,taskDefinitionMatched:true as const,
+    nativeCustodyVerified:false as const,activationAuthorized:false as const,releaseAuthorized:false as const});
 }
 
 /** Private undo of this invocation's acknowledged, disabled inert task only.
