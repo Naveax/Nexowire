@@ -6,7 +6,7 @@ import {compareAcceptedCoreRuntimeHeldInventory} from '../src/security/core-runt
 const deny=()=>{throw Error('INSTALLER_CORRESPONDENCE_MEASUREMENT_DENIED');};
 const hash=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v)&&v!=='0'.repeat(64);
 const canon=v=>JSON.stringify(v,undefined,0);
-const keys=['sessionBinding','ledgerIdentitySha256','heldArtifactsSha256','stateInventorySha256','anchorReadbackSha256','fenceEvidenceSha256','scopeSha256'];
+const keys=['sessionBinding','ledgerIdentitySha256','ledgerRawSha256','heldArtifactsSha256','stateInventorySha256','anchorReadbackSha256','fenceEvidenceSha256','scopeSha256'];
 const runtimeKeys=['manifestSha256','signatureFileSha256','inventorySha256','files','payloadBytes'];
 function runtime(v){
   if(!v||Object.keys(v).length!==5||!runtimeKeys.slice(0,3).every(k=>hash(v[k]))||!runtimeKeys.slice(3).every(k=>Number.isSafeInteger(v[k])&&v[k]>0))deny();
@@ -50,4 +50,12 @@ export async function measureEnrolledInstallerCorrespondence(owner,deadlineNs,si
     if(!after||after.effectAuthorized!==false||!keys.every(k=>first[k]===after[k])||canon(runtime(after.acceptedRuntimeMeasurement))!==canon(observed)||canon(owner.approved)!==canon(approved)||canon(r.approved)!==canon(baseline)||r.currentOfflineRoot!==roots[0]||r.preservedOfflineRoot!==roots[1])deny();
     return Object.freeze({preparation,sqliteBaselineSha256:preparation.sqliteBaselineSha256,approvedStateSha256:baseline.treeSha256,sqliteRecords:a.sqliteRecords,stateInventorySha256:first.stateInventorySha256,anchorReadbackSha256:first.anchorReadbackSha256,acceptedRuntimeMeasurement:observed});
   }finally{clearTimeout(timer);signal?.removeEventListener('abort',abort);}
+}
+
+// Protected owner converts its remaining monotonic budget at IPC dispatch.
+// Never transfer an absolute Python monotonic epoch to another process.
+// The outer server still enforces its original deadline, including transit.
+export function measureEnrolledInstallerCorrespondenceRemaining(owner,remainingMs,signal){
+  if(!Number.isSafeInteger(remainingMs)||remainingMs<=0||remainingMs>2500||signal?.aborted)deny();
+  return measureEnrolledInstallerCorrespondence(owner,process.hrtime.bigint()+BigInt(remainingMs)*1000000n,signal);
 }

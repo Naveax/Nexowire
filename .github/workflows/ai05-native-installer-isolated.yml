@@ -85,7 +85,8 @@ jobs:
           foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "EXISTING_VERIFIER_PIN $p"}}
           $measurement=node -e "const {execFileSync}=require('node:child_process');const {createHash}=require('node:crypto');process.stdout.write(createHash('sha256').update(execFileSync('git',['show','HEAD:scripts/installer-correspondence-measurement.mjs'])).digest('hex'))"
           if($LASTEXITCODE -ne 0){throw 'AI03_MEASUREMENT_HASH_FAILED'}
-          if($measurement -cne '0d381f8b8a395da37aec8fe861de00a68013880e511747d9ef440c04d8d23252'){throw 'AI03_MEASUREMENT_EXACT_BYTES_MISMATCH'}
+          if($measurement -cne '76a56f6c0d292bd620c016f336ec5e1bc9e27082e37a9bb3929a153d95271359'){throw 'AI03_MEASUREMENT_EXACT_BYTES_MISMATCH'}
+          if((git rev-parse 'HEAD:scripts/installer-correspondence-measurement.mjs').Trim() -cne '68b8e46feff548418f7fcc731cb8e70dee8dc15a'){throw 'AI03_MEASUREMENT_BLOB_MISMATCH'}
           node --check scripts/installer-correspondence-measurement.mjs
           if($LASTEXITCODE -ne 0){throw 'AI03_MEASUREMENT_PARSE_FAILED'}
           node --check scripts/native-installer-product-correspondence.mjs

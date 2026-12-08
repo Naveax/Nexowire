@@ -226,8 +226,8 @@ async function productObserverFixture(t,f,review,intent,input,baseline){
   approvedStateSha256:baseline.treeSha256,sqliteTreeSha256:baseline.treeSha256,sqliteRecords:baseline.sqliteRecords};
  const sorted=v=>Array.isArray(v)?v.map(sorted):v!==null&&typeof v==='object'?
   Object.fromEntries(Object.entries(v).sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,x])=>[k,sorted(x)])):v;
- const canonical=v=>JSON.stringify(sorted(v)),mode={replay:false,custodyLost:false,afterOuterLoss:false,inventoryMismatch:false,expired:false},failures=[];
- const {measureEnrolledInstallerCorrespondence}=await import('../../scripts/installer-correspondence-measurement.mjs');
+ const canonical=v=>JSON.stringify(sorted(v)),mode={replay:false,custodyLost:false,afterOuterLoss:false,inventoryMismatch:false,expired:false,rawDrift:false,finishLoss:false,shortBudget:false,cancelled:false},failures=[];
+ const {measureEnrolledInstallerCorrespondenceRemaining}=await import('../../scripts/installer-correspondence-measurement.mjs');
  // Explicitly LAB-only custody stand-in. The exact AI03 collector below reads real
  // offline fixture bytes, but this never supplies an enrolled native owner.
  const held=Object.freeze(Object.fromEntries(['sessionBinding','ledgerIdentitySha256','heldArtifactsSha256','stateInventorySha256','anchorReadbackSha256','fenceEvidenceSha256','scopeSha256'].map(k=>[k,sha('LAB-only:'+k)])));
@@ -235,24 +235,27 @@ async function productObserverFixture(t,f,review,intent,input,baseline){
  const candidate=input.recovery.candidate,acceptedManifest=JSON.parse(Buffer.from(candidate.manifestUtf8).toString('utf8'));
  const acceptedManifestPath=path.join(dir,'accepted.manifest.json'),acceptedSignaturePath=path.join(dir,'accepted.manifest.sig');
  await writeFile(acceptedManifestPath,candidate.manifestUtf8);await writeFile(acceptedSignaturePath,candidate.signatureBase64+'\n');
+ const originalLedgerBytes=await readFile(path.join(f.root,'original-ledger-evidence.bin'));
  const stages=['BEFORE_MEASUREMENT','AFTER_MEASUREMENT','BEFORE_SIGN','AFTER_SIGN','AFTER_OUTER_SIGN'];
- let measurements=0,completed=0,stageIndex=0,firstMeasurement,requestStart=0n;
+ let measurements=0,completed=0,stageIndex=0,firstMeasurement,requestStart=0n,finalDeadline=0n,preSignDeadline=0n,heldActive=false;
+ const budgets=[];
  const elapsed=()=>Number(process.hrtime.bigint()-requestStart)/1e6;
  const observe=async(stage,signal)=>{
   signal?.throwIfAborted();
-  if(stage!==stages[stageIndex]||mode.custodyLost||mode.afterOuterLoss&&stage==='AFTER_OUTER_SIGN'||elapsed()>2200)throw Error('LAB_CUSTODY_LOST');
+  if(!heldActive||stage!==stages[stageIndex]||mode.custodyLost||mode.afterOuterLoss&&stage==='AFTER_OUTER_SIGN'||process.hrtime.bigint()>=finalDeadline)throw Error('LAB_CUSTODY_LOST');
   // LAB-only projection from actual fixture bytes. This is NOT SCM custody.
   const files=await Promise.all(acceptedManifest.files.map(async file=>{const bytes=await readFile(path.join(candidate.payloadRoot,file.path));return {...file,bytes:bytes.length,sha256:sha(bytes)};}));
   const acceptedRuntimeMeasurement={manifestSha256:sha(await readFile(acceptedManifestPath)),signatureFileSha256:sha(await readFile(acceptedSignaturePath)),
    inventorySha256:mode.inventoryMismatch?'f'.repeat(64):coreRuntimeHeldInventorySha256({...acceptedManifest,files}),files:files.length,payloadBytes:files.reduce((n,v)=>n+v.bytes,0)};
-  const measurement={...held,acceptedRuntimeMeasurement,effectAuthorized:false};
+  const ledgerRawSha256=sha(await readFile(path.join(f.root,'original-ledger-evidence.bin')));
+  const measurement={...held,ledgerRawSha256:mode.rawDrift&&stageIndex>0?'e'.repeat(64):ledgerRawSha256,acceptedRuntimeMeasurement,effectAuthorized:false};
   if(stageIndex===0)firstMeasurement=canonical(measurement);
   else if(canonical(measurement)!==firstMeasurement)throw Error('LAB_CUSTODY_LOST');
-  if(sha(await readFile(path.join(f.root,'original-ledger-evidence.bin')))!==intent.binding.ledgerEvidenceSha256)throw Error('LAB_LEDGER_CHANGED');
+  if(ledgerRawSha256===intent.binding.ledgerEvidenceSha256||ledgerRawSha256!==sha(originalLedgerBytes))throw Error('LAB_LEDGER_LINKAGE_CHANGED');
   stageIndex++;return measurement;
  };
  const owner={review,intent,input,approved,
-  readAcceptedRuntime:async signal=>{signal.throwIfAborted();return {candidate:{...candidate,manifestUtf8:await readFile(acceptedManifestPath)},signatureFileBytes:await readFile(acceptedSignaturePath)};},
+  readAcceptedRuntime:async signal=>{signal.throwIfAborted();if(mode.shortBudget){await new Promise(resolve=>setTimeout(resolve,75));signal.throwIfAborted();}return {candidate:{...candidate,manifestUtf8:await readFile(acceptedManifestPath)},signatureFileBytes:await readFile(acceptedSignaturePath)};},
   checkHeld:signal=>observe(stages[stageIndex],signal)};
  let calls=0,receipt;
  const server=createServer({key:serverKey,cert:serverCert,ca:certificate,requestCert:true,rejectUnauthorized:true,minVersion:'TLSv1.3',maxVersion:'TLSv1.3'},async(req,res)=>{
@@ -272,15 +275,23 @@ async function productObserverFixture(t,f,review,intent,input,baseline){
    assert.equal(q.domain,'nexowire.installer.ledger-sqlite-correspondence.v1');
    // AI03 measurement uses independently owned inputs, never q.preparation as input.
    // No real custody or signature key is provisioned in this LAB fixture.
-   requestStart=process.hrtime.bigint();stageIndex=0;firstMeasurement=undefined;
-   const deadline=requestStart+2000000000n;
+   requestStart=process.hrtime.bigint();stageIndex=0;firstMeasurement=undefined;heldActive=true;
+   // Test-local application start; the actual Python ingress/slot deadline is AI03-owned.
+   preSignDeadline=requestStart+2000000000n;finalDeadline=requestStart+2200000000n;
+   const ac=new AbortController();if(mode.cancelled)ac.abort();
+   const remaining=()=>Math.floor(Number(preSignDeadline-process.hrtime.bigint())/1e6);
    try{
-   const measured=await measureEnrolledInstallerCorrespondence(owner,mode.expired?requestStart:deadline);
+   // Never renew the deadline after simulated transport/dispatch time.
+   if(mode.shortBudget)preSignDeadline=process.hrtime.bigint()+50000000n;
+   const remainingMs=mode.expired?0:remaining();budgets.push(remainingMs);
+   const measured=await measureEnrolledInstallerCorrespondenceRemaining(owner,remainingMs,ac.signal);
    measurements++;assert.deepEqual(measured.preparation,q.preparation);
    await observe('BEFORE_SIGN');
-   if(elapsed()>=2000)throw Error('LAB_PRE_SIGN_DEADLINE');
+   if(process.hrtime.bigint()>=preSignDeadline||ac.signal.aborted)throw Error('LAB_PRE_SIGN_DEADLINE');
    
-   const ledger=sha(await readFile(path.join(f.root,'original-ledger-evidence.bin')));
+   // Test-local codec linkage only: never claim this is the production original verifier.
+   const ledger=sha(Buffer.concat([Buffer.from('LAB-only original codec domain\0'),await readFile(path.join(f.root,'original-ledger-evidence.bin'))]));
+   assert.equal(ledger,intent.binding.ledgerEvidenceSha256);
    const now=clock.now(),payload=canonical({domain:q.domain,decision:'INSTALLER_LEDGER_SQLITE_CORRESPONDENCE_STATUS_ONLY',
     nonce:q.nonce,requestSha256:sha(canonical(q)),observerSpkiSha256:observer.pin.spkiSha256,
     observedLedgerEvidenceSha256:ledger,observedSqliteBaselineSha256:measured.sqliteBaselineSha256,
@@ -292,11 +303,14 @@ async function productObserverFixture(t,f,review,intent,input,baseline){
     nonce:outerRequest.nonce,requestSha256:sha(raw),issuedMs:now,expiresMs:now+1500,result});
    const body=Buffer.from(canonical({payload:Buffer.from(outer).toString('base64url'),signature:sign(null,Buffer.from(outer),participants.MANUAL.privateKey).toString('base64url')}));
    await observe('AFTER_OUTER_SIGN');
-   if(stageIndex!==stages.length||elapsed()>=2200||clock.now()>=now+1000)throw Error('LAB_FINAL_DEADLINE');
+   // Explicit finish corresponds to the existing native finish operation; no sixth stage.
+   if(!heldActive||stageIndex!==stages.length||mode.finishLoss||process.hrtime.bigint()>=finalDeadline||clock.now()>=now+1000)throw Error('LAB_FINAL_DEADLINE');
+   heldActive=false;
    completed++;t.diagnostic('AI03 collector LAB five stages, total ms='+elapsed().toFixed(3));
    res.writeHead(200,{'content-type':'application/json','content-length':body.length});res.end(body);
    }catch(error){
-    if(mode.custodyLost||mode.afterOuterLoss||mode.inventoryMismatch||mode.expired){res.writeHead(403);res.end();return;}
+    heldActive=false;
+    if(mode.custodyLost||mode.afterOuterLoss||mode.inventoryMismatch||mode.expired||mode.rawDrift||mode.finishLoss||mode.shortBudget||mode.cancelled){res.writeHead(403);res.end();return;}
     throw error;
    }
   }catch(error){failures.push(error);res.destroy();}
@@ -340,7 +354,7 @@ async function productObserverFixture(t,f,review,intent,input,baseline){
   rollbackGuard:{observerPublicKeyPem:observer.pin.publicKeyPem,approved,requestProof:forbidden},
   transferHost:'127.0.0.1',transferPort:12342,selectionHost:'127.0.0.1',selectionPort:12343,
   startupScope:{ownerId:r.grantOwnerId,targetDeviceId:r.deviceId},verifyTransferRuntimeDrain:forbidden};
- return {provider,composition,mode,calls:()=>calls,measurements:()=>measurements,completed:()=>completed,pipeBytes:()=>pipeBytes};
+ return {provider,composition,mode,calls:()=>calls,measurements:()=>measurements,completed:()=>completed,budgets:()=>budgets.slice(),pipeBytes:()=>pipeBytes};
 }
 
 test('P0 product preparation: same original attempt, signed NWJOB6 and both actual ZIP-contained runtimes, preserved SQLite',async t=>{
@@ -361,7 +375,7 @@ test('P0 product preparation: same original attempt, signed NWJOB6 and both actu
  const ledger=path.join(current,'idempotency-records.sqlite'),saved=path.join(preserved,'idempotency-records.sqlite');
  const before=[sha(await readFile(ledger)),sha(await readFile(saved))];
  const originalLedger=Buffer.from('independent original ledger evidence fixture');await writeFile(path.join(f.root,'original-ledger-evidence.bin'),originalLedger);
- const original={action:'update',attemptId:randomUUID(),operationNonce:'1'.repeat(64),registrationSha256:'2'.repeat(64),fileIdentitySha256:'3'.repeat(64),ledgerEvidenceSha256:sha(originalLedger)};
+ const original={action:'update',attemptId:randomUUID(),operationNonce:'1'.repeat(64),registrationSha256:'2'.repeat(64),fileIdentitySha256:'3'.repeat(64),ledgerEvidenceSha256:sha(Buffer.concat([Buffer.from('LAB-only original codec domain\0'),originalLedger]))};
  const intent=buildInstallerOriginalIntent(review,original),head={sequence:'7',hash:'9'.repeat(64)},operation=installerOrdinaryOperation(intent,head);
  const enrolled={...original,policySha256:intent.binding.policySha256,releaseFileSha256:[1,6,11,16,18,20,22,24,26,28,30,32,34].map(i=>review.nativeArguments[i]),head};
  const forwardKey=generateKeyPairSync('ed25519'),releaseKey=generateKeyPairSync('ed25519');
@@ -424,9 +438,20 @@ test('P0 product preparation: same original attempt, signed NWJOB6 and both actu
  observer.mode.inventoryMismatch=false;observer.mode.expired=true;
  await assert.rejects(reviewInstallerProductObserverCorrespondence(review,intent,input,observer),/DENIED/);
  assert.equal(observer.measurements(),3);assert.equal(observer.completed(),2);
+ observer.mode.expired=false;
+ for(const name of ['shortBudget','cancelled','rawDrift','finishLoss']){
+  observer.mode[name]=true;
+  await assert.rejects(reviewInstallerProductObserverCorrespondence(review,intent,input,observer),/DENIED/);
+  observer.mode[name]=false;assert.equal(observer.completed(),2);
+ }
+ assert.equal(observer.measurements(),4);
+ assert.ok(observer.budgets()[0]>0&&observer.budgets()[0]<=2000);
+ assert.ok(observer.budgets().some(x=>x<=0));
+ assert.ok(observer.budgets().some(x=>x>0&&x<=50));
+ assert.notEqual(sha(originalLedger),actual.ledgerEvidenceSha256);
  assert.equal(observer.pipeBytes(),0);
  assert.deepEqual([sha(await readFile(ledger)),sha(await readFile(saved))],before);
- t.diagnostic('Actual AI05 preparation -> enrolled AI02 mTLS MANUAL route -> new exact AI03 accepted runtime + offline collector; five-stage LAB custody stand-in, post-outer loss/inventory mismatch/expired denied; no effect pipe');
+ t.diagnostic('Actual AI05 preparation -> enrolled AI02 mTLS MANUAL route -> exact AI03 remaining-budget Windows offline collector; five stages and explicit LAB finish; raw/codec/tree distinct, expiry/cancel/drift/finish denial; no effect pipe');
  for(const key of ['reservationStarted','activationAuthorized','rollbackAuthorized','effectAuthorized','writerQuiescenceVerified','productionApproved'])assert.equal(actual[key],false);
  assert.deepEqual([sha(await readFile(ledger)),sha(await readFile(saved))],before);
  const other={...observed,attemptId:randomUUID()};
