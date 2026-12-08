@@ -30,13 +30,20 @@ jobs:
           test "$(git hash-object test/ai07/transfer-operation-intent-review.test.cjs)" = 849b83262f2048bb12acb6ba35b05965a0b91f44
           test "$(git hash-object src/agent/native-transfer-io.ts)" = e4a73df499a2a59e85408cd4e2e03c2acc58539b
           test "$(git hash-object src/security/transfer-operation-intent.ts)" = de933a2910cda0f66ec11a03a30a98700536b5ee
+          test "$(git hash-object src/agent/native-transfer-publisher.ts)" = 4bebf6914bd4dde5aeeb6d892acba600cfae003c
+          test "$(git hash-object src/security/transfer-custody-evidence.ts)" = b5b635578652fe2ec76cb582974d1e87a1636f0e
           npm run typecheck
-      - name: Affected worker and publisher delta only
+      - name: Affected ambiguous write recovery on real isolated PG only
         shell: bash
         run: |
           set -euo pipefail
-          node --import tsx --test test/ai07/transfer-worker-attachment-delta.test.cjs | tee "$RUNNER_TEMP/nx07-worker-delta.tap"
-          grep -Fx '# tests 5' "$RUNNER_TEMP/nx07-worker-delta.tap"
-          grep -Fx '# pass 5' "$RUNNER_TEMP/nx07-worker-delta.tap"
-          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-worker-delta.tap"
-          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-worker-delta.tap"
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          node --import tsx --test test/ai07/transfer-ambiguous-write-recovery.test.cjs | tee "$RUNNER_TEMP/nx07-ambiguous.tap"
+          grep -Fx '# tests 5' "$RUNNER_TEMP/nx07-ambiguous.tap"
+          grep -Fx '# pass 5' "$RUNNER_TEMP/nx07-ambiguous.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-ambiguous.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-ambiguous.tap"
+          for case in LOST_RECEIPT EMPTY_UNKNOWN RECEIPT_NOT_APPLIED TWO_CHUNKS EXPLICIT_NO_EFFECT; do
+            grep -Fx "# NX07_REAL_PG_${case} PASS" "$RUNNER_TEMP/nx07-ambiguous.tap"
+          done
