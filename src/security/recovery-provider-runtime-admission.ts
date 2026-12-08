@@ -712,6 +712,24 @@ export class ProtectedRecoveryRuntimeAdmission {
   verifyAckForAudit(bytes:Uint8Array,signature:Uint8Array,publicKeyPem:string,expected:EffectAck){
     if(!registeredScopeFields.every(k=>expected.scope[k]===this.#r[k])||expected.scope.signerSpkiSha256!==this.#issuerPin||!hex(expected.scope.envelopeSha256))deny('ACK_SCOPE_DENIED');this.#w.verifyAckSignature(bytes,signature,publicKeyPem,expected);return Object.freeze({status:'ACK_SIGNATURE_MATCHED_NOT_EFFECT_AUTHORIZATION' as const,effectAuthorized:false as const});
   }
+  /** Additional reject-only correspondence check for the existing registered
+   * NWJOB6 task adapter. The current registration must come from the existing
+   * independent authenticated registration authority, NOT an operation
+   * request. This method compares it with this provider's immutable configured
+   * registration; it does not authenticate the source of that snapshot.
+   * No bootEpoch=bootId inference, signer/ledger/pipe access or consumption.
+   * It is not an admission or receipt and must not replace live native task,
+   * boot association, assignment, durable checkpoint or restore verification.
+   */
+  assertRegisteredScheduledTaskReviewIdentity(current:RecoveryRuntimeRegistration,
+    task:Readonly<{deviceId:string;installationId:string;bootEpoch:string}>):void{
+    assertOutsideLegacyObserver();
+    const r=object(parse(json(current))),t=object(parse(json(task)));
+    fields(r,registrationFields);
+    if(!same(r,this.#r)||t.deviceId!==this.#r.deviceId||t.installationId!==this.#r.installationId||
+       !uuid(t.bootEpoch)||!nonzero(this.#r.registrationSha256))
+      deny('SCHEDULED_TASK_REGISTRATION_DENIED');
+  }
   /** Share the exact configured clock, not a caller timestamp or new loader. */
   runtimeClock():RuntimeClock{return this.#clock;}
   /** Bind read-only evidence clocks in the existing configuration, before any
