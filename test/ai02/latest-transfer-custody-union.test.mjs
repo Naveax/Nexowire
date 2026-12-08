@@ -127,7 +127,7 @@ test('latest exact Transfer joint: seven original-operation scopes, held readbac
   const bytes=Buffer.from(kind==='EMPTY'?'':'abc'),id=uid(),targetPath='C:\\ProgramData\\Nexowire\\target\\'+id+'.bin',binding={ownerId:a.grantOwnerId,projectId:project,sourceDeviceId:s.r.deviceId,targetDeviceId:d.r.deviceId,id,sourcePath:'C:\\ProgramData\\Nexowire\\source\\file.bin',targetPath,stagePath:targetPath+'.nexowire-upload-'+id+'.part',size:bytes.length,sha256:sha(bytes)};
   const lease={epoch:2,token:sha(uid())},full=kind==='VERIFY'||kind==='PUBLISH',isTarget=kind==='WRITE'||kind==='PUBLISH',prefix=kind==='RECOVERY_PREFIX';
   const intent={kind:kind==='PUBLISH'?'publish':'write',requestId:uid(),epoch:2,offset:full?bytes.length:0,length:full?0:bytes.length,sha256:binding.sha256,dispatched:true};
-  const claim={claimId:uid(),jobId:id,requestId:intent.requestId,epoch:2,intentSha256:transferNativeClaimDigest(binding,lease,intent)};
+  const claim=isTarget?{claimId:uid(),jobId:id,requestId:intent.requestId,epoch:2,intentSha256:transferNativeClaimDigest(binding,lease,intent)}:null;
   let pending=null;
   if(prefix){const originalLease={epoch:1,token:sha(uid())},p={kind:'write',requestId:uid(),epoch:1,offset:1,length:2,sha256:sha('bc'),dispatched:true};pending={originalLease,intent:p,claim:{claimId:uid(),jobId:id,requestId:p.requestId,epoch:1,intentSha256:transferNativeClaimDigest(binding,originalLease,p)}};}
   let preclaimRaw=null;

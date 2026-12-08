@@ -1,0 +1,64 @@
+name: AI02 latest Transfer custody fixture correction only
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - '.github/workflows/ai02-latest-transfer-custody-correction.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-latest-transfer-custody-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  transfer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ai02
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: a18bb553710ed06c60c5cd43fe306097402271cd
+          path: ai07
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 332e1f0dda69d516c16a5936b39f734b36108454
+          path: ai01
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact owner pins, disposable join only
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pair in 'src/security/transfer-operation-intent.ts de933a2910cda0f66ec11a03a30a98700536b5ee' 'src/security/transfer-custody-evidence.ts 792f37e3fc0e9fecace9de50b06fd79b8e423023' 'src/agent/native-transfer-io.ts e4a73df499a2a59e85408cd4e2e03c2acc58539b'; do
+            read -r p pin <<< "$pair"
+            test "$(git -C ai07 rev-parse HEAD:$p)" = "$pin"
+            cp "ai07/$p" "ai02/$p"
+            test "$(git -C ai02 hash-object "$p")" = "$pin"
+          done
+          test "$(git -C ai02 rev-parse HEAD:src/security/recovery-provider-runtime-admission.ts)" = 'f9ae948336ba49916e166f3c44ebf9a943538b23'
+          test "$(git -C ai01 rev-parse HEAD:native/windows-protected-supervisor.h)" = 'd4cc46358cbddb991c1cb9f88f3671d1d403938b'
+          test "$(git -C ai01 rev-parse HEAD:native/windows-protected-supervisor-worker-launch.h)" = '0adf47b7b767f2df40d16f19dbf8a404c28979bd'
+          test "$(git -C ai01 rev-parse HEAD:native/windows-protected-supervisor-service-custody.h)" = '24bef42111a2b86b8964b7744ebd66f44f7b194b'
+          echo 'NX02_NATIVE_EXACT_PIN_ONLY_TRANSFER_ROLE_NOT_PROVISIONED'
+      - run: npm ci --ignore-scripts
+        working-directory: ai02
+      - run: npm run typecheck
+        working-directory: ai02
+      - name: Only new seven-scope Transfer joint case
+        shell: bash
+        working-directory: ai02
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          node --import tsx --test test/ai02/latest-transfer-custody-union.test.mjs | tee "$RUNNER_TEMP/nx02-latest-transfer.tap"
+          grep -Fx '# pass 1' "$RUNNER_TEMP/nx02-latest-transfer.tap"
+          for role in DISCOVERY EMPTY RECOVERY_PREFIX RANGE VERIFY WRITE PUBLISH; do
+            grep -Fx "# NX02_LATEST_TRANSFER_${role} PASS" "$RUNNER_TEMP/nx02-latest-transfer.tap"
+          done
