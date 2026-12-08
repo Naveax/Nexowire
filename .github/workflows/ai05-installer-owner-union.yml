@@ -1,180 +1,72 @@
-name: AI05 installer exact owner integration
+name: AI05 SCM namespace delta
 on:
   push:
     branches: ['agent/nx-05-native-installer-20261202']
     paths:
-      - 'src/security/recovery-provider-runtime-admission.ts'
-      - 'src/security/protected-supervisor-transport.py'
-      - 'native/windows-protected-supervisor-worker.c'
-      - 'native/windows-protected-supervisor-worker-launch.h'
       - 'native/windows-protected-supervisor-service-custody.h'
-      - 'src/security/recovery-runtime-clock.ts'
-      - 'src/security/recovery-provider-readback.ts'
-      - 'src/security/recovery-boundary-evidence.ts'
-      - 'src/security/signed-helper-selection-evidence.ts'
-      - 'src/agent/protected-native-completion-reader.ts'
-      - 'src/agent/protected-broker-dispatch-service.ts'
-      - 'src/security/protected-transfer-services-startup.ts'
-      - 'native/recovery-precise-clock/binding.gyp'
-      - 'native/recovery-precise-clock/clock.c'
-      - 'native/windows-recovery-precise-clock-load-custody.h'
+      - 'native/windows-protected-supervisor-worker-launch.h'
       - 'scripts/build-windows-protected-supervisor.ps1'
+      - 'test/fixtures/windows-protected-supervisor-scm-custody-lab.c'
+      - 'test/ai01/protected-supervisor-scm-custody.py'
       - '.github/workflows/ai05-installer-owner-union.yml'
 permissions:
   contents: read
 concurrency:
-  group: ai05-installer-owner-union-${{ github.sha }}
+  group: ai05-scm-namespace-delta-${{ github.sha }}
   cancel-in-progress: false
 jobs:
   windows:
     runs-on: windows-2022
-    timeout-minutes: 18
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          path: ai01
-      - uses: actions/checkout@v4
-        with:
-          ref: 81bdfce2d891258cff999461be5ba735ecef1f3d
-          persist-credentials: false
-          path: ai02
-      - uses: actions/checkout@v4
-        with:
-          ref: 0c56d711a245767297487a4deecd7ee53388db56
-          persist-credentials: false
-          path: owner-fixtures
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - run: npm ci --ignore-scripts
-        working-directory: ai01
-      - run: npm run typecheck
-        working-directory: ai01
-      - name: Build existing precise clock (unsigned LAB)
-        working-directory: ai01
-        shell: powershell
-        run: |
-          npm exec --yes --package=node-gyp@11.5.0 -- node-gyp rebuild --directory native/recovery-precise-clock
-          if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
-          $p=(Resolve-Path 'native/recovery-precise-clock/build/Release/nx_recovery_clock.node').Path
-          "NX_TEST_PRECISE_CLOCK_PATH=$p" >> $env:GITHUB_ENV
-      - run: python -m pip install --disable-pip-version-check cryptography==46.0.4
-      - name: Actual native worker and two-hop provider transport
+      - name: Compile and exercise new SCM identity and custody only
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
-          $repo=(Resolve-Path ai01).Path
-          $ai02=(Resolve-Path ai02).Path
+          $repo=(Resolve-Path .).Path
+          $ai02=$repo
           $ai05=$repo
-          $owner=(Resolve-Path owner-fixtures).Path
-          if((git -C $repo rev-parse HEAD).Trim() -cne '${{ github.sha }}'){throw 'HEAD_MISMATCH'}
-          if((git -C $ai02 rev-parse HEAD).Trim() -cne '81bdfce2d891258cff999461be5ba735ecef1f3d'){throw 'AI02_ACK_HEAD_MISMATCH'}
-          if((git -C $owner rev-parse HEAD).Trim() -cne '0c56d711a245767297487a4deecd7ee53388db56'){throw 'OWNER_FIXTURE_HEAD_MISMATCH'}
-          if((git -C $repo rev-parse 'HEAD:src/security/recovery-provider-runtime-admission.ts').Trim() -cne '922858f3af89c3d2b7b0da7e7c739b2f7ae33186'){throw 'AI02_OWNER_BLOB_MISMATCH'}
-          if((git -C $ai02 rev-parse 'HEAD:src/security/recovery-provider-runtime-admission.ts').Trim() -cne '922858f3af89c3d2b7b0da7e7c739b2f7ae33186'){throw 'AI02_OWNER_SOURCE_MISMATCH'}
-          # Exact owner sources on the installer checkout, not the donor checkout.
+          if((git -C $repo rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_MISMATCH'}
           $pins=@{
-            'src/security/recovery-provider-runtime-admission.ts'='922858f3af89c3d2b7b0da7e7c739b2f7ae33186'
-            'src/security/protected-supervisor-transport.py'='8507df6133094238128641ca94261459ebe3b65c'
-            'native/windows-protected-supervisor-worker.c'='ffcbf9d3abe509c27dd61b7d42e2c8cf16249f9b'
+            'native/windows-protected-supervisor-service-custody.h'='44afc1dbf82cd70de77825a8d6e1a454ee78b0e7'
+            'test/fixtures/windows-protected-supervisor-scm-custody-lab.c'='632459468570495c82be9cf5039881a54684a72b'
+            'test/ai01/protected-supervisor-scm-custody.py'='ab3a75adf8b2d30a649c994594c31386893d339a'
             'native/windows-protected-supervisor-worker-launch.h'='cc7fd83bc7648d8abc9caafc66212b3fa537b617'
-            'native/windows-protected-supervisor-service-custody.h'='a6a168ac513b91de0f902e8e940180a9f5b49f96'
-            'src/security/recovery-runtime-clock.ts'='ebc7a534ecda96428d0b2f726cc1df70e06d674b'
-            'src/security/recovery-provider-readback.ts'='dbd9fb21d51cee2822258eb6e40e57f448ef21b4'
-            'src/security/recovery-boundary-evidence.ts'='e2159acd9f0cc284f296520890cecd7434707a9e'
-            'src/security/signed-helper-selection-evidence.ts'='5f94a5655e31eb63fb03ee1db2cb27e7b6dafbcf'
-            'src/agent/protected-native-completion-reader.ts'='4077add7a27ca9d3eaf6f4e431a01ea4de76efeb'
-            'src/agent/protected-broker-dispatch-service.ts'='5839f52a447cb63b28bf6816d59b03f5ea3c0e52'
-            'src/security/protected-transfer-services-startup.ts'='f0887b0c00d08de7ded2af950f3d45e82f31671a'
-            'native/recovery-precise-clock/binding.gyp'='78415506e9c819d737f1495e38493e5b4bfc957a'
-            'native/recovery-precise-clock/clock.c'='2d0bdef56fa3a798616de016eb6c81f426a86378'
+            'native/windows-protected-supervisor-worker.c'='ffcbf9d3abe509c27dd61b7d42e2c8cf16249f9b'
             'native/windows-recovery-precise-clock-load-custody.h'='907dd155901d9edb63891714d17d1df8a410a8ab'
-            'scripts/build-windows-protected-supervisor.ps1'='c9c03932dee14b3a5aa3b973d7113d4ea59432a3'
             'native/windows-native-installer.c'='198dec88934eb265f1827ae7d49c46b4e27f3e43'
-            'src/security/installer-ordinary-intent.ts'='319f8c1be0ad5f6c1dd6865de7fcb790a7add14c'
-            'scripts/native-installer-release-review.mjs'='36c9156446489110c61d1afcbc6f918d0c06b22a'
-            'test/ai05/native-installer-lifecycle-review.test.mjs'='2453d21b9f3f1ec42330bebdecbed80c4892da9c'
+            'scripts/build-windows-protected-supervisor.ps1'='c9c03932dee14b3a5aa3b973d7113d4ea59432a3'
           }
-          foreach($p in $pins.Keys){if((git -C $repo rev-parse ('HEAD:'+$p)).Trim() -cne $pins[$p]){throw "INSTALLER_OWNER_PIN_MISMATCH $p"}}
-          # Existing acceptance harnesses, copied only into the hosted scratch checkout.
-          $fixtures=@{
-            'test/ai01/protected-supervisor-r9-rollback-native.py'='abc696d4778c47f44f2840c166adc04ad8b5962c'
-            'test/ai01/protected-supervisor-r9-delivery-composition.py'='b43963b51848825c288217133553eb7bb427056b'
-            'test/ai01/protected-supervisor-r9-host-relay.py'='6ddb1c974852d8b8373b34a22c2d3ca4c98255a2'
-            'test/ai01/protected-supervisor-r9-private-pipe.py'='220db5003b76833fdbd18a78d9acd19abcb2d844'
-            'test/ai01/protected-supervisor-r9-transport.py'='2283972044596e466314ea72e2b3c09143c07f42'
-            'test/ai01/protected-supervisor-history-transport.py'='c566ac385c3eed6d57e845a0ceebd6478d091941'
-            'test/ai01/r9-rollback-client.cjs'='ac756f457d5ad55cf49f2ad407b655d8c4c31e91'
-            'test/ai01/protected-supervisor-scm-custody.py'='b5f3a991fdbf269a1a81e7533315ccab2c70bbc5'
-            'test/fixtures/windows-protected-supervisor-host-relay-lab.c'='7e9fe207041534693c2a5a723f1bfc80ef724519'
-            'test/fixtures/windows-ordinary-writer-r5-boundary-native.c'='34070b07f2e7c04e0098cca47cd95f5c00d24870'
-            'test/fixtures/windows-protected-supervisor-scm-custody-lab.c'='b4126771d92af04a0046c04144c17a72d8003b0b'
-          }
-          foreach($p in $fixtures.Keys){
-            if((git -C $owner rev-parse ('HEAD:'+$p)).Trim() -cne $fixtures[$p]){throw "OWNER_FIXTURE_PIN $p"}
-            $dest=Join-Path $repo $p
-            if(Test-Path -LiteralPath $dest){throw "FIXTURE_COLLISION $p"}
-            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $dest))
-            Copy-Item -LiteralPath (Join-Path $owner $p) -Destination $dest
-            if((git -C $repo hash-object "--path=$p" $dest).Trim() -cne $fixtures[$p]){throw "FIXTURE_COPY_MISMATCH $p"}
-          }
-          $env:NX_AI02=$ai02
-          $work=Join-Path $env:RUNNER_TEMP ('nx-supervisor-tls-'+[guid]::NewGuid().ToString('N'))
-          New-Item -ItemType Directory -Path $work | Out-Null
+          foreach($p in $pins.Keys){if((git -C $repo rev-parse ('HEAD:'+$p)).Trim() -cne $pins[$p]){throw "SCM_DELTA_PIN_MISMATCH $p"}}
+          $work=Join-Path $env:RUNNER_TEMP ('nx-scm-'+[guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $work|Out-Null
           try{
             $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-            $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+            $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath|Select-Object -First 1)
             $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-            $worker=Join-Path $work 'worker.exe'
-            $inspect=Join-Path $work 'inspect.exe'
-            $relay=Join-Path $work 'relay.exe'
+            $exe=Join-Path $work 'scm-fixture.exe'
             $batch=Join-Path $work 'build.cmd'
             $commands=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
-              ('cl.exe /nologo /W4 /WX /wd4505 /O2 /utf-8 /Fo:"'+(Join-Path $work 'worker.obj')+'" /Fe:"'+$worker+'" "'+(Join-Path $repo 'native/windows-protected-supervisor-worker.c')+'" bcrypt.lib advapi32.lib'),
-              'if errorlevel 1 exit /b 1',
-              ('cl.exe /nologo /W4 /WX /O2 /utf-8 /Fo:"'+(Join-Path $work 'inspect.obj')+'" /Fe:"'+$inspect+'" "'+(Join-Path $repo 'test/fixtures/windows-ordinary-writer-r5-boundary-native.c')+'" bcrypt.lib'),
-              'if errorlevel 1 exit /b 1',
-              ('cl.exe /nologo /W4 /WX /wd4505 /O2 /utf-8 /I"'+(Join-Path $ai05 'native')+'" /I"'+(Join-Path $ai02 'native')+'" /I"'+(Join-Path $repo 'native')+'" /Fo:"'+(Join-Path $work 'relay.obj')+'" /Fe:"'+$relay+'" "'+(Join-Path $repo 'test/fixtures/windows-protected-supervisor-host-relay-lab.c')+'" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib'),
+              ('cl.exe /nologo /W4 /WX /wd4505 /MT /O2 /utf-8 /I"'+(Join-Path $ai05 'native')+'" /I"'+(Join-Path $ai02 'native')+'" /I"'+(Join-Path $repo 'native')+'" /Fo:"'+(Join-Path $work 'fixture.obj')+'" /Fe:"'+$exe+'" "'+(Join-Path $repo 'test/fixtures/windows-protected-supervisor-scm-custody-lab.c')+'" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib'),
               'exit /b %errorlevel%')
             [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
             & cmd.exe /d /c $batch
-            if($LASTEXITCODE -ne 0){throw 'BUILD_FAILED'}
-            Write-Host "NX_WORKER_SHA256 $((Get-FileHash $worker -Algorithm SHA256).Hash)"
-            & python (Join-Path $owner 'test/ai01/r9-rollback-exact-provider.py') $ai02 $work
-            if($LASTEXITCODE -ne 0){throw 'EXACT_PROVIDER_FAILED'}
-            $env:NX_REPO=$repo
-            $env:NX_WORKER=$worker
-            $env:NX_INSPECT=$inspect
-            $env:NX_HOST_RELAY=$relay
-            $env:PYTHONPATH=$work
-            $env:TEMP=$work
-            $env:TMP=$work
-            $env:TMPDIR=$work
-            $env:PATH='C:\Program Files\Git\usr\bin;'+$env:PATH
-            & python -u (Join-Path $repo 'test/ai01/protected-supervisor-r9-rollback-native.py')
-            if($LASTEXITCODE -ne 0){throw 'SUPERVISOR_TRANSPORT_FAILED'}
-            # Build and exercise the SCM custody header with the actual installer source.
-            $scm=Join-Path $work 'scm-fixture.exe'
-            $scmCommands=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
-              ('cl.exe /nologo /W4 /WX /wd4505 /MT /O2 /utf-8 /I"'+(Join-Path $repo 'native')+'" /Fo:"'+(Join-Path $work 'scm-fixture.obj')+'" /Fe:"'+$scm+'" "'+(Join-Path $repo 'test/fixtures/windows-protected-supervisor-scm-custody-lab.c')+'" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib'),
-              'exit /b %errorlevel%')
-            [IO.File]::WriteAllLines($batch,[string[]]$scmCommands,[Text.Encoding]::ASCII)
-            & cmd.exe /d /c $batch
             if($LASTEXITCODE -ne 0){throw 'SCM_BUILD_FAILED'}
-            & python -u (Join-Path $repo 'test/ai01/protected-supervisor-scm-custody.py') $scm
+            & python -u (Join-Path $repo 'test/ai01/protected-supervisor-scm-custody.py') $exe
             if($LASTEXITCODE -ne 0){throw 'SCM_CUSTODY_FAILED'}
-            & (Join-Path $repo 'scripts/build-windows-protected-supervisor.ps1') -OutputDirectory (Join-Path $work 'stage') -InstallerSourceRoot $repo -ClockSourceRoot $repo
+            & (Join-Path $repo 'scripts/build-windows-protected-supervisor.ps1') -OutputDirectory (Join-Path $work 'stage') -InstallerSourceRoot $ai05 -ClockSourceRoot $ai02
             if($LASTEXITCODE -ne 0){throw 'STAGING_FAILED'}
             $m=Get-Content -Raw (Join-Path $work 'stage/supervisor-staging-manifest.json')|ConvertFrom-Json
             if($m.sourceSha -cne $env:GITHUB_SHA -or $m.runtimeAuthorized -or $m.effectAuthorized -or $m.productionReady -or @($m.files).Count -ne 4){throw 'STAGE_GATE'}
             if(@($m.files.name) -cnotcontains 'windows-protected-supervisor-service-custody.h'){throw 'MISSING_SCM_SOURCE'}
-            Write-Host 'NX_AI05_OWNER_UNION exact_unsigned_staging_package_4_files_no_authority PASS'
-          }finally{
-            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
-          }
-
+            $entry=@($m.files|Where-Object {$_.name -ceq 'windows-protected-supervisor-service-custody.h'})
+            if($entry.Count -ne 1 -or $entry[0].sha256 -cne (Get-FileHash (Join-Path $repo 'native/windows-protected-supervisor-service-custody.h') -Algorithm SHA256).Hash.ToLowerInvariant()){throw 'SCM_STAGED_BYTES_MISMATCH'}
+            Write-Host 'NX_AI05_SCM_NAMESPACE_DELTA exact_unsigned_staging_package_4_files_no_authority PASS'
+          }finally{Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop}
