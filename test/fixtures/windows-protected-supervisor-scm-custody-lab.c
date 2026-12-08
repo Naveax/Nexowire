@@ -129,6 +129,58 @@ done:
   if(files){for(DWORD n=0;n<16;n++)nx_v6_close_file(&files[n]);HeapFree(GetProcessHeap(),0,files);}
   nx_scm_inventory_close(&inv);return ok;
 }
+static BOOL lab_process_view(NX_SCM_IDENTITY *identity,const wchar_t *root,const wchar_t *parent,
+    NX_SCM_FILE_PIN *pins){
+  NX_SCM_INVENTORY inv={0};NX_INSTALLER_RELEASE_CUSTODY artifacts={0};
+  NX_HELD_FILE *files=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,16*sizeof(NX_HELD_FILE));
+  NX_HELD_FILE *refs[13]={0};NX_WORKER_LAUNCH owner={0};
+  NX_INSTALLER_OBSERVER_HOLD hold={0};NX_OBSERVER_PROCESS_LEDGER view={0};
+  wchar_t file[PATH_CAP];BYTE digest[32];BOOL ok=FALSE;HANDLE remote=NULL,job=NULL;PROCESS_INFORMATION pi={0};STARTUPINFOEXW si={0};SIZE_T bytes=0;BOOL attrs=FALSE;
+  LPPROC_THREAD_ATTRIBUTE_LIST list=NULL;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
+  if(!files||!nx_scm_inventory_hold(&inv,root,pins,2))goto done;
+  for(DWORD n=0;n<16;n++){
+    char raw[32];int len=sprintf_s(raw,sizeof(raw),"observer-fixture-%lu",(unsigned long)n);
+    if(len<=0||swprintf_s(file,PATH_CAP,L"%ls\\obs%02lu.bin",parent,(unsigned long)n)<0||
+       !nx_installer_sha256((const BYTE*)raw,(DWORD)len,digest)||!nx_v6_hold_file(file,digest,&files[n]))goto done;
+    if(n<13)refs[n]=&files[n];
+  }
+  if(!nx_installer_release_attach(&artifacts,refs))goto done;
+  NX_INSTALLER_ORIGINAL_INTENT intent={0};NX_ORDINARY_BINDING binding={0};
+  intent.action=2;strcpy_s(intent.attempt_id,sizeof(intent.attempt_id),"12345678-1234-1234-1234-123456789abc");
+  memset(intent.nonce,1,32);memset(intent.registration,2,32);memset(intent.file_identity,3,32);
+  memset(intent.ledger_evidence,4,32);memset(intent.policy,5,32);memset(binding.scope,6,32);
+  memcpy(binding.operation_nonce,intent.nonce,32);
+  if(!nx_installer_release_digest(&artifacts,intent.release_set)||!nx_installer_intent_digest(&intent,binding.intent)||
+     !nx_worker_attach_installer(&owner,&artifacts,&intent,&binding)||
+     !nx_installer_observer_hold_begin_files(&hold,&owner,&files[13],identity,&inv,&files[14],&files[15],2500))goto done;
+  /* Disposable suspended child only: no observer or worker code runs.
+   * Exact atomic job assignment, retained process handle and real remote table. */
+  job=CreateJobObjectW(NULL,NULL);if(!job)goto done;
+  limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))goto done;
+  InitializeProcThreadAttributeList(NULL,1,0,&bytes);if(!bytes)goto done;
+  list=HeapAlloc(GetProcessHeap(),0,bytes);if(!list||!InitializeProcThreadAttributeList(list,1,0,&bytes))goto done;
+  attrs=TRUE;
+  if(!UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&job,sizeof(job),NULL,NULL))goto done;
+  si.StartupInfo.cb=sizeof(si);si.lpAttributeList=list;
+  if(!CreateProcessW(identity->image,NULL,NULL,NULL,FALSE,CREATE_SUSPENDED|CREATE_NO_WINDOW|
+     EXTENDED_STARTUPINFO_PRESENT,NULL,NULL,&si.StartupInfo,&pi))goto done;
+  if(!nx_observer_process_ledger_open_files(&view,&hold,pi.hProcess,job,identity->image,&remote)||
+     !remote||!nx_observer_process_ledger_live_files(&view))goto done;
+  if(!TerminateProcess(pi.hProcess,1)||WaitForSingleObject(pi.hProcess,1000)!=WAIT_OBJECT_0||
+     nx_observer_process_ledger_live_files(&view)||!view.failed||!hold.failed||!owner.unknown)goto done;
+  if(!nx_v6_recheck_file(&files[13]))goto done;
+  ok=TRUE;
+done:
+  if(pi.hProcess){TerminateProcess(pi.hProcess,1);WaitForSingleObject(pi.hProcess,1000);CloseHandle(pi.hProcess);}
+  if(pi.hThread)CloseHandle(pi.hThread);
+  nx_observer_process_ledger_close(&view);
+  if(job)CloseHandle(job);
+  if(attrs)DeleteProcThreadAttributeList(list);
+  if(list)HeapFree(GetProcessHeap(),0,list);
+  if(files){for(DWORD n=0;n<16;n++)nx_v6_close_file(&files[n]);HeapFree(GetProcessHeap(),0,files);}
+  nx_scm_inventory_close(&inv);return ok;
+}
 static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   (void)argc;(void)argv;
   deadline=GetTickCount64()+60000;
@@ -154,6 +206,14 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   if(swprintf_s(marker,PATH_CAP,L"%ls\\observer-only",parent)<0)goto done;
   wchar_t fd_marker[PATH_CAP];
   if(swprintf_s(fd_marker,PATH_CAP,L"%ls\\ledger-view-only",parent)<0)goto done;
+  wchar_t process_marker[PATH_CAP];
+  if(swprintf_s(process_marker,PATH_CAP,L"%ls\\process-view-only",parent)<0)goto done;
+  if(GetFileAttributesW(process_marker)!=INVALID_FILE_ATTRIBUTES){
+    out="OBSERVER_PROCESS_VIEW_DENIED";
+    if(!lab_process_view(&identity,root,parent,pins))goto done;
+    out="NX_SCM_CUSTODY remote_process_object_ledger_and_exit_denial PASS";
+    goto done;
+  }
   if(GetFileAttributesW(fd_marker)!=INVALID_FILE_ATTRIBUTES){
     out="LEDGER_CRT_VIEW_DENIED";
     if(!lab_ledger_view(&identity,root,parent,pins))goto done;

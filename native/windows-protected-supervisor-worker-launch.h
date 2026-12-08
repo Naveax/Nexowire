@@ -389,6 +389,135 @@ static void nx_installer_ledger_view_close(NX_INSTALLER_LEDGER_VIEW *v){
   if(v->guard)CloseHandle(v->guard);
   v->guard=NULL;v->view=NULL;v->attached=FALSE;
 }
+/* Process-scoped custody for the existing pre-start observer owner.
+ * No launch, transport or peer authentication here. The actual protected
+ * host must own the original process/job from its signed startup, serialize
+ * observation and authenticate the enrolled peer before dispatch. A remote
+ * HANDLE is a locator in that process only, NEVER a host HANDLE or FD. */
+typedef struct NX_OBSERVER_PROCESS_LEDGER {
+  NX_INSTALLER_OBSERVER_HOLD *hold;
+  NX_SCM_RUNTIME_OWNER *runtime;
+  HANDLE process,job,guard,remote;
+  DWORD pid,thread;
+  ULONGLONG creation;
+  wchar_t image[PATH_CAP];
+  BOOL attached,failed,finished;
+} NX_OBSERVER_PROCESS_LEDGER;
+static BOOL nx_observer_process_fail(NX_OBSERVER_PROCESS_LEDGER *v){
+  if(v){v->failed=TRUE;nx_installer_observer_fail(v->hold);}
+  return FALSE;
+}
+/* Supporting process identity only; mapped executable and authenticated
+ * session provenance are not established by QueryFullProcessImageName. */
+static BOOL nx_observer_process_identity_live(NX_OBSERVER_PROCESS_LEDGER *v){
+  if(!v||!v->process||!v->job||v->pid==GetCurrentProcessId()||
+     v->thread!=GetCurrentThreadId()||!nx_noninheritable(v->process)||
+     !nx_noninheritable(v->job)||GetProcessId(v->process)!=v->pid||
+     WaitForSingleObject(v->process,0)!=WAIT_TIMEOUT)return FALSE;
+  wchar_t path[PATH_CAP];DWORD n=PATH_CAP,session=~0U;
+  FILETIME c={0},e={0},k={0},u={0};BOOL inside=FALSE;
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
+  if(!QueryFullProcessImageNameW(v->process,0,path,&n)||_wcsicmp(path,v->image)||
+     !GetProcessTimes(v->process,&c,&e,&k,&u)||
+     (((ULONGLONG)c.dwHighDateTime<<32)|c.dwLowDateTime)!=v->creation||
+     !ProcessIdToSessionId(v->pid,&session)||session!=0||
+     !IsProcessInJob(v->process,v->job,&inside)||!inside||
+     !QueryInformationJobObject(v->job,JobObjectExtendedLimitInformation,&limits,sizeof(limits),NULL))return FALSE;
+  DWORD flags=limits.BasicLimitInformation.LimitFlags;
+  if(!(flags&JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)||(flags&(JOB_OBJECT_LIMIT_BREAKAWAY_OK|JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)))return FALSE;
+  HANDLE token=NULL;union { ULONGLONG align; BYTE bytes[512]; } user={0};
+  DWORD got=0;BOOL ok=OpenProcessToken(v->process,TOKEN_QUERY,&token)&&
+    GetTokenInformation(token,TokenUser,user.bytes,(DWORD)sizeof(user.bytes),&got)&&
+    IsWellKnownSid(((TOKEN_USER*)user.bytes)->User.Sid,WinLocalSystemSid)&&
+    GetTokenInformation(token,TokenSessionId,&session,sizeof(session),&got)&&session==0;
+  if(token)CloseHandle(token);return ok;
+}
+static BOOL nx_observer_process_ledger_live_files(NX_OBSERVER_PROCESS_LEDGER *v){
+  NX_INSTALLER_OBSERVER_HOLD *h=v?v->hold:NULL;
+  if(!v||!v->attached||v->failed||v->finished||!h||!h->attached||h->failed||h->finished||
+     !h->owner||!h->owner->observer_active||!h->ledger||h->ledger->file!=h->ledger_handle||
+     GetTickCount64()>=h->until||!active()||!nx_observer_process_identity_live(v)||
+     !nx_v6_recheck_file(h->ledger)||memcmp(h->ledger->sha256,h->baseline.ledger_sha,32)||
+     !nx_installer_same_kernel_file(v->guard,h->ledger_handle))return nx_observer_process_fail(v);
+  HANDLE back=NULL;FILE_ID_INFO id={0};
+  /* Duplicate BACK from the retained process object and compare the kernel
+   * file object; do not interpret the target numeric value in this process. */
+  BOOL ok=DuplicateHandle(v->process,v->remote,GetCurrentProcess(),&back,0,FALSE,DUPLICATE_SAME_ACCESS)&&
+    nx_noninheritable(back)&&nx_installer_same_kernel_file(v->guard,back)&&
+    GetFileInformationByHandleEx(back,FileIdInfo,&id,sizeof(id))&&nx_r6_archive_same_id(&id,&h->ledger_id)&&
+    nx_supervisor_protected_file_acl(back);
+  if(back)CloseHandle(back);
+  return ok&&nx_observer_process_identity_live(v)&&GetTickCount64()<h->until?TRUE:nx_observer_process_fail(v);
+}
+static void nx_observer_process_ledger_close(NX_OBSERVER_PROCESS_LEDGER *v){
+  if(!v)return;
+  if(!v->finished)nx_observer_process_fail(v);
+  /* Never DUPLICATE_CLOSE_SOURCE a stale remote slot. Receiver owns it;
+   * protected host retains its original process/job through cleanup. */
+  if(v->guard)CloseHandle(v->guard);
+  if(v->process)CloseHandle(v->process);
+  if(v->job)CloseHandle(v->job);
+  v->guard=NULL;v->process=NULL;v->job=NULL;v->remote=NULL;v->attached=FALSE;
+}
+static BOOL nx_observer_process_ledger_open_files(NX_OBSERVER_PROCESS_LEDGER *v,
+    NX_INSTALLER_OBSERVER_HOLD *h,HANDLE process,HANDLE job,const wchar_t *image,HANDLE *out){
+  if(out)*out=NULL;
+  if(!v||!h||!out||v->attached||v->failed||v->finished||!h->attached||h->failed||
+     h->finished||h->next_stage||GetTickCount64()>=h->until||!process||!job||
+     !nx_noninheritable(process)||!nx_noninheritable(job)||!plain_path(image))return nx_observer_process_fail(v);
+  v->hold=h;v->thread=GetCurrentThreadId();HANDLE self=GetCurrentProcess();
+  FILETIME c={0},e={0},k={0},u={0};
+  if(wcscpy_s(v->image,PATH_CAP,image)||
+     !DuplicateHandle(self,process,self,&v->process,0,FALSE,DUPLICATE_SAME_ACCESS)||
+     !DuplicateHandle(self,job,self,&v->job,0,FALSE,DUPLICATE_SAME_ACCESS)||
+     !GetProcessTimes(v->process,&c,&e,&k,&u))goto fail;
+  v->pid=GetProcessId(v->process);v->creation=((ULONGLONG)c.dwHighDateTime<<32)|c.dwLowDateTime;
+  if(!nx_observer_process_identity_live(v)||!nx_v6_recheck_file(h->ledger)||
+     !DuplicateHandle(self,h->ledger_handle,self,&v->guard,0,FALSE,DUPLICATE_SAME_ACCESS)||
+     !DuplicateHandle(self,h->ledger_handle,v->process,&v->remote,GENERIC_READ,FALSE,0))goto fail;
+  v->attached=TRUE;
+  if(!nx_observer_process_ledger_live_files(v))goto fail;
+  *out=v->remote;return TRUE;
+fail:
+  nx_observer_process_ledger_close(v);return FALSE;
+}
+/* Signed owner prerequisite; actual startup and authenticated peer/session
+ * composition remain mandatory. No new session or wire is created. */
+static BOOL nx_observer_process_runtime_live(NX_OBSERVER_PROCESS_LEDGER *v){
+  if(!v||!v->runtime||!nx_installer_observer_runtime_live(v->hold)||
+     v->hold->runtime_owner!=v->runtime)return FALSE;
+  NX_SCM_RUNTIME_OWNER *o=v->runtime;
+  if(o->python_index>=o->inventory->count)return FALSE;
+  NX_HELD_FILE *f=&o->inventory->files[o->python_index];wchar_t path[PATH_CAP+4];
+  return f->file==o->python_handle&&nx_r6_archive_same_id(&f->id,&o->python_id)&&
+    !memcmp(f->sha256,o->python_sha,32)&&nx_v6_recheck_file(f)&&
+    nx_scm_held_path(f->file,path,(DWORD)(sizeof(path)/sizeof(path[0])))&&!_wcsicmp(path+4,v->image);
+}
+static BOOL nx_observer_process_ledger_open(NX_OBSERVER_PROCESS_LEDGER *v,
+    NX_INSTALLER_OBSERVER_HOLD *h,HANDLE process,HANDLE job,HANDLE *out){
+  if(out)*out=NULL;
+  if(!v||!h||!out||!nx_installer_observer_runtime_live(h))return nx_observer_process_fail(v);
+  NX_SCM_RUNTIME_OWNER *o=h->runtime_owner;wchar_t path[PATH_CAP+4];
+  if(o->python_index>=o->inventory->count||
+     !nx_scm_held_path(o->python_handle,path,(DWORD)(sizeof(path)/sizeof(path[0]))))return nx_observer_process_fail(v);
+  HANDLE remote=NULL;
+  if(!nx_observer_process_ledger_open_files(v,h,process,job,path+4,&remote))return FALSE;
+  v->runtime=o;
+  if(!nx_observer_process_runtime_live(v)||GetTickCount64()>=h->until){
+    nx_observer_process_ledger_close(v);return FALSE;
+  }
+  *out=remote;return TRUE;
+}
+static BOOL nx_observer_process_ledger_live(NX_OBSERVER_PROCESS_LEDGER *v){
+  if(!nx_observer_process_runtime_live(v)||!nx_observer_process_ledger_live_files(v)||
+     !nx_observer_process_runtime_live(v)||GetTickCount64()>=v->hold->until)return nx_observer_process_fail(v);
+  return TRUE;
+}
+static BOOL nx_observer_process_ledger_finish(NX_OBSERVER_PROCESS_LEDGER *v){
+  if(!nx_observer_process_ledger_live(v)||!nx_installer_observer_hold_finish(v->hold)||
+     !nx_observer_process_identity_live(v)||GetTickCount64()>=v->hold->until)return nx_observer_process_fail(v);
+  v->finished=TRUE;return TRUE;
+}
 /* Only a fresh installer owner may attach rollback custody. Forward
  * archive and current ledger are held independently and cannot alias any
  * release artifact. This does not prove consent, signature or permanence. */

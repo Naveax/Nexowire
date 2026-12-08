@@ -1,7 +1,7 @@
 name: AI01 R9 exact owner phase union and terminal settlement
 on:
   push:
-    branches: ['agent/nx-01-r9-final-product-composition-20261206', 'agent/nx-01-r9-scm-runtime-custody-20261207']
+    branches: ['agent/nx-01-r9-final-product-composition-20261206']
     paths:
       - 'native/windows-protected-supervisor-worker-launch.h'
       - 'test/fixtures/windows-protected-supervisor-host-relay-lab.c'
