@@ -12,6 +12,19 @@ def git(*args):return subprocess.check_output(['git','-C',str(consumer),*args],t
 assert git('rev-parse','HEAD')=='e0f2384da3a9345cec02105d1259efa8e1cdba39'
 assert git('status','--porcelain','--untracked-files=no')==''
 for path,pin in [('src/security/recovery-provider-runtime-admission.ts','9e7c69f8476b6e13c5f8df37e580570a2c54e0a7'),('src/security/recovery-r5-runtime-composition.ts','a07736aa7baede5e928213bd3a038ce08f8536d5'),('src/security/installer-observer-correspondence.ts','8f8d761eb663d6c1255cb568ceedcf28b83d1387')]:assert git('hash-object',path)==pin,path
+def read_delta_pins(folder,blob,count):
+    # Strict two-field parsing, verify manifest object and every source.
+    manifest=folder/'DELTA-SHA256.txt'
+    assert subprocess.check_output(['git','-C',str(root),'hash-object',str(manifest)],text=True).strip()==blob
+    seen=set();out=[]
+    for line in manifest.read_bytes().splitlines():
+        m=re.fullmatch(rb'([0-9a-f]{64})\s+([a-z0-9_.-]+\.(?:py|mjs))',line.strip())
+        assert m,repr(line)
+        digest,name=(x.decode('ascii') for x in m.groups())
+        assert name not in seen,name
+        seen.add(name);out.append((digest,name))
+    assert len(out)==count
+    return out
 with tempfile.TemporaryDirectory(prefix='nx-deadline-exact-') as d:
     work=pathlib.Path(d);base=work/'r9';base.mkdir();overlay=work/'wire';overlay.mkdir();latest=work/'deadline';latest.mkdir()
     subprocess.run([sys.executable,str(owner/'test/ai01/r9-rollback-exact-provider.py'),str(consumer),str(base)],check=True)
@@ -31,12 +44,12 @@ with tempfile.TemporaryDirectory(prefix='nx-deadline-exact-') as d:
     existing=list(base.glob('*.py'))
     for f in existing:assert f.name in pins and sha(f)==pins[f.name],f.name
     print(f'NX_BASE_R9_EXTRACTED_PYTHON_ZIP_MATCH {len(existing)}/{len(existing)} PASS',flush=True)
-    for digest,name in (wire/'DELTA-SHA256.txt').read_text().splitlines():
+    for digest,name in read_delta_pins(wire,'2fb63e6c7ab1631dcc79694528fc39af307eccb1',7):
         assert sha(wire/name)==digest,name;shutil.copyfile(wire/name,overlay/name)
     previous=fixtures/'ai03-observer-exact/test_installer_correspondence_observer.py'
     assert sha(previous)=='9c15f85ce885e4d70769ff6406c952ef17529f81312faf1c9882cc0d62a79586'
     shutil.copyfile(previous,overlay/previous.name)
-    for digest,name in (delta/'DELTA-SHA256.txt').read_text().splitlines():
+    for digest,name in read_delta_pins(delta,'0e537356bd56e7485c182387c87c29e56b2ea1e8',6):
         assert sha(delta/name)==digest,name;shutil.copyfile(delta/name,latest/name)
     # Node carrier is unchanged from prior archive, verify against new archive pin.
     node=overlay/'test-observer-writer-client.mjs'
