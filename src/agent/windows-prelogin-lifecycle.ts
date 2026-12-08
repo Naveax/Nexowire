@@ -215,7 +215,7 @@ const TASK_READBACK_STAGES=new Set([
   'SHELL_ENTER','CIM_PRELOGIN_BEGIN','CIM_PRELOGIN_END','CIM_HUB_BEGIN','CIM_HUB_END',
   'CIM_OWNER_BEGIN','CIM_OWNER_END','CIM_OWNED_BEGIN','CIM_OWNED_END',
   'COM_CREATE_BEGIN','COM_CREATE_END','COM_CONNECT_BEGIN','COM_CONNECT_END',
-  'COM_PROGID_BEGIN','COM_PROGID_END','COM_ACTIVATOR_BEGIN','COM_ACTIVATOR_END','JSON_BEGIN','JSON_END',
+  'COM_PROGID_BEGIN','COM_PROGID_END','COM_ACTIVATOR_BEGIN','COM_ACTIVATOR_END','UTILITY_IMPORT_BEGIN','UTILITY_IMPORT_END','JSON_BEGIN','JSON_END',
   'COM_FOLDER_BEGIN','COM_FOLDER_END','COM_LOOKUP_BEGIN','COM_LOOKUP_END',
   'COM_DEFINITION_BEGIN','COM_DEFINITION_END','COM_XML_BEGIN','COM_XML_END',
   'COM_HISTORY_BEGIN','COM_HISTORY_END','SHELL_DONE',
@@ -680,8 +680,15 @@ export function reviewSystemAgentV6TaskDefinition(stageMarker:string,expectedSha
     "  $last=Read-PreloginComRegistration",
     "  $after=Read-PreloginComObservation $last",
     "  $final=Read-PreloginRegistrationReceipt $last",
+    // The measured cold delay moved from New-Object to ConvertTo-Json:
+    // both belong to Microsoft.PowerShell.Utility. Import that existing
+    // trusted OS module by its fixed system path, not module discovery.
+    // Keep the same standard serializer and exact readback fields.
+    taskStage('UTILITY_IMPORT_BEGIN'),
+    "  Import-Module -Name "+ps(SYSTEM32+'\\WindowsPowerShell\\v1.0\\Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1')+" -ErrorAction Stop",
+    taskStage('UTILITY_IMPORT_END'),
     taskStage('JSON_BEGIN'),
-    "  [pscustomobject]@{before=$before;after=$after;initial=$initial;final=$final}|ConvertTo-Json -Depth 4 -Compress",
+    "  [pscustomobject]@{before=$before;after=$after;initial=$initial;final=$final}|Microsoft.PowerShell.Utility\\ConvertTo-Json -Depth 4 -Compress",
     taskStage('JSON_END'),
     "}catch{",
     "  $why=[string]$_.Exception.Message",
