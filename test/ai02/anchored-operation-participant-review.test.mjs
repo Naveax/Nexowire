@@ -96,9 +96,9 @@ async function anchor(a){
  finally{await admin.query('ALTER TABLE core_dispatch.authorities ENABLE TRIGGER lifecycle_anchor_guard');}
 }
 const req=d=>({requestId:uid(),fingerprint:sha(uid()),capability:'LAB.operation',scope:{ownerId:d.r.grantOwnerId,deviceId:d.r.deviceId,deviceEpoch:d.r.deviceEpoch,sessionEpoch:d.r.sessionEpoch,ownerEpoch:4,expectedGeneration:7,requiredPrivilege:'CORE'}});
-async function locked(a,d,work,extra=async()=>{}){
+async function locked(a,d,work,extra=async()=>{},coreRole=false){
  const db=await admin.connect(),other=await admin.connect();
- try{await db.query('BEGIN');await db.query('SELECT authority_id FROM core_dispatch.authorities WHERE authority_id=$1 FOR UPDATE',[a.authorityId]);await db.query('SELECT device_id FROM core_dispatch.grants WHERE authority_id=$1 AND device_id=$2 FOR UPDATE',[a.authorityId,d.r.deviceId]);await extra(db);await assert.rejects(other.query('SELECT authority_id FROM core_dispatch.authorities WHERE authority_id=$1 FOR UPDATE NOWAIT',[a.authorityId]),e=>e.code==='55P03');await work(db,other);await db.query('ROLLBACK');}
+ try{await db.query('BEGIN');if(coreRole)await db.query('SET LOCAL ROLE nx_fixture_core_review');await db.query('SELECT authority_id FROM core_dispatch.authorities WHERE authority_id=$1 FOR UPDATE',[a.authorityId]);await db.query('SELECT device_id FROM core_dispatch.grants WHERE authority_id=$1 AND device_id=$2 FOR UPDATE',[a.authorityId,d.r.deviceId]);await extra(db);await assert.rejects(other.query('SELECT authority_id FROM core_dispatch.authorities WHERE authority_id=$1 FOR UPDATE NOWAIT',[a.authorityId]),e=>e.code==='55P03');await work(db,other);await db.query('ROLLBACK');}
  finally{try{await db.query('ROLLBACK');}finally{db.release();other.release();}}
 }
 const rawRow=async(sql,params)=>(await admin.query(sql,params)).rows;
@@ -136,8 +136,19 @@ test('CORE actual original PG claim review and signed witness, no permit/claim m
  const a=authority(),d=device(a,'target');await seedAuthority(a,[d]);
  const request=req(d),beginNonce=sha(uid()),dispatchId=uid(),commitNonce=sha(uid()),now=Date.now();
  await admin.query("INSERT INTO core_dispatch.claims(request_id,authority_id,device_id,dispatch_id,broker_id,request,sequence,reserved_at_ms,reserve_expires_ms,begin_nonce,state) VALUES($1,$2,$3,$4,$5,$6::jsonb,1,$7,$8,$9,'RESERVED')",[request.requestId,a.authorityId,d.r.deviceId,dispatchId,d.brokerId,JSON.stringify(request),now,now+120000,beginNonce]);
+ // Existing operator schema and independent completion reader: test-only
+ // provisioned proof writer and restricted caller. No new codec or ledger.
+ await admin.query(sql('core-broker-native-completion.sql'));
+ const observer=key(),committed=req(d),missing=req(d),committedId=uid(),missingId=uid(),committedBegin=sha(uid()),missingBegin=sha(uid()),committedNonce=sha(uid()),missingNonce=sha(uid());
+ for(const [op,id,bn,cn,seq] of [[committed,committedId,committedBegin,committedNonce,2],[missing,missingId,missingBegin,missingNonce,3]])
+  await admin.query("INSERT INTO core_dispatch.claims(request_id,authority_id,device_id,dispatch_id,broker_id,request,sequence,reserved_at_ms,reserve_expires_ms,begin_nonce,commit_nonce,commit_expires_ms,state) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,'COMMITTED')",[op.requestId,a.authorityId,d.r.deviceId,id,d.brokerId,JSON.stringify(op),seq,now,now+120000,bn,cn,now+120000]);
+ await admin.query('INSERT INTO core_dispatch.native_completion_policy(authority_id,signer_spki_sha256) VALUES($1,$2)',[a.authorityId,observer.pin.spkiSha256]);
+ const proof={version:1,kind:'core_native_effect_completion_v1',authorityId:a.authorityId,dispatchId:committedId,brokerId:d.brokerId,commitNonce:committedNonce,request:committed,outcome:'TERMINAL_DRAINED',evidenceKind:'NATIVE_OPERATION_TERMINAL',evidenceSha256:sha('LAB independent terminal evidence'),completedAtMs:Date.now()};
+ const proofBytes=Buffer.from(JSON.stringify(proof));
+ await admin.query('INSERT INTO core_dispatch.native_effect_completions(request_id,authority_id,dispatch_id,commit_nonce,payload,signature) VALUES($1,$2,$3,$4,$5,$6)',[committed.requestId,a.authorityId,committedId,committedNonce,proofBytes.toString('base64url'),sign(null,proofBytes,observer.privateKey).toString('base64url')]);
+ await admin.query('CREATE ROLE nx_fixture_core_review NOLOGIN; GRANT USAGE ON SCHEMA core_dispatch TO nx_fixture_core_review; GRANT SELECT ON core_dispatch.authorities,core_dispatch.grants,core_dispatch.claims,core_dispatch.native_completion_policy,core_dispatch.native_effect_completions TO nx_fixture_core_review; GRANT UPDATE(max_seen_ms) ON core_dispatch.authorities TO nx_fixture_core_review; GRANT UPDATE(state) ON core_dispatch.grants,core_dispatch.claims TO nx_fixture_core_review');
  await anchor(a);
- const core=new PostgresBrokerDispatchAuthority({authorityId:a.authorityId,pool:{connect:noCall},privateKeyPem:key().privateKey.export({type:'pkcs8',format:'pem'}).toString(),verifyProvenance:noCall,readProtectedBroker:noCall,verifyOwnerRevocation:noCall,verifyNativeDrain:noCall,recoveryWitness:d.witness});
+ const core=new PostgresBrokerDispatchAuthority({authorityId:a.authorityId,pool:{connect:noCall},privateKeyPem:key().privateKey.export({type:'pkcs8',format:'pem'}).toString(),verifyProvenance:noCall,readProtectedBroker:noCall,verifyOwnerRevocation:noCall,verifyNativeDrain:noCall,recoveryWitness:d.witness,requireNativeCompletion:true,nativeCompletion:{observerPublicKeyPem:observer.pin.publicKeyPem,evidenceByCapability:{'LAB.operation':'NATIVE_OPERATION_TERMINAL'},clock:d.provider.runtimeClock()}});
  const input={participant:d.participant('CORE_WRITER'),head:a.head,phase:'COMMIT',request,brokerId:d.brokerId,beginNonce,dispatchId,commitNonce};
  const query='SELECT row_to_json(c)::text AS raw FROM core_dispatch.claims c WHERE request_id=$1',original=await rawRow(query,[request.requestId]);
  await locked(a,d,async(db,other)=>{
@@ -145,12 +156,15 @@ test('CORE actual original PG claim review and signed witness, no permit/claim m
   flags(await core.reviewAnchoredCoreOperationLocked(db,d.provider,{...input,phase:'RELEASE',commitNonce:undefined}));
   const fresh={...input,phase:'BEGIN',request:req(d),beginNonce:sha(uid()),dispatchId:undefined,commitNonce:undefined};
   flags(await core.reviewAnchoredCoreOperationLocked(db,d.provider,fresh));
-  await assert.rejects(core.reviewAnchoredCoreOperationLocked(db,d.provider,{...input,beginNonce:sha('wrong')}),/DISPATCH_ANCHORED_OPERATION_REVIEW_DENIED/);
+  flags(await core.reviewAnchoredCoreOperationLocked(db,d.provider,{...input,phase:'RELEASE',request:committed,dispatchId:committedId,beginNonce:committedBegin,commitNonce:committedNonce}));
+  await assert.rejects(core.reviewAnchoredCoreOperationLocked(db,d.provider,{...input,phase:'RELEASE',request:missing,dispatchId:missingId,beginNonce:missingBegin,commitNonce:missingNonce}),{code:'DISPATCH_ANCHORED_OPERATION_REVIEW_DENIED'});
+  await assert.rejects(core.reviewAnchoredCoreOperationLocked(db,d.provider,{...input,phase:'RELEASE',request:committed,dispatchId:committedId,beginNonce:committedBegin,commitNonce:sha('foreign completion nonce')}),{code:'DISPATCH_ANCHORED_OPERATION_REVIEW_DENIED'});
+  await assert.rejects(core.reviewAnchoredCoreOperationLocked(db,d.provider,{...input,beginNonce:sha('wrong')}),{code:'DISPATCH_ANCHORED_OPERATION_REVIEW_DENIED'});
   await assert.rejects(core.reviewAnchoredCoreOperationLocked(db,d.provider,{...input,participant:d.participant('HELPER_RUNTIME')}),/OPERATION_PARTICIPANT_REVIEW_DENIED/);
-  await assert.rejects(core.reviewAnchoredCoreOperationLocked(db,d.provider,{...input,request:{...request,fingerprint:sha('foreign')}}),/DISPATCH_ANCHORED_OPERATION_REVIEW_DENIED/);
+  await assert.rejects(core.reviewAnchoredCoreOperationLocked(db,d.provider,{...input,request:{...request,fingerprint:sha('foreign')}}),{code:'DISPATCH_ANCHORED_OPERATION_REVIEW_DENIED'});
   await assert.rejects(other.query('SELECT request_id FROM core_dispatch.claims WHERE request_id=$1 FOR UPDATE NOWAIT',[request.requestId]),e=>e.code==='55P03');
   const s=snapshots.get(a.authorityId);s.state='FROZEN';try{await assert.rejects(core.reviewAnchoredCoreOperationLocked(db,d.provider,input),/OPERATION_REVIEW_ANCHOR_DENIED/);}finally{s.state='COMMITTED';}
- },async db=>{await db.query('SELECT request_id FROM core_dispatch.claims WHERE request_id=$1 FOR UPDATE',[request.requestId]);});
+ },async db=>{for(const op of [request,committed,missing])await db.query('SELECT request_id FROM core_dispatch.claims WHERE request_id=$1 FOR UPDATE',[op.requestId]);},true);
  assert.deepEqual(await rawRow(query,[request.requestId]),original);
  await assert.rejects(core.reviewAnchoredCoreOperationLocked(admin,d.provider,input),/OPERATION_REVIEW_TRANSACTION_DENIED/);
  assert.equal(d.pipeBytes(),0);
