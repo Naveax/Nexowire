@@ -3,11 +3,9 @@ on:
   push:
     branches: [agent/nx-02-r9-rollback-status-20261206]
     paths:
-      - 'src/security/recovery-provider-runtime-admission.ts'
       - 'test/ai02/r9-rollback-provider-status.*'
       - 'test/ai02/r9-rollback-exact-overlay.py'
       - 'test/ai02/fixtures/ai03-r9-rollback-exact-overlay.txt'
-      - '.github/workflows/ai02-r9-rollback-provider-status.yml'
 permissions:
   contents: read
 jobs:

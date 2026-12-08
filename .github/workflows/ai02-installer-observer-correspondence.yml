@@ -3,10 +3,7 @@ on:
   push:
     branches: [agent/nx-02-r9-rollback-status-20261206]
     paths:
-      - 'src/security/installer-observer-correspondence.ts'
-      - 'src/security/recovery-r5-runtime-composition.ts'
       - 'test/ai02/installer-observer-correspondence.test.ts'
-      - '.github/workflows/ai02-installer-observer-correspondence.yml'
 permissions:
   contents: read
 jobs:

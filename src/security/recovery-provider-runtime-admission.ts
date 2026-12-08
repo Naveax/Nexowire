@@ -313,7 +313,7 @@ export class ProtectedRecoveryRuntimeAdmission {
     }
     if(c.installerObserver!==undefined){
       const x=c.installerObserver,d=c.durableOperations,eff=d?.ordinaryEffect,ap=x.approved,review=ap?.runtime,helper=ap?.helperPin;
-      if(!d||!eff||!this.#effect?.installerIntent||this.#effect.installerRollback||!review||!helper)deny('INSTALLER_OBSERVER_ENROLLMENT_DENIED');
+      if(!d||!eff||!this.#effect?.installerIntent||this.#effect.installerRollback||!review||!helper)throw Error('RECOVERY_RUNTIME_INSTALLER_OBSERVER_ENROLLMENT_DENIED');
       const observer=Object.freeze({...x.observer});publicKey(observer);
       const forbidden=[...pins,eff!.consentKey.spkiSha256,eff!.signerKey.spkiSha256,
         ...[c.directory,c.ack,d!.writer,d!.issuance,...writers.map(w=>c.participants[w])].flatMap(ep=>[ep.serverSpkiSha256,sha(new X509Certificate(ep.clientCertificatePem).publicKey.export({type:'spki',format:'der'}))])];
@@ -439,7 +439,7 @@ export class ProtectedRecoveryRuntimeAdmission {
     guard:Pick<HelperRollbackGuardConfig,'observerPublicKeyPem'|'approved'>,signal?:AbortSignal){
     assertOutsideLegacyObserver();signal?.throwIfAborted();
     const e=this.#installerObserver,f=this.#effect,i=f?.installerIntent;
-    if(!e||!i||f.installerRollback||this.#effectAttempted||guard.observerPublicKeyPem!==e.observer.publicKeyPem||
+    if(!e||!f||!i||f.installerRollback||this.#effectAttempted||guard.observerPublicKeyPem!==e.observer.publicKeyPem||
       !same(guard.approved,e.approved)||!same(input.binding,i.binding))return deny('INSTALLER_OBSERVER_ENROLLMENT_DENIED');
     const operation=Object.freeze({...input.operation,head:Object.freeze({...input.operation.head})});
     this.verifyEnrolledInstallerIntent(operation);

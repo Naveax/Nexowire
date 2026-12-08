@@ -1,0 +1,26 @@
+name: AI02 enrolled authenticated observer channel delta
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - 'test/ai02/installer-observer-authenticated-channel.test.mjs'
+      - '.github/workflows/ai02-installer-observer-authenticated-channel.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-observer-channel-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  channel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: node --import tsx --test test/ai02/installer-observer-authenticated-channel.test.mjs
