@@ -36,7 +36,7 @@ jobs:
           if((git -C $repo rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_MISMATCH'}
           $pins=@{
             'native/windows-protected-supervisor-service-custody.h'='99cfa0c44e957bbbe4ebb4cdb176f1e44c31bdf8'
-            'test/fixtures/windows-protected-supervisor-scm-custody-lab.c'='8af18f5af98dfb7f2f79d25677ac1925a45b9b12'
+            'test/fixtures/windows-protected-supervisor-scm-custody-lab.c'='77e7a360d3cd691900826fc93ea449a58b89e325'
             'test/ai01/protected-supervisor-scm-custody.py'='ebb09eefdaa259a99301aaaf95b016bd0ae7ce27'
             'native/windows-protected-supervisor-worker-launch.h'='dafcfdd4967f7b1cb232b80bebb9c3be5bca36e0'
             'native/windows-protected-supervisor-worker.c'='ffcbf9d3abe509c27dd61b7d42e2c8cf16249f9b'

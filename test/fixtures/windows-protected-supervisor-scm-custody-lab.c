@@ -5,6 +5,7 @@
 #undef wmain
 #include "windows-recovery-precise-clock-load-custody.h"
 #include "../../native/windows-protected-supervisor-worker-launch.h"
+typedef char nx_observer_five_stage_contract[(NX_OBSERVER_STAGE_COUNT==5&&NX_OBSERVER_AFTER_OUTER_SIGN==4)?1:-1];
 static wchar_t service_name[]=L"NexowireProtectedSupervisorLab";
 static SERVICE_STATUS_HANDLE status_handle;
 static SERVICE_STATUS service_status={0};
@@ -98,7 +99,6 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
      nx_installer_observer_hold_stage(&hold,NX_OBSERVER_BEFORE_MEASUREMENT,&local)||
      nx_ordinary_nonzero(local.ledger_sha))goto done;
   out="OBSERVER_FIVE_STAGE_CONTRACT_DENIED";
-  if(NX_OBSERVER_STAGE_COUNT!=5||NX_OBSERVER_AFTER_OUTER_SIGN!=4)goto done;
   NX_INSTALLER_OBSERVER_HOLD premature={0};
   premature.attached=TRUE;premature.until=GetTickCount64()+1000;
   premature.next_stage=NX_OBSERVER_AFTER_OUTER_SIGN;
