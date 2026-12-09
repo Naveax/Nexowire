@@ -1,4 +1,4 @@
-name: AI05 SCM namespace delta
+name: AI05 observer lifetime selective native union
 on:
   push:
     branches: ['agent/nx-05-native-installer-20261202']
@@ -26,7 +26,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Compile and exercise new process-scoped observer ledger custody only
+      - name: Compile selective observer lifetime and verify inert staging
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
@@ -36,9 +36,9 @@ jobs:
           if((git -C $repo rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_MISMATCH'}
           $pins=@{
             'native/windows-protected-supervisor-service-custody.h'='24bef42111a2b86b8964b7744ebd66f44f7b194b'
-            'test/fixtures/windows-protected-supervisor-scm-custody-lab.c'='24c7b68d748f58c87e7934de3051255084edbe60'
-            'test/ai01/protected-supervisor-scm-custody.py'='78ae9cd38e0e7979f039fb43f608a84fe78974b9'
-            'native/windows-protected-supervisor-worker-launch.h'='0adf47b7b767f2df40d16f19dbf8a404c28979bd'
+            'test/fixtures/windows-protected-supervisor-scm-custody-lab.c'='9ecf70a75d7f4a642b058214c880a11415848d58'
+            'test/ai01/protected-supervisor-scm-custody.py'='d69ce4a2a87c1094d57ed0094030ddbf0ab90cac'
+            'native/windows-protected-supervisor-worker-launch.h'='f19898823279b15d5b8fe0c871e26778d1fc2e1b'
             'native/windows-protected-supervisor-worker.c'='ffcbf9d3abe509c27dd61b7d42e2c8cf16249f9b'
             'native/windows-recovery-precise-clock-load-custody.h'='907dd155901d9edb63891714d17d1df8a410a8ab'
             'native/windows-native-installer.c'='198dec88934eb265f1827ae7d49c46b4e27f3e43'
@@ -59,7 +59,7 @@ jobs:
             [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
             & cmd.exe /d /c $batch
             if($LASTEXITCODE -ne 0){throw 'SCM_BUILD_FAILED'}
-            & python -u (Join-Path $repo 'test/ai01/protected-supervisor-scm-custody.py') $exe process-view-only
+            & python -u (Join-Path $repo 'test/ai01/protected-supervisor-scm-custody.py') $exe observer-lifetime-only
             if($LASTEXITCODE -ne 0){throw 'SCM_CUSTODY_FAILED'}
             & (Join-Path $repo 'scripts/build-windows-protected-supervisor.ps1') -OutputDirectory (Join-Path $work 'stage') -InstallerSourceRoot $ai05 -ClockSourceRoot $ai02
             if($LASTEXITCODE -ne 0){throw 'STAGING_FAILED'}

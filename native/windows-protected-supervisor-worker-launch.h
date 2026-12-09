@@ -18,7 +18,7 @@ typedef struct NX_WORKER_LAUNCH {
   wchar_t path[PATH_CAP];
   DWORD pid;
   ULONGLONG creation;
-  BOOL started,unknown,signature_verified,ready,slot_taken,observer_active;
+  BOOL started,unknown,signature_verified,ready,slot_taken,observer_active,observer_cleanup_pending;
   NX_ORDINARY_BINDING launch_binding;
   BYTE launch_registration[32],launch_descriptor[32];
   NX_SUPERVISOR_WRITER launch_role;
@@ -38,6 +38,7 @@ typedef struct NX_WORKER_LAUNCH {
 } NX_WORKER_LAUNCH;
 static void nx_worker_launch_close(NX_WORKER_LAUNCH *s){
   if(!s)return;
+  if(s->observer_cleanup_pending){s->unknown=TRUE;return;}
   if(s->job){TerminateJobObject(s->job,1);CloseHandle(s->job);s->job=NULL;}
   if(s->process){WaitForSingleObject(s->process,2000);CloseHandle(s->process);s->process=NULL;}
   nx_v6_close_channel(&s->input);nx_v6_close_channel(&s->output);nx_v6_close_channel(&s->errors);
@@ -235,7 +236,7 @@ static BOOL nx_installer_observer_fail(NX_INSTALLER_OBSERVER_HOLD *h){
 static BOOL nx_installer_observer_hold_begin_files(NX_INSTALLER_OBSERVER_HOLD *h,
     NX_WORKER_LAUNCH *s,NX_HELD_FILE *ledger,NX_SCM_IDENTITY *identity,NX_SCM_INVENTORY *inventory,
     NX_HELD_FILE *manifest,NX_HELD_FILE *signature,DWORD remaining_ms){
-  if(!h||h->attached||h->failed||h->finished||!s||s->observer_active||
+  if(!h||h->attached||h->failed||h->finished||!s||s->observer_active||s->observer_cleanup_pending||
      !ledger||!identity||!inventory||!manifest||!signature||!remaining_ms||remaining_ms>2500)
     return nx_installer_observer_fail(h);
   h->until=GetTickCount64()+remaining_ms;h->owner=s;h->identity=identity;h->inventory=inventory;
@@ -398,6 +399,8 @@ typedef struct NX_OBSERVER_PROCESS_LEDGER {
   NX_INSTALLER_OBSERVER_HOLD *hold;
   NX_SCM_RUNTIME_OWNER *runtime;
   HANDLE process,job,guard,remote;
+  HANDLE ancestors[NX_MAX_ANCESTORS];DWORD ancestor_count;
+  HANDLE *original_process,*original_job;
   DWORD pid,thread;
   ULONGLONG creation;
   wchar_t image[PATH_CAP];
@@ -449,21 +452,26 @@ static BOOL nx_observer_process_ledger_live_files(NX_OBSERVER_PROCESS_LEDGER *v)
   if(back)CloseHandle(back);
   return ok&&nx_observer_process_identity_live(v)&&GetTickCount64()<h->until?TRUE:nx_observer_process_fail(v);
 }
-static void nx_observer_process_ledger_close(NX_OBSERVER_PROCESS_LEDGER *v){
-  if(!v)return;
+/* Failure is sticky, not a release. After remote duplication, owner must
+ * retain this context and original hold until confirmed receiver exit.
+ * Never close a stale remote numeric slot. No timeout-as-drain. */
+static BOOL nx_observer_process_ledger_close(NX_OBSERVER_PROCESS_LEDGER *v){
+  if(!v)return FALSE;
   if(!v->finished)nx_observer_process_fail(v);
-  /* Never DUPLICATE_CLOSE_SOURCE a stale remote slot. Receiver owns it;
-   * protected host retains its original process/job through cleanup. */
+  if(v->remote&&(!v->process||WaitForSingleObject(v->process,0)!=WAIT_OBJECT_0))return FALSE;
   if(v->guard)CloseHandle(v->guard);
+  while(v->ancestor_count)CloseHandle(v->ancestors[--v->ancestor_count]);
   if(v->process)CloseHandle(v->process);
   if(v->job)CloseHandle(v->job);
-  v->guard=NULL;v->process=NULL;v->job=NULL;v->remote=NULL;v->attached=FALSE;
+  if(v->remote&&v->hold&&v->hold->owner)v->hold->owner->observer_cleanup_pending=FALSE;
+  v->guard=NULL;v->process=NULL;v->job=NULL;v->remote=NULL;v->attached=FALSE;v->hold=NULL;
+  return TRUE;
 }
 static BOOL nx_observer_process_ledger_open_files(NX_OBSERVER_PROCESS_LEDGER *v,
     NX_INSTALLER_OBSERVER_HOLD *h,HANDLE process,HANDLE job,const wchar_t *image,HANDLE *out){
   if(out)*out=NULL;
   if(!v||!h||!out||v->attached||v->failed||v->finished||!h->attached||h->failed||
-     h->finished||h->next_stage||GetTickCount64()>=h->until||!process||!job||
+     h->finished||h->next_stage||!h->owner||h->owner->observer_cleanup_pending||GetTickCount64()>=h->until||!process||!job||
      !nx_noninheritable(process)||!nx_noninheritable(job)||!plain_path(image))return nx_observer_process_fail(v);
   v->hold=h;v->thread=GetCurrentThreadId();HANDLE self=GetCurrentProcess();
   FILETIME c={0},e={0},k={0},u={0};
@@ -473,8 +481,14 @@ static BOOL nx_observer_process_ledger_open_files(NX_OBSERVER_PROCESS_LEDGER *v,
      !GetProcessTimes(v->process,&c,&e,&k,&u))goto fail;
   v->pid=GetProcessId(v->process);v->creation=((ULONGLONG)c.dwHighDateTime<<32)|c.dwLowDateTime;
   if(!nx_observer_process_identity_live(v)||!nx_v6_recheck_file(h->ledger)||
-     !DuplicateHandle(self,h->ledger_handle,self,&v->guard,0,FALSE,DUPLICATE_SAME_ACCESS)||
-     !DuplicateHandle(self,h->ledger_handle,v->process,&v->remote,GENERIC_READ,FALSE,0))goto fail;
+     !h->ledger->ancestor_count||h->ledger->ancestor_count>NX_MAX_ANCESTORS||
+     !DuplicateHandle(self,h->ledger_handle,self,&v->guard,0,FALSE,DUPLICATE_SAME_ACCESS))goto fail;
+  for(DWORD n=0;n<h->ledger->ancestor_count;n++){
+    if(!DuplicateHandle(self,h->ledger->ancestors[n],self,&v->ancestors[n],0,FALSE,DUPLICATE_SAME_ACCESS))goto fail;
+    v->ancestor_count++;
+  }
+  if(!DuplicateHandle(self,h->ledger_handle,v->process,&v->remote,GENERIC_READ,FALSE,0))goto fail;
+  h->owner->observer_cleanup_pending=TRUE;
   v->attached=TRUE;
   if(!nx_observer_process_ledger_live_files(v))goto fail;
   *out=v->remote;return TRUE;
@@ -485,7 +499,10 @@ fail:
  * composition remain mandatory. No new session or wire is created. */
 static BOOL nx_observer_process_runtime_live(NX_OBSERVER_PROCESS_LEDGER *v){
   if(!v||!v->runtime||!nx_installer_observer_runtime_live(v->hold)||
-     v->hold->runtime_owner!=v->runtime)return FALSE;
+     v->hold->runtime_owner!=v->runtime||!v->original_process||!v->original_job||
+     !*v->original_process||!*v->original_job||
+     !nx_installer_same_kernel_file(*v->original_process,v->process)||
+     !nx_installer_same_kernel_file(*v->original_job,v->job))return FALSE;
   NX_SCM_RUNTIME_OWNER *o=v->runtime;
   if(o->python_index>=o->inventory->count)return FALSE;
   NX_HELD_FILE *f=&o->inventory->files[o->python_index];wchar_t path[PATH_CAP+4];
@@ -494,15 +511,15 @@ static BOOL nx_observer_process_runtime_live(NX_OBSERVER_PROCESS_LEDGER *v){
     nx_scm_held_path(f->file,path,(DWORD)(sizeof(path)/sizeof(path[0])))&&!_wcsicmp(path+4,v->image);
 }
 static BOOL nx_observer_process_ledger_open(NX_OBSERVER_PROCESS_LEDGER *v,
-    NX_INSTALLER_OBSERVER_HOLD *h,HANDLE process,HANDLE job,HANDLE *out){
+    NX_INSTALLER_OBSERVER_HOLD *h,HANDLE *process,HANDLE *job,HANDLE *out){
   if(out)*out=NULL;
-  if(!v||!h||!out||!nx_installer_observer_runtime_live(h))return nx_observer_process_fail(v);
+  if(!v||!h||!out||!process||!job||!*process||!*job||!nx_installer_observer_runtime_live(h))return nx_observer_process_fail(v);
   NX_SCM_RUNTIME_OWNER *o=h->runtime_owner;wchar_t path[PATH_CAP+4];
   if(o->python_index>=o->inventory->count||
      !nx_scm_held_path(o->python_handle,path,(DWORD)(sizeof(path)/sizeof(path[0]))))return nx_observer_process_fail(v);
   HANDLE remote=NULL;
-  if(!nx_observer_process_ledger_open_files(v,h,process,job,path+4,&remote))return FALSE;
-  v->runtime=o;
+  if(!nx_observer_process_ledger_open_files(v,h,*process,*job,path+4,&remote))return FALSE;
+  v->original_process=process;v->original_job=job;v->runtime=o;
   if(!nx_observer_process_runtime_live(v)||GetTickCount64()>=h->until){
     nx_observer_process_ledger_close(v);return FALSE;
   }
@@ -513,10 +530,40 @@ static BOOL nx_observer_process_ledger_live(NX_OBSERVER_PROCESS_LEDGER *v){
      !nx_observer_process_runtime_live(v)||GetTickCount64()>=v->hold->until)return nx_observer_process_fail(v);
   return TRUE;
 }
-static BOOL nx_observer_process_ledger_finish(NX_OBSERVER_PROCESS_LEDGER *v){
-  if(!nx_observer_process_ledger_live(v)||!nx_installer_observer_hold_finish(v->hold)||
+/* Local process/hold finish, no authentication or signing assertion.
+ * Production must additionally pass the signed owner checks on both sides. */
+static BOOL nx_observer_process_ledger_finish_files(NX_OBSERVER_PROCESS_LEDGER *v){
+  if(!nx_observer_process_ledger_live_files(v)||!nx_installer_observer_hold_finish_files(v->hold)||
      !nx_observer_process_identity_live(v)||GetTickCount64()>=v->hold->until)return nx_observer_process_fail(v);
   v->finished=TRUE;return TRUE;
+}
+static BOOL nx_observer_process_ledger_finish(NX_OBSERVER_PROCESS_LEDGER *v){
+  if(!nx_observer_process_ledger_live(v)||!nx_observer_process_ledger_finish_files(v)||
+     !nx_observer_process_runtime_live(v)||GetTickCount64()>=v->hold->until){
+    if(v)v->finished=FALSE;
+    return nx_observer_process_fail(v);
+  }
+  return TRUE;
+}
+/* Private host hook correspondence only. These are not a dispatcher or an
+ * authenticated session. The existing host must bind the actual peer,
+ * session, nonce and request before using them; a supplied numeric value
+ * can never replace the host's fixed remote slot. */
+static BOOL nx_observer_process_ledger_presented_live(NX_OBSERVER_PROCESS_LEDGER *v,HANDLE presented){
+  if(!v||!presented||presented!=v->remote)return nx_observer_process_fail(v);
+  return nx_observer_process_ledger_live(v);
+}
+static BOOL nx_observer_process_ledger_presented_stage(NX_OBSERVER_PROCESS_LEDGER *v,HANDLE presented,
+    NX_INSTALLER_OBSERVER_STAGE stage,NX_INSTALLER_LOCAL_HELD_MEASUREMENT *out){
+  if(out)SecureZeroMemory(out,sizeof(*out));
+  NX_INSTALLER_LOCAL_HELD_MEASUREMENT next={0};
+  if(!out||!nx_observer_process_ledger_presented_live(v,presented)||
+     !nx_installer_observer_hold_stage(v->hold,stage,&next)||
+     !nx_observer_process_ledger_presented_live(v,presented))return nx_observer_process_fail(v);
+  *out=next;return TRUE;
+}
+static BOOL nx_observer_process_ledger_presented_finish(NX_OBSERVER_PROCESS_LEDGER *v,HANDLE presented){
+  return nx_observer_process_ledger_presented_live(v,presented)&&nx_observer_process_ledger_finish(v);
 }
 /* Only a fresh installer owner may attach rollback custody. Forward
  * archive and current ledger are held independently and cannot alias any
@@ -599,7 +646,7 @@ static BOOL nx_worker_await_ready(NX_WORKER_LAUNCH *s){
 /* Private fixed worker launch; both command builders are closed schemas.
  * Job containment is not evidence of permanent quiescence. */
 static BOOL nx_worker_start_fixed(NX_WORKER_LAUNCH *s,wchar_t *command){
-  if(!s||!s->signature_verified||s->started||s->observer_active||!nx_worker_image_live(s))return nx_worker_launch_fail(s);
+  if(!s||!s->signature_verified||s->started||s->observer_active||s->observer_cleanup_pending||!nx_worker_image_live(s))return nx_worker_launch_fail(s);
   PROCESS_INFORMATION pi={0};STARTUPINFOEXW si={0};SIZE_T bytes=0;BOOL attrs=FALSE,ok=FALSE;
   LPPROC_THREAD_ATTRIBUTE_LIST list=NULL;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
   wchar_t system[PATH_CAP],windows[PATH_CAP],env[PATH_CAP*3];

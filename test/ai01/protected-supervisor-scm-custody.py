@@ -20,9 +20,10 @@ def main():
         root=Path(tmp);exe=root/'nx-scm-lab.exe';shutil.copyfile(sys.argv[1],exe)
         payload=root/'payload';payload.mkdir();sub=payload/'sub';sub.mkdir()
         (payload/'alpha.bin').write_bytes(b'alpha');(sub/'beta.bin').write_bytes(b'beta')
-        observer=len(sys.argv)==3 and sys.argv[2] in ('observer-only','ledger-view-only','process-view-only')
+        observer=len(sys.argv)==3 and sys.argv[2] in ('observer-only','ledger-view-only','process-view-only','observer-lifetime-only')
         ledger_view=observer and sys.argv[2]=='ledger-view-only'
         process_view=observer and sys.argv[2]=='process-view-only'
+        lifetime_view=observer and sys.argv[2]=='observer-lifetime-only'
         if observer:
             (root/(sys.argv[2])).write_bytes(b'local fixture only')
             for n in range(16):(root/f'obs{n:02}.bin').write_bytes(f'observer-fixture-{n}'.encode('ascii'))
@@ -50,6 +51,7 @@ def main():
             expected=('NX_SCM_CUSTODY observer_five_stage_local_hold_distinct_raw_codec_and_early_exit_denial PASS' if observer else 'NX_SCM_CUSTODY measurement_late_file_late_subdirectory_sticky_and_unprovisioned_observer_denial PASS')
             if ledger_view:expected='NX_SCM_CUSTODY ledger_crt_duplicate_raw_identity_substitution_and_owner_lifetime PASS'
             if process_view:expected='NX_SCM_CUSTODY remote_process_object_ledger_and_exit_denial PASS'
+            if lifetime_view:expected='NX_SCM_CUSTODY observer_wrong_slot_early_close_explicit_finish_premature_finish_exit_5of5 PASS'
             assert out==expected
         finally:
             if created:

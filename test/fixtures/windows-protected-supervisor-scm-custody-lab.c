@@ -130,7 +130,7 @@ done:
   nx_scm_inventory_close(&inv);return ok;
 }
 static BOOL lab_process_view(NX_SCM_IDENTITY *identity,const wchar_t *root,const wchar_t *parent,
-    NX_SCM_FILE_PIN *pins){
+    NX_SCM_FILE_PIN *pins,DWORD scenario){
   NX_SCM_INVENTORY inv={0};NX_INSTALLER_RELEASE_CUSTODY artifacts={0};
   NX_HELD_FILE *files=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,16*sizeof(NX_HELD_FILE));
   NX_HELD_FILE *refs[13]={0};NX_WORKER_LAUNCH owner={0};
@@ -167,8 +167,40 @@ static BOOL lab_process_view(NX_SCM_IDENTITY *identity,const wchar_t *root,const
      EXTENDED_STARTUPINFO_PRESENT,NULL,NULL,&si.StartupInfo,&pi))goto done;
   if(!nx_observer_process_ledger_open_files(&view,&hold,pi.hProcess,job,identity->image,&remote)||
      !remote||!nx_observer_process_ledger_live_files(&view))goto done;
-  if(!TerminateProcess(pi.hProcess,1)||WaitForSingleObject(pi.hProcess,1000)!=WAIT_OBJECT_0||
-     nx_observer_process_ledger_live_files(&view)||!view.failed||!hold.failed||!owner.unknown)goto done;
+  if(scenario==0){
+    /* Actual wrong kernel object in the receiver table. */
+    HANDLE wrong=NULL;
+    if(!DuplicateHandle(GetCurrentProcess(),files[12].file,pi.hProcess,&wrong,GENERIC_READ,FALSE,0))goto done;
+    HANDLE saved=view.remote;view.remote=wrong;
+    if(nx_observer_process_ledger_live_files(&view)||!view.failed||!hold.failed||!owner.unknown)goto done;
+    view.remote=saved;
+  }else if(scenario==1){
+    /* Early close itself must mark the hold UNKNOWN and retain custody. */
+    if(nx_observer_process_ledger_close(&view)||!view.failed||!hold.failed||!owner.unknown)goto done;
+  }else if(scenario==2){
+    /* New coverage: explicit finish while the real remote object is held.
+     * These five stages are local measurements, not signed observations. */
+    NX_INSTALLER_LOCAL_HELD_MEASUREMENT m={0};
+    for(DWORD n=0;n<NX_OBSERVER_STAGE_COUNT;n++)
+      if(!nx_observer_process_ledger_live_files(&view)||
+         !nx_installer_observer_hold_stage_files(&hold,(NX_INSTALLER_OBSERVER_STAGE)n,&m))goto done;
+    if(!nx_observer_process_ledger_finish_files(&view)||!view.finished||!hold.finished||owner.unknown)goto done;
+  }else if(scenario==3){
+    if(nx_observer_process_ledger_finish_files(&view)||!view.failed||!hold.failed||!owner.unknown)goto done;
+  }else if(scenario!=4)goto done;
+  if(scenario!=4){
+    if(nx_observer_process_ledger_close(&view)||!view.guard||!view.process||!view.job||!view.ancestor_count||
+       !owner.observer_cleanup_pending||!nx_installer_same_kernel_file(view.guard,files[13].file)||
+       view.ancestor_count!=files[13].ancestor_count||
+       swprintf_s(file,PATH_CAP,L"%ls\\obs13.bin",parent)<0||!lab_write_denied(file))goto done;
+    for(DWORD n=0;n<view.ancestor_count;n++)
+      if(!nx_installer_same_kernel_file(view.ancestors[n],files[13].ancestors[n]))goto done;
+    if(nx_observer_process_ledger_close(&view)||!owner.observer_cleanup_pending||!view.guard)goto done;
+    if(scenario!=2){nx_worker_launch_close(&owner);if(!owner.observer_cleanup_pending||!view.guard)goto done;}
+  }
+  if(!TerminateProcess(pi.hProcess,1)||WaitForSingleObject(pi.hProcess,1000)!=WAIT_OBJECT_0)goto done;
+  if(scenario==4&&(nx_observer_process_ledger_live_files(&view)||!view.failed||!hold.failed||!owner.unknown))goto done;
+  if(!nx_observer_process_ledger_close(&view)||view.guard||view.ancestor_count||owner.observer_cleanup_pending)goto done;
   if(!nx_v6_recheck_file(&files[13]))goto done;
   ok=TRUE;
 done:
@@ -208,9 +240,22 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   if(swprintf_s(fd_marker,PATH_CAP,L"%ls\\ledger-view-only",parent)<0)goto done;
   wchar_t process_marker[PATH_CAP];
   if(swprintf_s(process_marker,PATH_CAP,L"%ls\\process-view-only",parent)<0)goto done;
+  wchar_t lifetime_marker[PATH_CAP];
+  if(swprintf_s(lifetime_marker,PATH_CAP,L"%ls\\observer-lifetime-only",parent)<0)goto done;
+  if(GetFileAttributesW(lifetime_marker)!=INVALID_FILE_ATTRIBUTES){
+    static char scenario_result[96];
+    for(DWORD scenario=0;scenario<5;scenario++){
+      if(!lab_process_view(&identity,root,parent,pins,scenario)){
+        sprintf_s(scenario_result,sizeof(scenario_result),"OBSERVER_FAILURE_LIFETIME_DENIED scenario=%lu",(unsigned long)scenario);
+        out=scenario_result;goto done;
+      }
+    }
+    out="NX_SCM_CUSTODY observer_wrong_slot_early_close_explicit_finish_premature_finish_exit_5of5 PASS";
+    goto done;
+  }
   if(GetFileAttributesW(process_marker)!=INVALID_FILE_ATTRIBUTES){
     out="OBSERVER_PROCESS_VIEW_DENIED";
-    if(!lab_process_view(&identity,root,parent,pins))goto done;
+    if(!lab_process_view(&identity,root,parent,pins,4))goto done;
     out="NX_SCM_CUSTODY remote_process_object_ledger_and_exit_denial PASS";
     goto done;
   }
