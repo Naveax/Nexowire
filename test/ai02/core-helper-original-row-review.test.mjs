@@ -98,12 +98,13 @@ async function locked(a,d,work,extra=async()=>{},coreRole=false){
 const rawRow=async(sql,params)=>(await admin.query(sql,params)).rows;
 
 test('CORE configured credential fence matches participant certificate and original reservation, locks revocation',async()=>{
- const a=authority(),d=device(a,'target');await seedAuthority(a,[d]);await anchor(a);
+ const a=authority(),d=device(a,'target');await seedAuthority(a,[d]);
  const participant=d.participant('CORE_WRITER'),request=req(d),now=Date.now(),beginNonce=sha(uid()),dispatchId=uid(),commitNonce=sha(uid()),credential={credentialSha256:sha(uid()),certificateSha256:participant.principalSha256};
  await admin.query("INSERT INTO core_dispatch.broker_credentials(authority_id,credential_sha256,certificate_sha256,broker_id,owner_id,device_id,installation_id,device_epoch,session_epoch,state,not_before_ms,expires_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'ACTIVE',$10,$11)",[a.authorityId,credential.credentialSha256,credential.certificateSha256,d.brokerId,d.r.grantOwnerId,d.r.deviceId,d.r.installationId,d.r.deviceEpoch,d.r.sessionEpoch,now-1000,now+120000]);
  await admin.query("INSERT INTO core_dispatch.claims(request_id,authority_id,device_id,dispatch_id,broker_id,request,sequence,reserved_at_ms,reserve_expires_ms,begin_nonce,state) VALUES($1,$2,$3,$4,$5,$6::jsonb,1,$7,$8,$9,'RESERVED')",[request.requestId,a.authorityId,d.r.deviceId,dispatchId,d.brokerId,JSON.stringify(request),now,now+120000,beginNonce]);
  await admin.query("INSERT INTO core_dispatch.claim_credentials(authority_id,request_id,credential_sha256,certificate_sha256) VALUES($1,$2,$3,$4)",[a.authorityId,request.requestId,credential.credentialSha256,credential.certificateSha256]);
  await admin.query('CREATE ROLE nx_fixture_core_review NOLOGIN; GRANT USAGE ON SCHEMA core_dispatch TO nx_fixture_core_review; GRANT SELECT ON core_dispatch.authorities,core_dispatch.grants,core_dispatch.claims,core_dispatch.claim_credentials TO nx_fixture_core_review; GRANT UPDATE(max_seen_ms) ON core_dispatch.authorities TO nx_fixture_core_review; GRANT UPDATE(state) ON core_dispatch.grants,core_dispatch.claims TO nx_fixture_core_review; GRANT EXECUTE ON FUNCTION core_dispatch.lock_active_broker_credential(uuid,text,text,uuid,uuid,uuid,uuid,uuid) TO nx_fixture_core_review');
+ await anchor(a);
  const core=new PostgresBrokerDispatchAuthority({authorityId:a.authorityId,pool:{connect:noCall},privateKeyPem:key().privateKey.export({type:'pkcs8',format:'pem'}).toString(),verifyProvenance:noCall,readProtectedBroker:noCall,verifyOwnerRevocation:noCall,verifyNativeDrain:noCall,recoveryWitness:d.witness,requireCredentialFence:true});
  const input={participant,head:a.head,phase:'COMMIT',request,brokerId:d.brokerId,beginNonce,dispatchId,commitNonce,authenticatedCredential:credential};
  const original=await rawRow('SELECT * FROM core_dispatch.claims WHERE request_id=$1',[request.requestId]);
@@ -115,25 +116,36 @@ test('CORE configured credential fence matches participant certificate and origi
   await assert.rejects(other.query('SELECT credential_sha256 FROM core_dispatch.broker_credentials WHERE authority_id=$1 AND credential_sha256=$2 FOR UPDATE NOWAIT',[a.authorityId,credential.credentialSha256]),e=>e.code==='55P03');
  },db=>db.query('SELECT request_id FROM core_dispatch.claims WHERE request_id=$1 FOR UPDATE',[request.requestId]),true);
  assert.deepEqual(await rawRow('SELECT * FROM core_dispatch.claims WHERE request_id=$1',[request.requestId]),original);
- await admin.query("UPDATE core_dispatch.broker_credentials SET state='REVOKED' WHERE authority_id=$1 AND credential_sha256=$2",[a.authorityId,credential.credentialSha256]);
- await locked(a,d,db=>assert.rejects(core.reviewAnchoredCoreOperationLocked(db,d.provider,input),{code:'DISPATCH_STORE_CREDENTIAL_REVOKED_OR_STALE'}),db=>db.query('SELECT request_id FROM core_dispatch.claims WHERE request_id=$1 FOR UPDATE',[request.requestId]),true);
+ await assert.rejects(admin.query("UPDATE core_dispatch.broker_credentials SET state='REVOKED' WHERE authority_id=$1 AND credential_sha256=$2",[a.authorityId,credential.credentialSha256]),/LIFECYCLE_LEGACY_WRITER_NOT_ENROLLED/);
+ const a2=authority(),d2=device(a2,'target');await seedAuthority(a2,[d2]);
+ const part2=d2.participant('CORE_WRITER'),cred2={credentialSha256:sha(uid()),certificateSha256:part2.principalSha256};
+ await admin.query("INSERT INTO core_dispatch.broker_credentials(authority_id,credential_sha256,certificate_sha256,broker_id,owner_id,device_id,installation_id,device_epoch,session_epoch,state,not_before_ms,expires_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'ACTIVE',$10,$11)",[a2.authorityId,cred2.credentialSha256,cred2.certificateSha256,d2.brokerId,d2.r.grantOwnerId,d2.r.deviceId,d2.r.installationId,d2.r.deviceEpoch,d2.r.sessionEpoch,now-1000,now+120000]);
+ await admin.query("UPDATE core_dispatch.broker_credentials SET state='REVOKED' WHERE authority_id=$1 AND credential_sha256=$2",[a2.authorityId,cred2.credentialSha256]);
+ await anchor(a2);
+ const core2=new PostgresBrokerDispatchAuthority({authorityId:a2.authorityId,pool:{connect:noCall},privateKeyPem:key().privateKey.export({type:'pkcs8',format:'pem'}).toString(),verifyProvenance:noCall,readProtectedBroker:noCall,verifyOwnerRevocation:noCall,verifyNativeDrain:noCall,recoveryWitness:d2.witness,requireCredentialFence:true});
+ await locked(a2,d2,db=>assert.rejects(core2.reviewAnchoredCoreOperationLocked(db,d2.provider,{participant:part2,head:a2.head,phase:'BEGIN',request:req(d2),brokerId:d2.brokerId,beginNonce:sha(uid()),authenticatedCredential:cred2}),{code:'DISPATCH_STORE_CREDENTIAL_REVOKED_OR_STALE'}),async()=>{},true);
  assert.equal(d.pipeBytes(),0);console.log('NX02_CORE_ORIGINAL_CREDENTIAL_FENCE PASS');
 });
 test('Helper exact committed original deployment and runtime row reread after signed witness rejects drift',async()=>{
- const a=authority(),d=device(a,'target');await seedAuthority(a,[d]);await anchor(a);
+ const a=authority(),d=device(a,'target');await seedAuthority(a,[d]);
  const expected={revision:uid(),pin:{sha256:sha(uid()),signerSha256:sha(uid())}},desired={sha256:sha(uid()),signerSha256:sha(uid())},current={revision:uid(),pin:desired},request={requestId:uid(),operation:'upgrade',expected,desired,sourcePath:'C:\\ProgramData\\Nexowire\\helper.exe'};
  const lease={id:uid(),requestId:request.requestId,kind:'DEPLOYMENT',expectedRevision:expected.revision},z=d.scope;
  await admin.query('INSERT INTO helper_selection.selections(authority_id,device_id,owner_id,device_epoch,session_epoch,owner_epoch,generation,broker_id,revision,sha256,signer_sha256) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',[z.authorityId,z.deviceId,z.ownerId,z.deviceEpoch,z.sessionEpoch,z.ownerEpoch,z.generation,z.brokerId,current.revision,desired.sha256,desired.signerSha256]);
  await admin.query("INSERT INTO helper_selection.leases(id,request_id,authority_id,device_id,kind,request_hash,expected_revision,state,committed_revision) VALUES($1,$2,$3,$4,'DEPLOYMENT',$5,$6,'COMMITTED',$7)",[lease.id,lease.requestId,a.authorityId,d.r.deviceId,sha(JSON.stringify(request)),lease.expectedRevision,current.revision]);
+ await anchor(a);
  const backend=new PostgresHelperSelectionAuthority({pool:{connect:noCall},scope:d.scope,legacyWitness:d.witness,verifyProvenance:noCall,verifyEvidence:noCall});
  const input={participant:d.participant('HELPER_DEPLOYMENT'),head:a.head,phase:'RELEASE',lease,expectedSelection:current,request};
  const orig=await rawRow('SELECT * FROM helper_selection.leases WHERE id=$1',[lease.id]);
  await locked(a,d,async(db,other)=>{
   flags(await backend.reviewAnchoredHelperOperationLocked(db,d.provider,input));
-  // Inject drift on the caller-owned transaction at second witness readback.
-  // This models a defective caller, not a permitted concurrent writer.
-  let witnessReads=0,changed=false;
-  const wrapped={query:async(q,v)=>{if(q.includes('SELECT pg_backend_pid()')&&++witnessReads===3){await db.query("UPDATE helper_selection.leases SET state='RELEASED' WHERE id=$1",[lease.id]);changed=true;}return db.query(q,v);}};
+  // A real raw legacy mutation is rejected even on this anchored tx.
+  await db.query('SAVEPOINT fixture_denial');
+  await assert.rejects(db.query("UPDATE helper_selection.leases SET state='RELEASED' WHERE id=$1",[lease.id]),/LIFECYCLE_LEGACY_WRITER_NOT_ENROLLED/);
+  await db.query('ROLLBACK TO SAVEPOINT fixture_denial');
+  // Inject only a defective reader's changed row on final re-read. No SQL
+  // guard is disabled; all actual database rows remain unchanged.
+  let reads=0,changed=false;
+  const wrapped={query:async(q,v)=>{const result=await db.query(q,v);if(q.includes('SELECT * FROM helper_selection.leases WHERE id=')&&++reads===2){changed=true;return {...result,rows:result.rows.map(row=>({...row,state:'RELEASED'}))};}return result;}};
   await assert.rejects(backend.reviewAnchoredHelperOperationLocked(wrapped,d.provider,input),/HELPER_ANCHORED_OPERATION_REVIEW_DENIED/);assert.equal(changed,true);
   await assert.rejects(other.query('SELECT id FROM helper_selection.leases WHERE id=$1 FOR UPDATE NOWAIT',[lease.id]),e=>e.code==='55P03');
  },async db=>{await db.query('SELECT revision FROM helper_selection.selections WHERE authority_id=$1 AND device_id=$2 FOR UPDATE',[a.authorityId,d.r.deviceId]);await db.query('SELECT id FROM helper_selection.leases WHERE id=$1 FOR UPDATE',[lease.id]);});

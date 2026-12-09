@@ -1,0 +1,39 @@
+name: AI02 CORE Helper row fixture correction only
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - '.github/workflows/ai02-core-helper-row-fixture-correction.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-core-helper-row-fixture-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  roles:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact previously typechecked production source pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD:src/agent/postgres-broker-dispatch-authority.ts)" = d43662681491fc9ebe28934dbd97fb2506485ccf
+          test "$(git rev-parse HEAD:src/security/postgres-helper-selection-authority.ts)" = 1a0b11e881868e6e034dee8e1548b436fbdacf26
+          test "$(git rev-parse HEAD:src/security/recovery-provider-runtime-admission.ts)" = f9ae948336ba49916e166f3c44ebf9a943538b23
+      - run: npm ci --ignore-scripts
+      - name: Only the two previously failed fixture cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          node --import tsx --test test/ai02/core-helper-original-row-review.test.mjs | tee "$RUNNER_TEMP/nx02-role-row.tap"
+          grep -Fx '# pass 2' "$RUNNER_TEMP/nx02-role-row.tap"
+          grep -Fx '# NX02_CORE_ORIGINAL_CREDENTIAL_FENCE PASS' "$RUNNER_TEMP/nx02-role-row.tap"
+          grep -Fx '# NX02_HELPER_COMMITTED_ROW_RECHECK PASS' "$RUNNER_TEMP/nx02-role-row.tap"
