@@ -86,6 +86,9 @@ def main():
         lifetime_view=observer and sys.argv[2]=='observer-lifetime-only'
         node_view=len(sys.argv)==3 and sys.argv[2]=='receiver-node-only'
         receipt_view=len(sys.argv)==3 and sys.argv[2]=='original-receipt-handoff-only'
+        worker_view=len(sys.argv)==3 and sys.argv[2]=='worker-retirement-only'
+        if worker_view:
+            (root/'worker-retirement-only').touch();acl(root/'worker-retirement-only')
         if receipt_view:
             for name in ('new-stage','new-receipts'):
                 d=root/name;d.mkdir(mode=0o777);acl(d,True)
@@ -180,6 +183,7 @@ def main():
             if lifetime_view:expected='NX_SCM_CUSTODY observer_wrong_slot_early_close_explicit_finish_premature_finish_exit_5of5 PASS'
             if node_view:expected='NX_SCM_CUSTODY actual_node_receiver_borrowed_source_and_target_readback PASS'
             if receipt_view:expected='NX_SCM_CUSTODY original_receipt_kernel_handoff_combined_retirement_quarantine PASS'
+            if worker_view:expected='NX_SCM_CUSTODY worker_wrong_job_quarantine_explicit_retire_and_final_close PASS'
             assert out==expected
         finally:
             if created:

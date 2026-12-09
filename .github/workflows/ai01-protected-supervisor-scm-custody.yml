@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scope: [original-receipt-handoff-only] # prior scopes not repeated
+        scope: [worker-retirement-only] # only newly affected native worker cleanup
     name: Windows ${{ matrix.scope }}
     runs-on: windows-2022
     timeout-minutes: 10

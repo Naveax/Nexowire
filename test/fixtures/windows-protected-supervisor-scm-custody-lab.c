@@ -655,6 +655,67 @@ done:
   if(job)CloseHandle(job);if(attrs)DeleteProcThreadAttributeList(list);if(list)HeapFree(GetProcessHeap(),0,list);
   return ok;
 }
+/* Worker owner cleanup delta only: real owned suspended child and Job,
+ * image/ancestor guard and private pipes. No signature or startup grant. */
+static const char *worker_retire_failure="WORKER_RETIRE_SETUP_DENIED";
+static BOOL lab_worker_retirement(NX_SCM_IDENTITY *identity,const wchar_t *parent){
+  static NX_WORKER_LAUNCH owner={0};static PROCESS_INFORMATION pi={0};
+  HANDLE foreign=NULL;STARTUPINFOEXW si={0};SIZE_T bytes=0;BOOL attrs=FALSE,ok=FALSE;
+  LPPROC_THREAD_ATTRIBUTE_LIST list=NULL;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
+  wchar_t image[PATH_CAP],dir[PATH_CAP];BYTE sha[32];
+  if(swprintf_s(dir,PATH_CAP,L"%ls\\payload",parent)<0||
+     swprintf_s(image,PATH_CAP,L"%ls\\alpha.bin",dir)<0||
+     !nx_installer_sha256((const BYTE*)"alpha",5,sha)||!nx_v6_hold_file(image,sha,&owner.image))goto done;
+  owner.parent_acl=CreateFileW(dir,READ_CONTROL|FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+  if(owner.parent_acl==INVALID_HANDLE_VALUE||!nx_v6_open_channel(&owner.input)||!nx_v6_open_channel(&owner.output)||
+     !nx_v6_open_channel(&owner.errors))goto done;
+  owner.job=CreateJobObjectW(NULL,NULL);if(!owner.job)goto done;
+  limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if(!SetInformationJobObject(owner.job,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))goto done;
+  InitializeProcThreadAttributeList(NULL,1,0,&bytes);if(!bytes)goto done;
+  list=HeapAlloc(GetProcessHeap(),0,bytes);if(!list||!InitializeProcThreadAttributeList(list,1,0,&bytes))goto done;attrs=TRUE;
+  if(!UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&owner.job,sizeof(owner.job),NULL,NULL))goto done;
+  si.StartupInfo.cb=sizeof(si);si.lpAttributeList=list;
+  if(!CreateProcessW(identity->image,NULL,NULL,NULL,FALSE,CREATE_SUSPENDED|CREATE_NO_WINDOW|
+     EXTENDED_STARTUPINFO_PRESENT,NULL,NULL,&si.StartupInfo,&pi))goto done;
+  owner.process=pi.hProcess;
+  if(!DuplicateHandle(GetCurrentProcess(),owner.job,GetCurrentProcess(),&owner.retirement_job_guard,0,FALSE,DUPLICATE_SAME_ACCESS)||
+     !DuplicateHandle(GetCurrentProcess(),owner.process,GetCurrentProcess(),&owner.retirement_process_guard,0,FALSE,DUPLICATE_SAME_ACCESS))goto done;
+  worker_retire_failure="WORKER_WRONG_JOB_CLEANUP_ACCEPTED";
+  foreign=CreateJobObjectW(NULL,NULL);if(!foreign)goto done;
+  HANDLE saved=owner.job;owner.job=foreign;
+  BOOL denied=!nx_worker_launch_close(&owner)&&owner.retirement_quarantined&&owner.unknown;
+  owner.job=saved;CloseHandle(foreign);foreign=NULL;
+  if(!denied||!owner.image.file||!owner.parent_acl||!owner.input.read_end||!owner.output.write_end||
+     !nx_worker_retirement_slots_match(&owner)||!lab_write_denied(image)||
+     WaitForSingleObject(owner.process,0)!=WAIT_TIMEOUT)goto done;
+  worker_retire_failure="WORKER_QUARANTINE_RETRY_RELEASED";
+  if(nx_worker_launch_close(&owner)||!owner.image.file||!owner.job||!owner.process||
+     WaitForSingleObject(owner.process,0)!=WAIT_TIMEOUT||!lab_write_denied(image))goto done;
+  worker_retire_failure="WORKER_EXPLICIT_RETIRE_OR_FINAL_CLOSE_DENIED";
+  /* Explicit fixture-owned retirement, not an external authority or
+   * permanent fence. Quarantined close itself never retries termination. */
+  if(!nx_owned_receiver_retire_bounded(owner.retirement_process_guard,owner.retirement_job_guard,2000)||
+     !nx_worker_launch_close(&owner)||owner.image.file||owner.job||owner.process||
+     owner.retirement_job_guard||owner.retirement_process_guard||!owner.unknown||!owner.retirement_quarantined)goto done;
+  pi.hProcess=NULL;ok=TRUE;
+done:
+  if(foreign)CloseHandle(foreign);
+  if(!ok&&owner.process){
+    if(!nx_worker_retirement_slots_match(&owner)||
+       !nx_owned_receiver_retire_bounded(owner.retirement_process_guard,owner.retirement_job_guard,2000)||
+       !nx_worker_launch_close(&owner)){
+      lab_quarantine();worker_retire_failure="WORKER_RETIRE_QUARANTINED";return FALSE;
+    }
+    pi.hProcess=NULL;
+  }else if(!ok&&!nx_worker_launch_close(&owner)){
+    lab_quarantine();worker_retire_failure="WORKER_CLOSE_QUARANTINED";return FALSE;
+  }
+  if(pi.hThread)CloseHandle(pi.hThread);
+  if(attrs)DeleteProcThreadAttributeList(list);if(list)HeapFree(GetProcessHeap(),0,list);
+  return ok;
+}
 static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   (void)argc;(void)argv;
   deadline=GetTickCount64()+60000;
@@ -684,6 +745,13 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   if(swprintf_s(process_marker,PATH_CAP,L"%ls\\process-view-only",parent)<0)goto done;
   wchar_t transfer_marker[PATH_CAP];
   if(swprintf_s(transfer_marker,PATH_CAP,L"%ls\\transfer-process-only",parent)<0)goto done;
+  wchar_t worker_marker[PATH_CAP];
+  if(swprintf_s(worker_marker,PATH_CAP,L"%ls\\worker-retirement-only",parent)<0)goto done;
+  if(GetFileAttributesW(worker_marker)!=INVALID_FILE_ATTRIBUTES){
+    if(!lab_worker_retirement(&identity,parent)){out=worker_retire_failure;goto done;}
+    out="NX_SCM_CUSTODY worker_wrong_job_quarantine_explicit_retire_and_final_close PASS";
+    goto done;
+  }
   wchar_t receipt_marker[PATH_CAP];
   if(swprintf_s(receipt_marker,PATH_CAP,L"%ls\\original-receipt-handoff-only",parent)<0)goto done;
   if(GetFileAttributesW(receipt_marker)!=INVALID_FILE_ATTRIBUTES){

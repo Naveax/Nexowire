@@ -12,13 +12,13 @@ typedef struct NX_WORKER_IMAGE_ENROLLMENT {
 typedef struct NX_WORKER_LAUNCH {
   NX_HELD_FILE image;
   NX_SCM_RUNTIME_OWNER *scm_owner;
-  HANDLE parent_acl,job,process;
+  HANDLE parent_acl,job,process,retirement_job_guard,retirement_process_guard;
   NX_PRIVATE_CHANNEL input,output,errors;
   FILE_ID_INFO parent_id;
   wchar_t path[PATH_CAP];
   DWORD pid;
   ULONGLONG creation;
-  BOOL started,unknown,signature_verified,ready,slot_taken,observer_active,observer_cleanup_pending;
+  BOOL started,unknown,signature_verified,ready,slot_taken,observer_active,observer_cleanup_pending,retirement_quarantined;
   NX_ORDINARY_BINDING launch_binding;
   BYTE launch_registration[32],launch_descriptor[32];
   NX_SUPERVISOR_WRITER launch_role;
@@ -36,15 +36,47 @@ typedef struct NX_WORKER_LAUNCH {
   FILE_ID_INFO rollback_ledger_id,forward_archive_id;
   BYTE rollback_ledger_sha[32],forward_archive_sha[32],forward_consumption[32],held_artifacts[32];
 } NX_WORKER_LAUNCH;
-static void nx_worker_launch_close(NX_WORKER_LAUNCH *s){
-  if(!s)return;
-  if(s->observer_cleanup_pending){s->unknown=TRUE;return;}
-  if(s->job){TerminateJobObject(s->job,1);CloseHandle(s->job);s->job=NULL;}
-  if(s->process){WaitForSingleObject(s->process,2000);CloseHandle(s->process);s->process=NULL;}
+static BOOL nx_owned_receiver_drained(HANDLE process,HANDLE job);
+static BOOL nx_owned_receiver_retire_bounded(HANDLE process,HANDLE job,DWORD wait_ms);
+static BOOL nx_installer_same_kernel_file(HANDLE a,HANDLE b);
+static BOOL nx_worker_retirement_quarantine(NX_WORKER_LAUNCH *s){
+  if(s){s->unknown=TRUE;s->retirement_quarantined=TRUE;}return FALSE;
+}
+static BOOL nx_worker_retirement_slots_match(NX_WORKER_LAUNCH *s){
+  return s&&s->process&&s->job&&s->retirement_process_guard&&s->retirement_job_guard&&
+    nx_noninheritable(s->process)&&nx_noninheritable(s->job)&&
+    nx_noninheritable(s->retirement_process_guard)&&nx_noninheritable(s->retirement_job_guard)&&
+    nx_installer_same_kernel_file(s->process,s->retirement_process_guard)&&
+    nx_installer_same_kernel_file(s->job,s->retirement_job_guard);
+}
+/* Caller owns the original private context and must retain it on FALSE.
+ * A quarantined owner is never reusable. No retry of termination through
+ * the close path after uncertainty; separate authenticated retirement
+ * can establish actual drain. No remote settlement or permanent fence. */
+static BOOL nx_worker_launch_close(NX_WORKER_LAUNCH *s){
+  if(!s)return FALSE;
+  s->unknown=TRUE;
+  if(s->observer_cleanup_pending)return FALSE;
+  if(s->process){
+    if(!nx_worker_retirement_slots_match(s)||
+       !(s->retirement_quarantined?nx_owned_receiver_drained(s->retirement_process_guard,s->retirement_job_guard):
+         nx_owned_receiver_retire_bounded(s->retirement_process_guard,s->retirement_job_guard,2000)))
+      return nx_worker_retirement_quarantine(s);
+  }else if(s->job){
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info={0};
+    if(s->retirement_process_guard||
+       !QueryInformationJobObject(s->job,JobObjectBasicAccountingInformation,&info,sizeof(info),NULL)||
+       info.ActiveProcesses)return nx_worker_retirement_quarantine(s);
+  }else if(s->retirement_job_guard||s->retirement_process_guard)return nx_worker_retirement_quarantine(s);
+  if(s->process){CloseHandle(s->process);s->process=NULL;}
+  if(s->job){CloseHandle(s->job);s->job=NULL;}
+  if(s->retirement_process_guard){CloseHandle(s->retirement_process_guard);s->retirement_process_guard=NULL;}
+  if(s->retirement_job_guard){CloseHandle(s->retirement_job_guard);s->retirement_job_guard=NULL;}
   nx_v6_close_channel(&s->input);nx_v6_close_channel(&s->output);nx_v6_close_channel(&s->errors);
   if(s->parent_acl&&s->parent_acl!=INVALID_HANDLE_VALUE)CloseHandle(s->parent_acl);
-  s->parent_acl=NULL;nx_v6_close_file(&s->image);s->unknown=TRUE;s->signature_verified=FALSE;s->ready=FALSE;
+  s->parent_acl=NULL;nx_v6_close_file(&s->image);s->signature_verified=FALSE;s->ready=FALSE;
   if(s->installer)nx_installer_release_fail(s->installer);
+  return TRUE;
 }
 static BOOL nx_worker_launch_fail(NX_WORKER_LAUNCH *s){nx_worker_launch_close(s);return FALSE;}
 static void nx_worker_hex(const BYTE *b,size_t n,wchar_t *out){
@@ -1091,7 +1123,7 @@ static BOOL nx_worker_attach_rollback_settlement(NX_WORKER_LAUNCH *s,NX_HELD_FIL
 static BOOL nx_worker_process_live(NX_WORKER_LAUNCH *s){
   wchar_t image[PATH_CAP];DWORD length=PATH_CAP;FILETIME c={0},e={0},k={0},u={0};
   BOOL inside=FALSE;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
-  if(!s||!s->signature_verified||!s->process||!s->job||!nx_worker_image_live(s)||!nx_worker_installer_live(s)||GetProcessId(s->process)!=s->pid||
+  if(!s||!s->signature_verified||!nx_worker_retirement_slots_match(s)||!nx_worker_image_live(s)||!nx_worker_installer_live(s)||GetProcessId(s->process)!=s->pid||
      !nx_noninheritable(s->process)||!nx_noninheritable(s->job)||WaitForSingleObject(s->process,0)!=WAIT_TIMEOUT||
      !QueryFullProcessImageNameW(s->process,0,image,&length)||_wcsicmp(image,s->path)||
      !GetProcessTimes(s->process,&c,&e,&k,&u)||(((ULONGLONG)c.dwHighDateTime<<32)|c.dwLowDateTime)!=s->creation||
@@ -1155,6 +1187,11 @@ static BOOL nx_worker_start_fixed(NX_WORKER_LAUNCH *s,wchar_t *command){
   if(!CreateProcessW(s->path,command,NULL,NULL,TRUE,CREATE_SUSPENDED|CREATE_NO_WINDOW|
        CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,env,system,&si.StartupInfo,&pi))goto done;
   s->process=pi.hProcess;s->pid=pi.dwProcessId;
+  /* Retain exact process/job objects before any verification or resume.
+   * If duplication fails the original context is quarantined, not freed. */
+  if(!DuplicateHandle(GetCurrentProcess(),s->job,GetCurrentProcess(),&s->retirement_job_guard,0,FALSE,DUPLICATE_SAME_ACCESS)||
+     !DuplicateHandle(GetCurrentProcess(),s->process,GetCurrentProcess(),&s->retirement_process_guard,0,FALSE,DUPLICATE_SAME_ACCESS))
+    goto done;
   FILETIME c={0},x={0},k={0},u={0};
   if(!GetProcessTimes(s->process,&c,&x,&k,&u))goto done;
   s->creation=((ULONGLONG)c.dwHighDateTime<<32)|c.dwLowDateTime;
@@ -1165,7 +1202,7 @@ static BOOL nx_worker_start_fixed(NX_WORKER_LAUNCH *s,wchar_t *command){
   if(ResumeThread(pi.hThread)!=1||!nx_worker_process_live(s))goto done;
   s->started=TRUE;ok=nx_worker_await_ready(s);
 done:
-  if(!ok&&pi.hProcess)TerminateProcess(pi.hProcess,1);
+  /* Failure retirement is exclusively nx_worker_launch_fail/close below. */
   if(pi.hThread)CloseHandle(pi.hThread);
   if(attrs)DeleteProcThreadAttributeList(list);
   if(list)HeapFree(GetProcessHeap(),0,list);
@@ -1249,7 +1286,7 @@ static BOOL nx_worker_relay_close(NX_WORKER_LAUNCH *s,char reply[64]){
      WaitForSingleObject(s->process,2000)!=WAIT_OBJECT_0||!GetExitCodeProcess(s->process,&exit_code)||exit_code)
     return nx_worker_launch_fail(s);
   /* Close is local cleanup. It cannot settle remote authority. */
-  nx_worker_launch_close(s);return TRUE;
+  return nx_worker_launch_close(s);
 }
 static BOOL nx_worker_pipe_write(HANDLE pipe,const char *text){
   DWORD n=(DWORD)strlen(text),written=0;
@@ -1261,7 +1298,7 @@ static BOOL nx_worker_pipe_write(HANDLE pipe,const char *text){
  * establish durable old-operation fencing before any settlement/rollback. */
 static BOOL nx_worker_retire_observe(NX_WORKER_LAUNCH *s,char reply[512]){
   if(!s||s->rollback_settlement||!s->slot_taken||!nx_worker_process_live(s))return nx_worker_launch_fail(s);
-  if(!TerminateJobObject(s->job,1))return nx_worker_launch_fail(s);
+  if(!TerminateJobObject(s->job,1))return nx_worker_retirement_quarantine(s);
   ULONGLONG until=GetTickCount64()+5000;
   while(active()&&GetTickCount64()<until){
     if(nx_supervisor_observe_old_job_empty(s->job,s->process,s->pid,s->creation)){
@@ -1271,11 +1308,11 @@ static BOOL nx_worker_retire_observe(NX_WORKER_LAUNCH *s,char reply[512]){
       if(sprintf_s(reply,512,"OLD_JOB_EMPTY_STATUS_ONLY %u %ls %ls %ls %lu %llu\n",
           (unsigned)s->launch_role,scope,nonce,intent,(unsigned long)s->pid,(unsigned long long)s->creation)<0)
         return nx_worker_launch_fail(s);
-      nx_worker_launch_close(s);return TRUE;
+      return nx_worker_launch_close(s);
     }
     Sleep(10);
   }
-  return nx_worker_launch_fail(s);
+  return nx_worker_retirement_quarantine(s);
 }
 /* Private host-to-Python relay. These handles are retained from the actual
  * protected child launch; no named/public endpoint. The launcher continues
