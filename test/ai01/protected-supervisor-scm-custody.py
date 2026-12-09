@@ -118,7 +118,9 @@ def main():
             created=True
             run(SC,'sidtype',SERVICE,'unrestricted')
             run(SC,'sdset',SERVICE,'D:(A;;GA;;;SY)(A;;GA;;;BA)')
-            if transfer_view:parent_snapshot('before-service-start')
+            if transfer_view:
+                parent_snapshot('before-service-start')
+                print('NX_LAB_RUNNER_NATIVE before-service-start\n'+run(str(exe),'--lab-parent-readback').stdout,flush=True)
             start=run(SC,'start',SERVICE,check=False)
             result=root/'result.txt';end=time.monotonic()+15
             while not result.exists() and time.monotonic()<end:time.sleep(.05)
@@ -128,6 +130,7 @@ def main():
                 trace=root/'native-parent-trace.txt'
                 if trace.exists():print(trace.read_text(encoding='ascii'),flush=True)
                 parent_snapshot('after-native-result')
+                print('NX_LAB_RUNNER_NATIVE after-native-result\n'+run(str(exe),'--lab-parent-readback').stdout,flush=True)
             expected=('NX_SCM_CUSTODY observer_five_stage_local_hold_distinct_raw_codec_and_early_exit_denial PASS' if observer else 'NX_SCM_CUSTODY measurement_late_file_late_subdirectory_sticky_and_unprovisioned_observer_denial PASS')
             if ledger_view:expected='NX_SCM_CUSTODY ledger_crt_duplicate_raw_identity_substitution_and_owner_lifetime PASS'
             if process_view:expected='NX_SCM_CUSTODY remote_process_object_ledger_and_exit_denial PASS'

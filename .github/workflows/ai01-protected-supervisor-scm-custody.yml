@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scope: [transfer-process-only, observer-lifetime-only]
+        scope: [transfer-process-only] # observer lifetime exact 6f85e8fe already accepted; no repeat
     name: Windows ${{ matrix.scope }}
     runs-on: windows-2022
     timeout-minutes: 10

@@ -243,6 +243,28 @@ static void lab_parent_inspect(HANDLE dir,const FILE_ID_INFO *expected,const FIL
     if(n>0)parent_trace_len+=(size_t)n;
   }
   if(sddl)LocalFree(sddl);if(sd)LocalFree(sd);
+  /* Independent raw kernel descriptor read on this same HANDLE. Distinguish
+   * API projection from actual differing security descriptors. */
+  DWORD needed=0,error=0;
+  SECURITY_INFORMATION info=OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
+  PSECURITY_DESCRIPTOR raw=NULL;LPWSTR raw_sddl=NULL;
+  if(GetKernelObjectSecurity(dir,info,NULL,0,&needed)||GetLastError()!=ERROR_INSUFFICIENT_BUFFER||
+     !needed||needed>65536){error=GetLastError();}
+  else{
+    raw=LocalAlloc(LPTR,needed);
+    if(!raw)error=ERROR_NOT_ENOUGH_MEMORY;
+    else if(!GetKernelObjectSecurity(dir,info,raw,needed,&needed))error=GetLastError();
+    else if(!IsValidSecurityDescriptor(raw)||
+      !ConvertSecurityDescriptorToStringSecurityDescriptorW(raw,SDDL_REVISION_1,info,&raw_sddl,NULL))
+      error=ERROR_INVALID_SECURITY_DESCR;
+  }
+  if(parent_trace_len<sizeof(parent_trace)-1){
+    int n=sprintf_s(parent_trace+parent_trace_len,sizeof(parent_trace)-parent_trace_len,
+      "NX_LAB_KERNEL_PARENT rc=%lu volume=%016llx fileid=%ls sddl=%ls\n",
+      (unsigned long)error,(unsigned long long)id->VolumeSerialNumber,fileid,raw_sddl?raw_sddl:L"UNAVAILABLE");
+    if(n>0)parent_trace_len+=(size_t)n;
+  }
+  if(raw_sddl)LocalFree(raw_sddl);if(raw)LocalFree(raw);
 }
 static BOOL lab_transfer_process(NX_SCM_IDENTITY *identity,const wchar_t *parent){
   NX_TRANSFER_SOURCE_READBACK source={0};NX_TRANSFER_TARGET_STAGE_READBACK target={0};
@@ -466,8 +488,37 @@ done:
   Sleep(200);
   report_status(SERVICE_STOPPED,!strncmp(out,"NX_SCM_CUSTODY ",15)?0:ERROR_INVALID_DATA);
 }
+/* Read-only diagnostic in the very same disposable executable and root.
+ * Never a service/production mode; no path argument, no ACL mutation. */
+static BOOL lab_runner_parent_probe(void){
+  wchar_t root[PATH_CAP],marker[PATH_CAP],stage[PATH_CAP],bad[PATH_CAP];
+  DWORD n=GetModuleFileNameW(NULL,root,PATH_CAP);
+  if(!n||n>=PATH_CAP)return FALSE;
+  wchar_t *slash=wcsrchr(root,L'\\');if(!slash)return FALSE;*slash=0;
+  if(swprintf_s(marker,PATH_CAP,L"%ls\\transfer-process-only",root)<0||
+     GetFileAttributesW(marker)==INVALID_FILE_ATTRIBUTES||
+     swprintf_s(stage,PATH_CAP,L"%ls\\stage.part",root)<0||
+     swprintf_s(bad,PATH_CAP,L"%ls\\negative-parent\\stage.part",root)<0)return FALSE;
+  const wchar_t *paths[]={bad,stage};
+  for(DWORD k=0;k<2;k++){
+    wchar_t parent[PATH_CAP];FILE_ID_INFO expected={0};NX_TRANSFER_TARGET_STAGE_READBACK t={0};
+    if(wcscpy_s(parent,PATH_CAP,paths[k]))return FALSE;
+    wchar_t *end=wcsrchr(parent,L'\\');if(!end)return FALSE;*end=0;
+    HANDLE dir=CreateFileW(parent,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,
+      OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+    if(dir==INVALID_HANDLE_VALUE)return FALSE;
+    BOOL ok=GetFileInformationByHandleEx(dir,FileIdInfo,&expected,sizeof(expected));CloseHandle(dir);
+    if(!ok)return FALSE;
+    BOOL accepted=nx_transfer_target_stage_pin_parent(&t,paths[k],&expected);
+    if(t.parent_acl)CloseHandle(t.parent_acl);
+    if(!accepted&&t.parent_check!=NX_PARENT_ACL)return FALSE;
+  }
+  if(!parent_trace_len)return FALSE;
+  fputs(parent_trace,stdout);return fflush(stdout)==0;
+}
 int wmain(int argc,wchar_t **argv){
-  (void)argv;if(argc!=1)return 64;
+  if(argc==2&&!wcscmp(argv[1],L"--lab-parent-readback"))return lab_runner_parent_probe()?0:66;
+  if(argc!=1)return 64;
   SERVICE_TABLE_ENTRYW dispatch[]={{service_name,service_main},{NULL,NULL}};
   return StartServiceCtrlDispatcherW(dispatch)?0:65;
 }
