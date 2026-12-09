@@ -6,6 +6,28 @@ import type {LargeTransferBinding,LargeTransferIntent,LargeTransferFinalReceipt}
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const deny=(code:string):never=>{throw Error(code);};
 const MAX_RECEIPT=16384;
+// The direct store API is also a trust boundary. Copy only the original
+// primitive data fields before validation, serialization or any await.
+// Never execute accessors or retain an input object's toJSON/prototype.
+function snapshotFields<T extends object>(raw:Readonly<T>,strings:readonly (keyof T)[],numbers:readonly (keyof T)[],booleans:readonly (keyof T)[]=[]):Readonly<T>{
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))return deny('TRANSFER_RECEIPT_INVALID');
+  const copy:Record<PropertyKey,unknown>={};
+  for(const [keys,kind] of [[strings,'string'],[numbers,'number'],[booleans,'boolean']] as const){
+    for(const key of keys){
+      const d=Object.getOwnPropertyDescriptor(raw,key);
+      if(!d||!Object.hasOwn(d,'value')||typeof d.value!==kind||
+         kind==='number'&&(!Number.isSafeInteger(d.value)||d.value<0))return deny('TRANSFER_RECEIPT_INVALID');
+      copy[key]=d.value;
+    }
+  }
+  return Object.freeze(copy) as Readonly<T>;
+}
+const bindingSnapshot=(b:Readonly<LargeTransferBinding>)=>snapshotFields(b,['ownerId','projectId','sourceDeviceId','targetDeviceId','id','sourcePath','targetPath','stagePath','sha256'],['size']);
+const intentSnapshot=(p:Readonly<LargeTransferIntent>)=>snapshotFields(p,['kind','requestId','sha256'],['epoch','offset','length'],['dispatched']);
+function receiptSnapshot(raw:Readonly<LargeTransferFinalReceipt>):Readonly<LargeTransferFinalReceipt>{
+  const r=snapshotFields(raw,['jobId','requestId','targetDeviceId','targetPath','sha256','proof'],['epoch','size']);
+  return Object.freeze({jobId:r.jobId,requestId:r.requestId,epoch:r.epoch,targetDeviceId:r.targetDeviceId,targetPath:r.targetPath,size:r.size,sha256:r.sha256,proof:r.proof});
+}
 function receiptFor(b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>,r:LargeTransferFinalReceipt,key:KeyObject){
   return p.kind==='publish'&&p.dispatched===true&&p.offset===b.size&&p.length===0&&p.sha256===b.sha256&&
     p.requestId===r.requestId&&p.epoch===r.epoch&&verifyNativeTransferReceipt(b,r,key);
@@ -19,8 +41,10 @@ export class ProtectedTransferReceiptStore {
     if(!path.isAbsolute(root)||publicKey.type!=='public'||publicKey.asymmetricKeyType!=='ed25519'||typeof flush!=='function')deny('TRANSFER_RECEIPT_STORE_CONFIG_INVALID');
   }
   private file(p:Readonly<LargeTransferIntent>){if(!uuid.test(p.requestId))return deny('TRANSFER_RECEIPT_ID_INVALID');return path.join(this.root,p.requestId+'.json');}
-  async persist(b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>,r:Readonly<LargeTransferFinalReceipt>){
+  async persist(rawBinding:Readonly<LargeTransferBinding>,rawIntent:Readonly<LargeTransferIntent>,rawReceipt:Readonly<LargeTransferFinalReceipt>){
+    const b=bindingSnapshot(rawBinding),p=intentSnapshot(rawIntent),r=receiptSnapshot(rawReceipt);
     if(!receiptFor(b,p,r,this.publicKey))deny('TRANSFER_RECEIPT_INVALID');
+    // Serialize the same verified scalar snapshot, not caller-owned data.
     const file=this.file(p),data=Buffer.from(JSON.stringify(r),'utf8');
     if(data.length>MAX_RECEIPT)deny('TRANSFER_RECEIPT_TOO_LARGE');
     // Never overwrite an existing receipt or repair an ambiguous partial file.
@@ -46,7 +70,8 @@ export class ProtectedTransferReceiptStore {
       for(const s of [after,current])if(!s.isFile()||s.dev!==opened.dev||s.ino!==opened.ino||s.nlink!==1n||s.size!==opened.size||s.mtimeNs!==opened.mtimeNs||s.ctimeNs!==opened.ctimeNs)deny('TRANSFER_RECEIPT_STORE_CHANGED');
     }finally{await fd.close();}
   }
-  async lookup(b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>):Promise<LargeTransferFinalReceipt|undefined>{
+  async lookup(rawBinding:Readonly<LargeTransferBinding>,rawIntent:Readonly<LargeTransferIntent>):Promise<LargeTransferFinalReceipt|undefined>{
+    const b=bindingSnapshot(rawBinding),p=intentSnapshot(rawIntent);
     const file=this.file(p);let before;
     try{before=await fs.lstat(file,{bigint:true});}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw e;}
     if(!before.isFile()||before.nlink!==1n||before.size<1n||before.size>BigInt(MAX_RECEIPT))return deny('TRANSFER_RECEIPT_STORE_CHANGED');
@@ -59,8 +84,10 @@ export class ProtectedTransferReceiptStore {
       while(offset<bytes.length){const n=await fd.read(bytes,offset,bytes.length-offset,offset);if(!Number.isSafeInteger(n.bytesRead)||n.bytesRead<=0||n.bytesRead>bytes.length-offset)return deny('TRANSFER_RECEIPT_STORE_CHANGED');offset+=n.bytesRead;}
       const after=await fd.stat({bigint:true}),current=await fs.lstat(file,{bigint:true});
       for(const s of [after,current])if(!s.isFile()||s.dev!==opened.dev||s.ino!==opened.ino||s.nlink!==1n||s.size!==opened.size||s.mtimeNs!==opened.mtimeNs||s.ctimeNs!==opened.ctimeNs)return deny('TRANSFER_RECEIPT_STORE_CHANGED');
-      const r=JSON.parse(bytes.toString('utf8')) as LargeTransferFinalReceipt;
-      if(!r||Object.keys(r).sort().join(',')!=='epoch,jobId,proof,requestId,sha256,size,targetDeviceId,targetPath'||!receiptFor(b,p,r,this.publicKey))return deny('TRANSFER_RECEIPT_INVALID');
+      const raw=JSON.parse(bytes.toString('utf8')) as LargeTransferFinalReceipt;
+      if(!raw||Object.keys(raw).sort().join(',')!=='epoch,jobId,proof,requestId,sha256,size,targetDeviceId,targetPath')return deny('TRANSFER_RECEIPT_INVALID');
+      const r=receiptSnapshot(raw);
+      if(!receiptFor(b,p,r,this.publicKey))return deny('TRANSFER_RECEIPT_INVALID');
       // A previous persist may have failed AFTER writing the signed bytes but
       // BEFORE the namespace flush. Re-establish the barrier on the SAME
       // descriptor; a successful flush of a replaced name is not proof.
@@ -74,7 +101,7 @@ export class ProtectedTransferReceiptStore {
       const final=await fd.stat({bigint:true}),named=await fs.lstat(file,{bigint:true});
       if(!readback.equals(bytes))return deny('TRANSFER_RECEIPT_STORE_CHANGED');
       for(const s of [final,named])if(!s.isFile()||s.dev!==opened.dev||s.ino!==opened.ino||s.nlink!==1n||s.size!==opened.size||s.mtimeNs!==opened.mtimeNs||s.ctimeNs!==opened.ctimeNs)return deny('TRANSFER_RECEIPT_STORE_CHANGED');
-      return Object.freeze({...r});
+      return r;
     }finally{await fd.close();}
   }
 }

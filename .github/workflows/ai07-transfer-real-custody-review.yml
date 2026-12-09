@@ -34,13 +34,15 @@ jobs:
           test "$(git hash-object test/ai07/transfer-immutable-publication-receipt.test.cjs)" = fc54dacb9cab9f29956acacb0fdef7a802170f28
           test "$(git hash-object src/agent/native-transfer-io.ts)" = faaadab99afa205ccdff2791e0001fd1df7b0aa8
           test "$(git hash-object src/security/transfer-custody-evidence.ts)" = b5b635578652fe2ec76cb582974d1e87a1636f0e
+          test "$(git hash-object src/agent/native-transfer-publisher.ts)" = aa18070b05665bf6bdf92287310b581e57583f83
+          test "$(git hash-object test/ai07/transfer-target-namespace-lifetime.test.cjs)" = 68f42828116fb7d2483e2999ce77fce69d3e286e
           npm run typecheck
-      - name: New TARGET namespace and receipt barrier regressions only
+      - name: New original wire and receipt ingress regressions only
         shell: bash
         run: |
           set -euo pipefail
-          node --import tsx --test test/ai07/transfer-target-namespace-lifetime.test.cjs | tee "$RUNNER_TEMP/nx07-namespace.tap"
-          grep -Fx '# tests 6' "$RUNNER_TEMP/nx07-namespace.tap"
-          grep -Fx '# pass 6' "$RUNNER_TEMP/nx07-namespace.tap"
-          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-namespace.tap"
-          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-namespace.tap"
+          node --import tsx --test test/ai07/transfer-original-ingress.test.cjs | tee "$RUNNER_TEMP/nx07-ingress.tap"
+          grep -Fx '# tests 5' "$RUNNER_TEMP/nx07-ingress.tap"
+          grep -Fx '# pass 5' "$RUNNER_TEMP/nx07-ingress.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-ingress.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-ingress.tap"

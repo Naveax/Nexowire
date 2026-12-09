@@ -25,20 +25,24 @@ export async function executeNativeTransferWire(publisher:NativeTransferPublishe
     z.strictObject({}).parse(input);
     return {data:{maxHashBytes:nativeHashPolicy(),maxOffsetBytes:NATIVE_MAX_FILE_OFFSET}};
   }
-  const a=NativeTransferPublishSchema.parse(capability==='files.transfer.write_fenced'
-    ? (()=>{const w=NativeTransferWriteSchema.parse(input);return {binding:w.binding,lease:w.lease,intent:w.intent};})()
-    : input);
-  if(a.intent.requestId!==requestId||a.binding.targetDeviceId!==deviceId||a.intent.epoch!==a.lease.epoch)throw Error('NATIVE_TRANSFER_WIRE_SCOPE_MISMATCH');
+  // Snapshot the original wire operation once, before asynchronous path
+  // checks. Never reparse caller-owned payload after checking another
+  // binding/lease/intent. This is correspondence, not native custody.
+  const writing=capability==='files.transfer.write_fenced';
+  const w=writing?NativeTransferWriteSchema.parse(input):undefined;
+  const parsed=w??NativeTransferPublishSchema.parse(input);
+  const a=Object.freeze({binding:Object.freeze(parsed.binding),lease:Object.freeze(parsed.lease),intent:Object.freeze(parsed.intent)});
+  const contentBase64=w?.contentBase64,first=w?.first;
+  if(a.intent.requestId!==requestId||a.binding.targetDeviceId!==deviceId||a.intent.epoch!==a.lease.epoch||
+     a.intent.kind!==(writing?'write':'publish'))throw Error('NATIVE_TRANSFER_WIRE_SCOPE_MISMATCH');
   // Existing allowlist is mandatory in addition to the protected provider's
   // namespace admission. Reject aliases/reparse redirection of either path.
   for(const file of [a.binding.stagePath,a.binding.targetPath]){
     if(!path.isAbsolute(file)||await policy.resolveForCreate(file)!==path.resolve(file))throw Error('NATIVE_TRANSFER_PATH_DENIED');
   }
-  if(capability==='files.transfer.write_fenced'){
-    const w=NativeTransferWriteSchema.parse(input);
-    if(a.intent.kind!=='write')throw Error('NATIVE_TRANSFER_WIRE_SCOPE_MISMATCH');
-    return {data:await publisher.writeFenced(a.binding,a.lease,a.intent,w.contentBase64,w.first)};
+  if(writing){
+    if(typeof contentBase64!=='string'||typeof first!=='boolean')throw Error('NATIVE_TRANSFER_WIRE_SCOPE_MISMATCH');
+    return {data:await publisher.writeFenced(a.binding,a.lease,a.intent,contentBase64,first)};
   }
-  if(a.intent.kind!=='publish')throw Error('NATIVE_TRANSFER_WIRE_SCOPE_MISMATCH');
   return {data:await publisher.publishFenced(a.binding,a.lease,a.intent)};
 }
