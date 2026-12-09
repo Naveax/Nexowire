@@ -79,10 +79,11 @@ def main():
         root=Path(tmp);exe=root/'nx-scm-lab.exe';shutil.copyfile(sys.argv[1],exe)
         payload=root/'payload';payload.mkdir();sub=payload/'sub';sub.mkdir()
         (payload/'alpha.bin').write_bytes(b'alpha');(sub/'beta.bin').write_bytes(b'beta')
-        observer=len(sys.argv)==3 and sys.argv[2] in ('observer-only','ledger-view-only','process-view-only','transfer-process-only')
+        observer=len(sys.argv)==3 and sys.argv[2] in ('observer-only','ledger-view-only','process-view-only','transfer-process-only','observer-lifetime-only')
         ledger_view=observer and sys.argv[2]=='ledger-view-only'
         process_view=observer and sys.argv[2]=='process-view-only'
         transfer_view=observer and sys.argv[2]=='transfer-process-only'
+        lifetime_view=observer and sys.argv[2]=='observer-lifetime-only'
         if observer:
             (root/(sys.argv[2])).write_bytes(b'local fixture only')
             for n in range(16):(root/f'obs{n:02}.bin').write_bytes(f'observer-fixture-{n}'.encode('ascii'))
@@ -101,21 +102,37 @@ def main():
             for f in [root/(sys.argv[2]),*(root.glob('obs*.bin'))]:acl(f)
         for f in (exe,payload/'alpha.bin',sub/'beta.bin'):acl(f)
         if transfer_view:transfer_acl(root,'after')
+        # No transfer or sparse file prerequisite for observer lifetime.
+        # Read actual path DACL and file ID immediately before SCM start and
+        # after its native result for correlation; no additional mutation.
+        def parent_snapshot(label):
+            env={**os.environ,'NX_LAB_ACL_ROOT':str(root)}
+            p=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',
+                '$ErrorActionPreference="Stop"; foreach($p in @($env:NX_LAB_ACL_ROOT,(Join-Path $env:NX_LAB_ACL_ROOT "negative-parent"))){$a=Get-Acl -LiteralPath $p; Write-Output ($p+" "+$a.Sddl); & fsutil.exe file queryfileid $p; if($LASTEXITCODE -ne 0){throw "FILE_ID_FAILED"}}'],
+                env=env,capture_output=True,text=True,timeout=15)
+            print('NX_LAB_PATH_SNAPSHOT '+label+'\n'+p.stdout,flush=True)
+            if p.returncode:raise RuntimeError(('path snapshot',p.stderr))
         created=False
         try:
             run(SC,'create',SERVICE,'binPath=','"'+str(exe)+'"','start=','demand','type=','own','obj=','LocalSystem')
             created=True
             run(SC,'sidtype',SERVICE,'unrestricted')
             run(SC,'sdset',SERVICE,'D:(A;;GA;;;SY)(A;;GA;;;BA)')
+            if transfer_view:parent_snapshot('before-service-start')
             start=run(SC,'start',SERVICE,check=False)
             result=root/'result.txt';end=time.monotonic()+15
             while not result.exists() and time.monotonic()<end:time.sleep(.05)
             if not result.exists():raise RuntimeError((start.stdout,start.stderr,run(SC,'queryex',SERVICE,check=False).stdout))
             out=result.read_text(encoding='ascii');print(out,flush=True)
+            if transfer_view:
+                trace=root/'native-parent-trace.txt'
+                if trace.exists():print(trace.read_text(encoding='ascii'),flush=True)
+                parent_snapshot('after-native-result')
             expected=('NX_SCM_CUSTODY observer_five_stage_local_hold_distinct_raw_codec_and_early_exit_denial PASS' if observer else 'NX_SCM_CUSTODY measurement_late_file_late_subdirectory_sticky_and_unprovisioned_observer_denial PASS')
             if ledger_view:expected='NX_SCM_CUSTODY ledger_crt_duplicate_raw_identity_substitution_and_owner_lifetime PASS'
             if process_view:expected='NX_SCM_CUSTODY remote_process_object_ledger_and_exit_denial PASS'
             if transfer_view:expected='NX_SCM_CUSTODY transfer_4gib_source_empty_stage_remote_identity_original_owner_denial PASS'
+            if lifetime_view:expected='NX_SCM_CUSTODY observer_wrong_slot_early_close_explicit_finish_premature_finish_exit_5of5 PASS'
             assert out==expected
         finally:
             if created:

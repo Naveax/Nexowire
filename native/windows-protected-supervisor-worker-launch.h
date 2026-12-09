@@ -545,6 +545,26 @@ static BOOL nx_observer_process_ledger_finish(NX_OBSERVER_PROCESS_LEDGER *v){
   }
   return TRUE;
 }
+/* Private host hook correspondence only. These are not a dispatcher or an
+ * authenticated session. The existing host must bind the actual peer,
+ * session, nonce and request before using them; a supplied numeric value
+ * can never replace the host's fixed remote slot. */
+static BOOL nx_observer_process_ledger_presented_live(NX_OBSERVER_PROCESS_LEDGER *v,HANDLE presented){
+  if(!v||!presented||presented!=v->remote)return nx_observer_process_fail(v);
+  return nx_observer_process_ledger_live(v);
+}
+static BOOL nx_observer_process_ledger_presented_stage(NX_OBSERVER_PROCESS_LEDGER *v,HANDLE presented,
+    NX_INSTALLER_OBSERVER_STAGE stage,NX_INSTALLER_LOCAL_HELD_MEASUREMENT *out){
+  if(out)SecureZeroMemory(out,sizeof(*out));
+  NX_INSTALLER_LOCAL_HELD_MEASUREMENT next={0};
+  if(!out||!nx_observer_process_ledger_presented_live(v,presented)||
+     !nx_installer_observer_hold_stage(v->hold,stage,&next)||
+     !nx_observer_process_ledger_presented_live(v,presented))return nx_observer_process_fail(v);
+  *out=next;return TRUE;
+}
+static BOOL nx_observer_process_ledger_presented_finish(NX_OBSERVER_PROCESS_LEDGER *v,HANDLE presented){
+  return nx_observer_process_ledger_presented_live(v,presented)&&nx_observer_process_ledger_finish(v);
+}
 /* Transfer readback custody, separate from installer ledger and its 256MiB
  * hash policy. The existing role-specific provider must authenticate peer,
  * registration, original operation and independently accepted anchor/fence.
@@ -749,7 +769,14 @@ static BOOL nx_transfer_target_stage_pin_parent(NX_TRANSFER_TARGET_STAGE_READBAC
   t->parent_check=NX_PARENT_FILE_ID;
   if(!GetFileInformationByHandleEx(dir,FileIdInfo,&id,sizeof(id))){t->parent_error=GetLastError();goto fail;}
   t->parent_check=NX_PARENT_ID_MISMATCH;if(!nx_r6_archive_same_id(&id,expected))goto fail;
-  t->parent_check=NX_PARENT_ACL;if(!nx_supervisor_protected_file_acl(dir))goto fail;
+  t->parent_check=NX_PARENT_ACL;
+  BOOL acl_ok=nx_supervisor_protected_file_acl(dir);
+#ifdef NX_TRANSFER_PARENT_LAB_INSPECT
+  /* Compile-time disposable fixture diagnostics only, never an admission
+   * callback. Inspect the SAME live handle, before closing it. */
+  NX_TRANSFER_PARENT_LAB_INSPECT(dir,expected,&id,acl_ok);
+#endif
+  if(!acl_ok)goto fail;
   t->parent=*expected;t->parent_acl=dir;t->parent_check=NX_PARENT_OK;return TRUE;
 fail:
   CloseHandle(dir);return FALSE;

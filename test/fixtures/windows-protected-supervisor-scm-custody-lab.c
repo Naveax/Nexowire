@@ -6,7 +6,11 @@
 #include <io.h>
 #include <fcntl.h>
 #include "windows-recovery-precise-clock-load-custody.h"
+#include <sddl.h>
+static void lab_parent_inspect(HANDLE,const FILE_ID_INFO *,const FILE_ID_INFO *,BOOL);
+#define NX_TRANSFER_PARENT_LAB_INSPECT lab_parent_inspect
 #include "../../native/windows-protected-supervisor-worker-launch.h"
+#undef NX_TRANSFER_PARENT_LAB_INSPECT
 static wchar_t service_name[]=L"NexowireProtectedSupervisorLab";
 static SERVICE_STATUS_HANDLE status_handle;
 static SERVICE_STATUS service_status={0};
@@ -190,7 +194,12 @@ static BOOL lab_process_view(NX_SCM_IDENTITY *identity,const wchar_t *root,const
   }else if(scenario!=4)goto done;
   if(scenario!=4){
     if(nx_observer_process_ledger_close(&view)||!view.guard||!view.process||!view.job||!view.ancestor_count||
-       !owner.observer_cleanup_pending||swprintf_s(file,PATH_CAP,L"%ls\\obs13.bin",parent)<0||!lab_write_denied(file))goto done;
+       !owner.observer_cleanup_pending||!nx_installer_same_kernel_file(view.guard,files[13].file)||
+       view.ancestor_count!=files[13].ancestor_count||
+       swprintf_s(file,PATH_CAP,L"%ls\\obs13.bin",parent)<0||!lab_write_denied(file))goto done;
+    for(DWORD n=0;n<view.ancestor_count;n++)
+      if(!nx_installer_same_kernel_file(view.ancestors[n],files[13].ancestors[n]))goto done;
+    if(nx_observer_process_ledger_close(&view)||!owner.observer_cleanup_pending||!view.guard)goto done;
     if(scenario!=2){nx_worker_launch_close(&owner);if(!owner.observer_cleanup_pending||!view.guard)goto done;}
   }
   if(!TerminateProcess(pi.hProcess,1)||WaitForSingleObject(pi.hProcess,1000)!=WAIT_OBJECT_0)goto done;
@@ -212,37 +221,28 @@ done:
  * no transfer mutation. Actual 4GiB sparse object is supplied by LAB runner. */
 static const char *transfer_failure="TRANSFER_SETUP_DENIED";
 static char transfer_detail[256];
-/* LAB diagnostics only. No SID/path output, no policy bypass. */
-static void lab_parent_failure(NX_TRANSFER_TARGET_STAGE_READBACK *t,const wchar_t *parent){
-  DWORD rc=0,reason=0,mask=0;PSECURITY_DESCRIPTOR sd=NULL;PSID owner=NULL;PACL dacl=NULL;
-  SECURITY_DESCRIPTOR_CONTROL control=0;DWORD revision=0;
-  HANDLE dir=CreateFileW(parent,READ_CONTROL|FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
-  if(dir==INVALID_HANDLE_VALUE){rc=GetLastError();reason=1;goto done;}
-  rc=GetSecurityInfo(dir,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,NULL,&dacl,NULL,&sd);
-  if(rc||!sd||!IsValidSecurityDescriptor(sd)){reason=2;goto done;}
-  if(!nx_supervisor_trusted_sid(owner)){reason=3;goto done;}
-  if(!dacl||!IsValidAcl(dacl)){reason=4;goto done;}
-  if(!GetSecurityDescriptorControl(sd,&control,&revision)||!(control&SE_DACL_PROTECTED)){reason=5;goto done;}
-  const DWORD writes=FILE_ADD_FILE|FILE_ADD_SUBDIRECTORY|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES|
-    FILE_DELETE_CHILD|DELETE|WRITE_DAC|WRITE_OWNER|GENERIC_WRITE|GENERIC_ALL;
-  for(DWORD n=0;n<dacl->AceCount;n++){
-    void *raw=NULL;if(!GetAce(dacl,n,&raw)||!raw){reason=6;break;}
-    ACE_HEADER *head=(ACE_HEADER*)raw;
-    if((head->AceType!=ACCESS_ALLOWED_ACE_TYPE&&head->AceType!=ACCESS_DENIED_ACE_TYPE)||
-       head->AceSize<sizeof(ACCESS_ALLOWED_ACE)){reason=7;break;}
-    ACCESS_ALLOWED_ACE *ace=(ACCESS_ALLOWED_ACE*)raw;PSID sid=(PSID)&ace->SidStart;
-    if(!IsValidSid(sid)||GetLengthSid(sid)>(DWORD)head->AceSize-(DWORD)FIELD_OFFSET(ACCESS_ALLOWED_ACE,SidStart)){reason=8;break;}
-    if(head->AceType==ACCESS_ALLOWED_ACE_TYPE&&(ace->Mask&writes)&&!nx_supervisor_trusted_sid(sid)){
-      reason=9;mask=ace->Mask;break;
-    }
+/* Diagnostics of the exact native ACL handle, no reopen, no decision
+ * override. FileIdInfo + full owner/DACL SDDL for disposable LAB objects. */
+static char parent_trace[16384];
+static size_t parent_trace_len;
+static void lab_parent_inspect(HANDLE dir,const FILE_ID_INFO *expected,const FILE_ID_INFO *id,BOOL accepted){
+  PSECURITY_DESCRIPTOR sd=NULL;PSID owner=NULL;PACL dacl=NULL;LPWSTR sddl=NULL;
+  DWORD rc=GetSecurityInfo(dir,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,
+    &owner,NULL,&dacl,NULL,&sd);
+  wchar_t fileid[33],expectedid[33],path[PATH_CAP+4];
+  nx_worker_hex(id->FileId.Identifier,16,fileid);
+  nx_worker_hex(expected->FileId.Identifier,16,expectedid);
+  BOOL path_ok=nx_scm_held_path(dir,path,(DWORD)(sizeof(path)/sizeof(path[0])));
+  BOOL sddl_ok=rc==ERROR_SUCCESS&&sd&&ConvertSecurityDescriptorToStringSecurityDescriptorW(sd,SDDL_REVISION_1,
+    OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&sddl,NULL);
+  if(parent_trace_len<sizeof(parent_trace)-1){
+    int n=sprintf_s(parent_trace+parent_trace_len,sizeof(parent_trace)-parent_trace_len,
+      "NX_LAB_NATIVE_PARENT accepted=%u acl_rc=%lu volume=%016llx fileid=%ls expected_volume=%016llx expected_fileid=%ls path=%ls sddl=%ls\n",
+      (unsigned)accepted,(unsigned long)rc,(unsigned long long)id->VolumeSerialNumber,fileid,
+      (unsigned long long)expected->VolumeSerialNumber,expectedid,path_ok?path:L"UNAVAILABLE",sddl_ok?sddl:L"UNAVAILABLE");
+    if(n>0)parent_trace_len+=(size_t)n;
   }
-done:
-  if(sd)LocalFree(sd);
-  if(dir!=INVALID_HANDLE_VALUE)CloseHandle(dir);
-  sprintf_s(transfer_detail,sizeof(transfer_detail),"TRANSFER_PARENT_PIN_DENIED predicate=%u win32=%lu acl_rc=%lu acl_reason=%lu ace_mask=%08lx",
-    (unsigned)t->parent_check,(unsigned long)t->parent_error,(unsigned long)rc,(unsigned long)reason,(unsigned long)mask);
-  transfer_failure=transfer_detail;
+  if(sddl)LocalFree(sddl);if(sd)LocalFree(sd);
 }
 static BOOL lab_transfer_process(NX_SCM_IDENTITY *identity,const wchar_t *parent){
   NX_TRANSFER_SOURCE_READBACK source={0};NX_TRANSFER_TARGET_STAGE_READBACK target={0};
@@ -276,7 +276,11 @@ static BOOL lab_transfer_process(NX_SCM_IDENTITY *identity,const wchar_t *parent
   }
   if(negative.parent_check!=NX_PARENT_ACL)goto done;
   transfer_failure="TRANSFER_PARENT_PIN_DENIED";
-  if(!nx_transfer_target_stage_pin_parent(&target,stage,&parent_id)){lab_parent_failure(&target,parent);goto done;}
+  if(!nx_transfer_target_stage_pin_parent(&target,stage,&parent_id)){
+    sprintf_s(transfer_detail,sizeof(transfer_detail),"TRANSFER_PARENT_PIN_DENIED predicate=%u win32=%lu",
+      (unsigned)target.parent_check,(unsigned long)target.parent_error);
+    transfer_failure=transfer_detail;goto done;
+  }
   transfer_failure="TRANSFER_OVER_POLICY_ACCEPTED";
   if(nx_transfer_read_object_open(&over,path,&source_id,NX_TRANSFER_DEFAULT_BYTES+1,NX_TRANSFER_DEFAULT_BYTES))goto done;
   transfer_failure="TRANSFER_SOURCE_LOCAL_HOLD_DENIED";
@@ -377,9 +381,20 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   if(GetFileAttributesW(transfer_marker)!=INVALID_FILE_ATTRIBUTES){
     out="TRANSFER_PROCESS_READBACK_DENIED";
     if(!lab_transfer_process(&identity,parent)){out=transfer_failure;goto done;}
-    out="OBSERVER_FAILURE_LIFETIME_DENIED";
-    for(DWORD scenario=0;scenario<5;scenario++)if(!lab_process_view(&identity,root,parent,pins,scenario))goto done;
     out="NX_SCM_CUSTODY transfer_4gib_source_empty_stage_remote_identity_original_owner_denial PASS";
+    goto done;
+  }
+  wchar_t lifetime_marker[PATH_CAP];
+  if(swprintf_s(lifetime_marker,PATH_CAP,L"%ls\\observer-lifetime-only",parent)<0)goto done;
+  if(GetFileAttributesW(lifetime_marker)!=INVALID_FILE_ATTRIBUTES){
+    static char scenario_result[96];
+    for(DWORD scenario=0;scenario<5;scenario++){
+      if(!lab_process_view(&identity,root,parent,pins,scenario)){
+        sprintf_s(scenario_result,sizeof(scenario_result),"OBSERVER_FAILURE_LIFETIME_DENIED scenario=%lu",(unsigned long)scenario);
+        out=scenario_result;goto done;
+      }
+    }
+    out="NX_SCM_CUSTODY observer_wrong_slot_early_close_explicit_finish_premature_finish_exit_5of5 PASS";
     goto done;
   }
   if(GetFileAttributesW(process_marker)!=INVALID_FILE_ATTRIBUTES){
@@ -441,7 +456,13 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   out="NX_SCM_CUSTODY measurement_late_file_late_subdirectory_sticky_and_unprovisioned_observer_denial PASS";
 done:
   nx_scm_inventory_close(&third);nx_scm_inventory_close(&second);nx_scm_inventory_close(&inventory);nx_scm_identity_close(&identity);
-  RemoveDirectoryW(late);DeleteFileW(extra);lab_write(result,out);
+  RemoveDirectoryW(late);DeleteFileW(extra);
+  if(parent_trace_len){
+    wchar_t trace[PATH_CAP];
+    if(swprintf_s(trace,PATH_CAP,L"%ls\\native-parent-trace.txt",parent)<0||!lab_write(trace,parent_trace))
+      out="NATIVE_PARENT_TRACE_WRITE_DENIED";
+  }
+  lab_write(result,out);
   Sleep(200);
   report_status(SERVICE_STOPPED,!strncmp(out,"NX_SCM_CUSTODY ",15)?0:ERROR_INVALID_DATA);
 }
