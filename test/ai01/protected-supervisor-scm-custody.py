@@ -158,6 +158,10 @@ def main():
                 print('NX_LAB_RESULT_READ_DENIED_AFTER_STOPPED',e.winerror,run(ICACLS,str(result),check=False).stdout,flush=True)
                 raise
             print(out,flush=True)
+            if node_view:
+                trace=root/'node-receiver-trace.txt'
+                if not trace.exists():raise RuntimeError('missing Node receiver trace')
+                print(trace.read_text(encoding='ascii'),flush=True)
             if transfer_view:
                 trace=root/'native-parent-trace.txt'
                 if trace.exists():print(trace.read_text(encoding='ascii'),flush=True)
