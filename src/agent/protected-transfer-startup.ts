@@ -114,22 +114,31 @@ export function createTransferRuntimeLeaseAuthority(transport:HelperSelectionLea
  * from the outer admission. A local drain is not authenticated native proof.
  * A guard must await both callbacks while holding original native custody. */
 export function guardProtectedTransferRuntime(runtimeDrain:ProtectedRuntimeDrain,
-  guard:Parameters<typeof createProtectedNativeTransferAdmission>[1]):Parameters<typeof createProtectedNativeTransferAdmission>[1]{
+  guard:Parameters<typeof createProtectedNativeTransferAdmission>[1],
+  checkActive?:()=>Promise<void>):Parameters<typeof createProtectedNativeTransferAdmission>[1]{
   return async(b,l,p,claim,effect,contentBase64,settleCompletedWhileHeld)=>{
     let called=false,completed=false,settlementCalled=false,settlementDone=false,active=true,invalid=false;
     const reject=():never=>{invalid=true;runtimeDrain.markUnknown();throw Error('PROTECTED_RUNTIME_CALLBACK_INVALID');};
     try{
+      if(checkActive)await checkActive();
       await guard(b,l,p,claim,async()=>{
         if(!active||called||invalid)reject();called=true;
         await runtimeDrain.run(effect);
         if(!active||invalid)reject();completed=true;
       },contentBase64,async()=>{
         if(!active||!completed||settlementCalled||invalid)reject();settlementCalled=true;
-        await runtimeDrain.run(settleCompletedWhileHeld);
+        await runtimeDrain.run(async()=>{
+          if(checkActive)await checkActive();
+          if(!active||invalid)reject();
+          await settleCompletedWhileHeld();
+          if(checkActive)await checkActive();
+        });
         if(!active||invalid)reject();settlementDone=true;
       });
       if(!called||!completed||!settlementCalled||!settlementDone||invalid)
         throw Error('PROTECTED_RUNTIME_EFFECT_UNCONFIRMED');
+      if(checkActive)await checkActive();
+      if(invalid)reject();
     }catch(error){runtimeDrain.markUnknown();throw error;}
     finally{active=false;}
   };
@@ -162,7 +171,6 @@ export async function runProtectedTransferNativeAgent(config:ProtectedTransferNa
   const store=createWindowsTransferHelperArtifactStore(config.publisher.assertInstalledRuntime);
   const client=new ProtectedTransferAuthorityClient(config.tls);
   const runtimeDrain=new ProtectedRuntimeDrain();
-  const admission=createProtectedNativeTransferAdmission(client,guardProtectedTransferRuntime(runtimeDrain,config.withProtectedEffect));
   const helperAuthority=createTransferRuntimeLeaseAuthority(new ProtectedHelperSelectionClient(config.helperSelection));
   return withVerifiedTransferHelper(helperAuthority,store,async (binding,scope)=>{
     const check=async()=>{
@@ -170,6 +178,10 @@ export async function runProtectedTransferNativeAgent(config:ProtectedTransferNa
       await assertSelectedTransferHelper(helperAuthority,binding);
       await scope.assertActive();
     };
+    // The actual selected runtime lease spans effect, settlement RPC and
+    // guard finish. The OS owner still must retain its original native
+    // process/job/namespace; a live Helper lease is not that proof.
+    const admission=createProtectedNativeTransferAdmission(client,guardProtectedTransferRuntime(runtimeDrain,config.withProtectedEffect,check));
     const runtime=await createWindowsProtectedTransferPublisher({...config.publisher,...binding,
       async assertInstalledRuntime(){await check();await config.publisher.assertInstalledRuntime();await check();},
       authority:{async admit(b,l,p,effect,contentBase64){

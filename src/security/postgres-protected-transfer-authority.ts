@@ -343,13 +343,33 @@ export class PostgresProtectedTransferAuthority implements ProtectedTransferAuth
  * Do not use as a standalone proof of revoke completion. */
 export function composeTransferDrainObserver(config:{pool:DispatchStorePool;authorityId:string;verifyNativeDrain:(request:{ownerId:string;deviceId:string},signal?:AbortSignal)=>Promise<boolean>}){
   if(!uuid.test(config.authorityId)||typeof config.pool?.connect!=='function'||typeof config.verifyNativeDrain!=='function')return deny('TRANSFER_PG_DRAIN_CONFIG_INVALID');
-  return async(request:{ownerId:string;deviceId:string},signal?:AbortSignal)=>{
+  const pool=config.pool,authorityId=config.authorityId,verifyNativeDrain=config.verifyNativeDrain;
+  const query="SELECT COUNT(*)::bigint AS n FROM transfer_authority.jobs j WHERE j.authority_id=$1 AND (j.source_device_id=$2 OR j.target_device_id=$2) AND (j.pending_id IS NOT NULL OR EXISTS(SELECT 1 FROM transfer_authority.claims c WHERE c.job_id=j.id AND c.state NOT IN ('APPLIED','NO_EFFECT')))";
+  const observe=async(input:{ownerId:string;deviceId:string},signal?:AbortSignal)=>{
+    const request=Object.freeze({...input});
     if(signal?.aborted||!uuid.test(request.ownerId)||!uuid.test(request.deviceId))return false;
-    const db=await config.pool.connect();
+    const db=await pool.connect();let begun=false,destroy=false;
     try{
       if(signal?.aborted)return false;
-      const row=(await db.query("SELECT COUNT(*)::bigint AS n FROM transfer_authority.jobs j WHERE j.authority_id=$1 AND (j.source_device_id=$2 OR j.target_device_id=$2) AND (j.pending_id IS NOT NULL OR EXISTS(SELECT 1 FROM transfer_authority.claims c WHERE c.job_id=j.id AND c.state NOT IN ('APPLIED','NO_EFFECT')))",[config.authorityId,request.deviceId])).rows[0];
-      return !signal?.aborted&&integer(row?.n)===0&&await config.verifyNativeDrain(request,signal)===true&&!signal?.aborted;
-    }finally{db.release();}
+      await db.query('BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY');begun=true;
+      await db.query("SET LOCAL statement_timeout='1500ms'");
+      await db.query("SET LOCAL lock_timeout='750ms'");
+      const clear=async()=>{
+        if(signal?.aborted)return false;
+        const rows=(await db.query(query,[authorityId,request.deviceId])).rows;
+        return rows.length===1&&integer(rows[0]?.n)===0&&!signal?.aborted;
+      };
+      // Existing CORE owns the authority lock. Never take it again or
+      // infer native drain from an empty ledger. Recheck after observation.
+      return await clear()&&await verifyNativeDrain(request,signal)===true&&await clear();
+    }catch{destroy=true;return false;}
+    finally{
+      if(begun&&!destroy)try{await db.query('ROLLBACK');}catch{destroy=true;}
+      db.release(destroy);
+      if(destroy)throw Error('TRANSFER_PG_DRAIN_CONNECTION_UNVERIFIED');
+    }
+  };
+  return async(request:{ownerId:string;deviceId:string},signal?:AbortSignal)=>{
+    try{return await observe(request,signal)===true&&!signal?.aborted;}catch{return false;}
   };
 }
