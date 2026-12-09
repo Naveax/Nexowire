@@ -1,0 +1,50 @@
+name: AI02 publisher receipt settlement delta
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - '.github/workflows/ai02-publisher-receipt-settlement-union.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-publisher-receipt-settlement-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  receipt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact donor and unchanged startup pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD:src/agent/native-transfer-publisher.ts)" = aa18070b05665bf6bdf92287310b581e57583f83
+          test "$(git rev-parse HEAD:src/agent/protected-transfer-receipt-store.ts)" = b86b49a545cc11cc86a69552643bbc97096b4bdc
+          test "$(git rev-parse HEAD:src/agent/protected-transfer-startup.ts)" = a1c611e87ef2642722dc5c8367bae1ddeaf462d3
+          test "$(git rev-parse HEAD:src/agent/windows-protected-transfer-publisher.ts)" = 993c27f21da46cdf5949657b33c79b85b7d55961
+          test "$(git rev-parse HEAD:src/security/protected-transfer-authority.ts)" = 27fd416e802ccef33011598f51c6736870fb89e8
+          test "$(git rev-parse HEAD:src/security/postgres-protected-transfer-authority.ts)" = 4689119fd07a609fde8095f384c9e16d7539d00d
+          test "$(git rev-parse HEAD:src/security/protected-helper-services-startup.ts)" = b16c33a6e0152fc13800dd30c86671656b9b7989
+          test "$(git rev-parse HEAD:src/security/protected-transfer-services-startup.ts)" = 52bf8018868581740792c1921d97ec65a4dd3b9b
+          test "$(git rev-parse HEAD:src/mcp/durable-large-transfer.ts)" = f4a64f573d636a35ab525376310769f0753cdeee
+          test "$(git rev-parse HEAD:src/security/recovery-provider-runtime-admission.ts)" = f9ae948336ba49916e166f3c44ebf9a943538b23
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: New receipt barrier to original settlement regression only
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          node --import tsx --test test/ai02/publisher-receipt-settlement-union.test.cjs | tee "$RUNNER_TEMP/nx02-receipt-settlement.tap"
+          grep -Fx '# tests 2' "$RUNNER_TEMP/nx02-receipt-settlement.tap"
+          grep -Fx '# pass 2' "$RUNNER_TEMP/nx02-receipt-settlement.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx02-receipt-settlement.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx02-receipt-settlement.tap"
+          grep -Fx '# NX02_RECEIPT_BARRIER_OR_REPLACEMENT_SETTLEMENT_HOLD PASS' "$RUNNER_TEMP/nx02-receipt-settlement.tap"
+          grep -Fx '# NX02_RECEIPT_BARRIER_SETTLED_FINISH_UNKNOWN PASS' "$RUNNER_TEMP/nx02-receipt-settlement.tap"
