@@ -42,7 +42,50 @@ static BOOL lab_negative(const PROCESS_INFORMATION *pi,HANDLE job,DWORD session,
   nx_managed_root_custody_close(&c);
   return ok;
 }
-int main(void){
+/* New narrow final-stop case. The fixture never creates a release marker.
+ * Actual parent process handle, actual cancellation marker and exact
+ * suspended root; this tests only the read-only final decision helper. */
+static int lab_final_stop(void){
+  HANDLE job=lab_job(),parent=NULL,marker=INVALID_HANDLE_VALUE;
+  PROCESS_INFORMATION pi={0};
+  NX_MANAGED_ROOT_CUSTODY c={0};
+  wchar_t root[MAX_PATH]={0},cancel[MAX_PATH]={0};
+  DWORD session=0;
+  BOOL ownerLost=TRUE,stop=TRUE,ownPath=FALSE;
+  int result=1;
+  DWORD n=GetTempPathW(MAX_PATH,root);
+  if(!n||n>=MAX_PATH||!GetTempFileNameW(root,L"nxs",0,cancel))goto done;
+  ownPath=TRUE;
+  if(!DeleteFileW(cancel))goto done;
+  parent=OpenProcess(SYNCHRONIZE,FALSE,GetCurrentProcessId());
+  if(!job||!parent||!ProcessIdToSessionId(GetCurrentProcessId(),&session)||!lab_root(job,&pi)||
+     !nx_managed_root_custody_attach(&c,&pi,job,session))goto done;
+  if(!nx_managed_root_final_stop(&c,&pi,job,session,parent,cancel,&ownerLost,&stop)||ownerLost||stop)goto done;
+  marker=CreateFileW(cancel,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
+  if(marker==INVALID_HANDLE_VALUE)goto done;
+  if(!FlushFileBuffers(marker))goto done;
+  CloseHandle(marker);marker=INVALID_HANDLE_VALUE;
+  if(!nx_managed_root_final_stop(&c,&pi,job,session,parent,cancel,&ownerLost,&stop)||ownerLost||!stop)goto done;
+  puts("NX_AI05_FINAL_STOP_AFTER_CUSTODY PASS");
+  if(!DeleteFileW(cancel))goto done;
+  if(!terminate_and_observe_empty(job,pi.hProcess,125))goto done;
+  if(nx_managed_root_final_stop(&c,&pi,job,session,parent,cancel,&ownerLost,&stop)||!c.failed||!stop)goto done;
+  puts("NX_AI05_FINAL_CUSTODY_EXIT_DENIED_NO_RESUME PASS");
+  result=0;
+done:
+  if(marker!=INVALID_HANDLE_VALUE)CloseHandle(marker);
+  if(ownPath)DeleteFileW(cancel);
+  if(pi.hProcess&&job)(void)terminate_and_observe_empty(job,pi.hProcess,125);
+  nx_managed_root_custody_close(&c);
+  if(pi.hThread)CloseHandle(pi.hThread);
+  if(pi.hProcess)CloseHandle(pi.hProcess);
+  if(parent)CloseHandle(parent);
+  if(job)CloseHandle(job);
+  return result;
+}
+int main(int argc,char **argv){
+  if(argc==2&&!strcmp(argv[1],"--final-stop-only"))return lab_final_stop();
+  if(argc!=1)return 64;
   HANDLE job=lab_job(),other=lab_job();
   PROCESS_INFORMATION pi={0},foreign={0},wrong={0};
   NX_MANAGED_ROOT_CUSTODY c={0};

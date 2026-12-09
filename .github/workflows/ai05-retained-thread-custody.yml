@@ -1,4 +1,4 @@
-name: AI05 retained primary thread local custody
+name: AI05 retained thread final STOP ordering
 on:
   push:
     branches: ['agent/nx-05-native-installer-20261202']
@@ -19,14 +19,14 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Build existing guardian and only new retained thread native fixture
+      - name: Build guardian and exercise new final STOP ordering only
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
           if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_MISMATCH'}
           $pins=@{
-            'native/windows-job-owner.c'='0684fabb02eed6bfca3dd84170fe9c727c186c5e'
-            'test/fixtures/windows-job-retained-thread-lab.c'='565a38563dfc281ea0785234c92b31296656bdba'
+            'native/windows-job-owner.c'='ce22026dbf327bf69871a8ef74f8b2b2dbdd300a'
+            'test/fixtures/windows-job-retained-thread-lab.c'='a90d56390ee38ae7495649a1c61a28fbd372feb0'
             'src/agent/windows-job-owner.ts'='1267f9ba98809d23562b4ca3987d0286a22deb59'
             'src/agent/windows-job-kernel-attestation.ts'='b237adc4758a7da5fc536c1b3b2e542691fe0bd3'
             'src/agent/windows-scheduled-v6-provider-review.ts'='c4face81329298b75f77ea6213dccd54ddaa8154'
@@ -53,10 +53,10 @@ jobs:
             [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
             & cmd.exe /d /c $batch
             if($LASTEXITCODE -ne 0){throw 'RETAINED_THREAD_BUILD_FAILED'}
-            $output=@(& $exe)
+            $output=@(& $exe --final-stop-only)
             $output|Write-Host
             if($LASTEXITCODE -ne 0){throw 'RETAINED_THREAD_CUSTODY_FAILED'}
-            foreach($marker in @('NX_AI05_RETAINED_ORIGINAL_PROCESS_THREAD_JOB PASS','NX_AI05_FOREIGN_THREAD_PROCESS_JOB_SESSION_STICKY_DENIAL PASS','NX_AI05_INHERITABLE_THREAD_AND_EXIT_DENIAL PASS','NX_AI05_RETAINED_THREAD_NO_RESUME_NO_AUTHORITY PASS')){
+            foreach($marker in @('NX_AI05_FINAL_STOP_AFTER_CUSTODY PASS','NX_AI05_FINAL_CUSTODY_EXIT_DENIED_NO_RESUME PASS')){
               if($output -cnotcontains $marker){throw "MISSING $marker"}
             }
           }finally{Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop}

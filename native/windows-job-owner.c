@@ -406,6 +406,20 @@ static BOOL cancellation_pending(const wchar_t *file){
   return GetLastError()!=ERROR_FILE_NOT_FOUND;
 }
 
+/* Keep the existing final STOP/owner-loss observation after custody queries.
+ * This is local fail-closed observation only, not an atomic independent
+ * release or proof against a stop racing the actual kernel resume. */
+static BOOL nx_managed_root_final_stop(NX_MANAGED_ROOT_CUSTODY *c,
+    const PROCESS_INFORMATION *pi,HANDLE job,DWORD session,HANDLE parent,
+    const wchar_t *cancelPath,BOOL *ownerLost,BOOL *stop){
+  if(!parent||!cancelPath||!ownerLost||!stop)return FALSE;
+  *ownerLost=TRUE;*stop=TRUE;
+  if(!nx_managed_root_custody_live(c,pi,job,session))return FALSE;
+  *ownerLost=WaitForSingleObject(parent,0)!=WAIT_TIMEOUT;
+  *stop=*ownerLost||cancellation_pending(cancelPath);
+  return TRUE;
+}
+
 static BOOL terminate_and_observe_empty(HANDLE job,HANDLE root,DWORD reason){
   if(!TerminateJobObject(job,reason))return FALSE;
   ULONGLONG start=GetTickCount64();
@@ -686,19 +700,22 @@ int main(void){
   }
   DWORD reason=0; // 0 natural, 1 requested stop, 2 timeout, 3 owner loss
   BOOL empty=FALSE;
-  BOOL ownerLost=parent && WaitForSingleObject(parent,0)!=WAIT_TIMEOUT;
-  if(managed && (ownerLost || cancellation_pending(cancelPath))){
+  BOOL ownerLost=FALSE,stop=FALSE;
+  if(managed){
+    if(!nx_managed_root_final_stop(&custody,&pi,job,session,parent,cancelPath,&ownerLost,&stop)){
+      diagnostic(L"managed_root_custody_before_existing_resume");
+      if(terminalFile!=INVALID_HANDLE_VALUE)CloseHandle(terminalFile);
+      (void)terminate_and_observe_empty(job,pi.hProcess,79);
+      nx_managed_root_custody_close(&custody);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
+      if(parent)CloseHandle(parent);
+      return 512;
+    }
+  }else ownerLost=parent && WaitForSingleObject(parent,0)!=WAIT_TIMEOUT;
+  if(managed && stop){
     // The release handshake succeeded, but STOP raced the first resume.
     // Never run the suspended root just to obtain a terminal observation.
     reason=ownerLost?3:1;
     empty=terminate_and_observe_empty(job,pi.hProcess,ownerLost?78:125);
-  }else if(managed&&!nx_managed_root_custody_live(&custody,&pi,job,session)){
-    diagnostic(L"managed_root_custody_before_existing_resume");
-    if(terminalFile!=INVALID_HANDLE_VALUE)CloseHandle(terminalFile);
-    (void)terminate_and_observe_empty(job,pi.hProcess,79);
-    nx_managed_root_custody_close(&custody);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
-    if(parent)CloseHandle(parent);
-    return 512;
   }else if(ownerLost || ResumeThread(pi.hThread)!=1){
     diagnostic(L"resume");
     if(terminalFile!=INVALID_HANDLE_VALUE)CloseHandle(terminalFile);
