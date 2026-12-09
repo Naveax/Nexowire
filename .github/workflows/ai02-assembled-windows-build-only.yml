@@ -1,0 +1,203 @@
+name: AI02 assembled Windows build only (no effect)
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - '.github/workflows/ai02-assembled-windows-build-only.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-windows-build-only-7188ab1eeddb70dc6b3974e5382348d0a55b9d31
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7188ab1eeddb70dc6b3974e5382348d0a55b9d31
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          architecture: x64
+      - name: Exact assembled checkout and source pins
+        id: pins
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD).Trim() -cne '7188ab1eeddb70dc6b3974e5382348d0a55b9d31') {throw 'SOURCE_HEAD'}
+          if ((git rev-parse 'HEAD^{tree}').Trim() -cne '2bf407c9cb9ffe781c17aec3820a3feeea640972') {throw 'SOURCE_TREE'}
+          $pins=[ordered]@{
+            'native/windows-protected-supervisor-worker-launch.h'='766a0669be799b23d73d1b0b4dee114d5cab7cc3'
+            'native/windows-protected-supervisor-service-custody.h'='fd607214c0749cfadb5b3cc9747e37f429c79683'
+            'native/windows-protected-supervisor.h'='d4cc46358cbddb991c1cb9f88f3671d1d403938b'
+            'native/windows-protected-supervisor-worker.c'='ffcbf9d3abe509c27dd61b7d42e2c8cf16249f9b'
+            'src/security/protected-supervisor-transport.py'='8507df6133094238128641ca94261459ebe3b65c'
+            'scripts/build-windows-protected-supervisor.ps1'='c9c03932dee14b3a5aa3b973d7113d4ea59432a3'
+            'native/windows-native-installer.c'='198dec88934eb265f1827ae7d49c46b4e27f3e43'
+            'native/windows-recovery-precise-clock-load-custody.h'='907dd155901d9edb63891714d17d1df8a410a8ab'
+            'native/windows-job-owner.c'='ce22026dbf327bf69871a8ef74f8b2b2dbdd300a'
+            'native/windows-installer-lifecycle-custody.h'='29433b914a4826dc5f17e7c335b24339997c4ea6'
+            'native/windows-installer-supervisor-binding.h'='6157639a074606afacafea36297808a5d4b6eeda'
+            'native/windows-ordinary-writer-fence-session.h'='61da28f12166ca0cd5f8244717f9ec1648036d35'
+            'native/windows-ordinary-writer-r5-boundary.h'='c53528a0b65b867c0ac0a2c46131a9197286042e'
+            'native/windows-ordinary-writer-r6-archive.h'='1a26f382ad10bfa53ec82bd9a6770049d2a6fccc'
+            'native/windows-ordinary-writer-r6-history.h'='d32e0a4ccfef2523b7d18373ca0432bba89a500b'
+            'native/windows-scheduled-v6-writer-fence.h'='fdd21c1e40fd646be38f0a82b928291701e9d883'
+            'native/windows-scheduled-v6-custody.c'='a4941f6b4b0c9dfdb331230a6c8b03c2323e00a9'
+            'native/recovery-precise-clock/binding.gyp'='78415506e9c819d737f1495e38493e5b4bfc957a'
+            'native/recovery-precise-clock/clock.c'='2d0bdef56fa3a798616de016eb6c81f426a86378'
+            'scripts/build-windows-native-installer.ps1'='c8d45adfa4b0b85093b099ad0fe538b4eb28048d'
+            'scripts/build-windows-job-owner.ps1'='ac0ebfcc1760f6ee84fb1cc5f67b816c2a9c7aa4'
+            'src/agent/protected-transfer-startup.ts'='a1c611e87ef2642722dc5c8367bae1ddeaf462d3'
+            'src/agent/windows-protected-transfer-publisher.ts'='993c27f21da46cdf5949657b33c79b85b7d55961'
+            'src/agent/native-transfer-publisher.ts'='aa18070b05665bf6bdf92287310b581e57583f83'
+            'src/agent/protected-transfer-receipt-store.ts'='ce77d0cb6c82c4da47d551afe47a02bbc1cf7cc7'
+            'src/agent/native-transfer-wire.ts'='b8501deb7ea4424fc8aa28b9c75adb78faac9995'
+            'src/security/protected-transfer-authority.ts'='27fd416e802ccef33011598f51c6736870fb89e8'
+            'src/security/postgres-protected-transfer-authority.ts'='4689119fd07a609fde8095f384c9e16d7539d00d'
+            'src/security/protected-transfer-services-startup.ts'='52bf8018868581740792c1921d97ec65a4dd3b9b'
+            'src/security/protected-helper-services-startup.ts'='b16c33a6e0152fc13800dd30c86671656b9b7989'
+            'src/security/recovery-provider-runtime-admission.ts'='f9ae948336ba49916e166f3c44ebf9a943538b23'
+            'src/mcp/durable-large-transfer.ts'='f4a64f573d636a35ab525376310769f0753cdeee'
+            'src/agent/native-transfer-io.ts'='faaadab99afa205ccdff2791e0001fd1df7b0aa8'
+            'src/agent/windows-job-owner.ts'='1267f9ba98809d23562b4ca3987d0286a22deb59'
+            'src/agent/windows-scheduled-v6-provider-review.ts'='c4face81329298b75f77ea6213dccd54ddaa8154'
+            'src/agent/windows-scheduled-v6-evidence.ts'='7dfb569b7a08917b556ed92a624787359a6e028d'
+            'src/agent/windows-prelogin-lifecycle.ts'='97df4ff53a97af965d301170c0c4941d4c193e7b'
+            'src/agent/windows-scheduled-v6-registered-use.ts'='9ebd4e49b02e0bf55cbd0bf9d44363d4fd151e4e'
+            'src/agent/windows-scheduled-v6-use-ledger.ts'='a1582cd77a0f2de1e4faca19c010c2eee5084332'
+            'sql/scheduled-agent-v6-use-ledger.sql'='89c5bbb576a12c945c2413ea78fe36c54d2170dc'
+            'src/hub/system-hub-state-cutover.ts'='8dd68e4f9b6a5c08e50343d9518d969e68a28e4a'
+            'src/security/recovery-runtime-clock.ts'='ebc7a534ecda96428d0b2f726cc1df70e06d674b'
+            'package.json'='c63eb0fcdf4898a6953f29b97217872159054ede'
+            'package-lock.json'='9e19abadac9830ce1f0ab62258be6c42b9c021b1'
+            'docs/coord/NX_AI02_ACCEPTED_RECEIVER_JOINT_SOURCE_INVENTORY_20261209.md'='a90af92fe075c201866547145458aed3fa312683'
+          }
+          foreach($path in $pins.Keys){
+            if((git rev-parse "HEAD:$path").Trim() -cne $pins[$path]){throw "PIN $path"}
+            if((git hash-object "--path=$path" $path).Trim() -cne $pins[$path]){throw "WORKTREE_PIN $path"}
+          }
+          if($pins.Count -ne 45){throw 'PIN_COUNT'}
+          $root=Join-Path $env:RUNNER_TEMP 'nx02-build-only'
+          if(Test-Path -LiteralPath $root){throw 'NEW_ROOT_REQUIRED'}
+          New-Item -ItemType Directory -Path $root | Out-Null
+          "NX02_BUILD_ROOT=$root" >> $env:GITHUB_ENV
+          Write-Host "NX02_WINDOWS_BUILD_SOURCE_PINS_PASS 45"
+      - name: Existing supervisor worker link and loader TU compile
+        id: supervisor
+        if: ${{ !cancelled() && steps.pins.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $repo=(Resolve-Path .).Path
+          $out=Join-Path $env:NX02_BUILD_ROOT 'supervisor'
+          & ./scripts/build-windows-protected-supervisor.ps1 -OutputDirectory $out -InstallerSourceRoot $repo -ClockSourceRoot $repo
+          if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $out 'windows-protected-supervisor-worker.exe') -PathType Leaf)){throw 'SUPERVISOR_BUILD_FAILED'}
+          Write-Host 'NX02_SUPERVISOR_WORKER_COMPILE_LINK_PASS'
+          Write-Host 'NX02_PROTECTED_LOADER_TU_COMPILE_PASS'
+      - name: Existing NWJOB6 build (MSVC only, no execution)
+        id: jobowner
+        if: ${{ !cancelled() && steps.pins.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          # Existing script chooses Zig if present. Exclude that toolchain, not compiler warnings.
+          $env:PATH=($env:PATH -split ';' | Where-Object {$_ -and !(Test-Path -LiteralPath (Join-Path $_ 'zig.exe') -PathType Leaf)}) -join ';'
+          if(Get-Command zig.exe -ErrorAction SilentlyContinue){throw 'MSVC_ONLY'}
+          $out=Join-Path $env:NX02_BUILD_ROOT 'windows-job-owner.exe'
+          & ./scripts/build-windows-job-owner.ps1 -OutputPath $out
+          if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $out -PathType Leaf)){throw 'NWJOB6_BUILD_FAILED'}
+          $digest=(Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
+          if((Get-Content -LiteralPath ([IO.Path]::ChangeExtension($out,'.sha256')) -Raw).Trim() -cne $digest){throw 'NWJOB6_HASH'}
+          Write-Host 'NX02_NWJOB6_COMPILE_LINK_PASS'
+      - name: Existing native installer build (no fixture output)
+        id: installer
+        if: ${{ !cancelled() && steps.pins.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:NX02_BUILD_ROOT 'windows-native-installer.exe'
+          & ./scripts/build-windows-native-installer.ps1 -OutputPath $out
+          if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $out -PathType Leaf)){throw 'INSTALLER_BUILD_FAILED'}
+          Write-Host 'NX02_NATIVE_INSTALLER_COMPILE_LINK_PASS'
+      - name: Existing precise clock binding.gyp compile and link
+        id: clock
+        if: ${{ !cancelled() && steps.pins.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          # Use the node-gyp bundled with setup-node's npm; no project npm install or audit.
+          $npm=(Get-Command npm.cmd -ErrorAction Stop).Source
+          $gyp=Join-Path (Split-Path -Parent $npm) 'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js'
+          if(!(Test-Path -LiteralPath $gyp -PathType Leaf)){throw 'BUNDLED_NODE_GYP_MISSING'}
+          $dir=(Resolve-Path 'native/recovery-precise-clock').Path
+          & node $gyp configure --directory $dir --arch=x64 --msvs_version=2022
+          if($LASTEXITCODE -ne 0){throw 'CLOCK_CONFIGURE_FAILED'}
+          $project=Get-Content -LiteralPath (Join-Path $dir 'build/nx_recovery_clock.vcxproj') -Raw
+          if($project -notmatch '<WarningLevel>Level4</WarningLevel>' -or $project -notmatch '<TreatWarningAsError>true</TreatWarningAsError>'){throw 'CLOCK_WARNING_POLICY'}
+          & node $gyp build --directory $dir --arch=x64 --msvs_version=2022
+          if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
+          $built=Join-Path $dir 'build/Release/nx_recovery_clock.node'
+          if(!(Test-Path -LiteralPath $built -PathType Leaf)){throw 'CLOCK_BINARY_MISSING'}
+          Copy-Item -LiteralPath $built -Destination (Join-Path $env:NX02_BUILD_ROOT 'nx_recovery_clock.node')
+          Write-Host 'NX02_PRECISE_CLOCK_COMPILE_LINK_PASS'
+      - name: Independent unsigned inventory and SHA256 verification
+        if: ${{ !cancelled() && steps.supervisor.outcome == 'success' && steps.jobowner.outcome == 'success' && steps.installer.outcome == 'success' && steps.clock.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=$env:NX02_BUILD_ROOT
+          $stage=Join-Path $root 'supervisor'
+          $manifestPath=Join-Path $stage 'supervisor-staging-manifest.json'
+          $m=Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if($m.domain -cne 'nexowire.protected-supervisor.staging.v1' -or $m.sourceSha -cne '7188ab1eeddb70dc6b3974e5382348d0a55b9d31' -or
+             $m.runtimeAuthorized -isnot [bool] -or $m.runtimeAuthorized -or
+             $m.effectAuthorized -isnot [bool] -or $m.effectAuthorized -or
+             $m.productionReady -isnot [bool] -or $m.productionReady){throw 'STAGING_AUTHORIZATION'}
+          $expected=@('windows-protected-supervisor-worker.exe','protected-supervisor-transport.py','windows-protected-supervisor-worker-launch.h','windows-protected-supervisor-service-custody.h')
+          $entries=@(Get-ChildItem -LiteralPath $stage -Force)
+          if($entries.Count -ne 5 -or @($entries | Where-Object {$_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)}).Count){throw 'STAGING_ENTRY_TYPE'}
+          if(@(Compare-Object ($expected+@('supervisor-staging-manifest.json') | Sort-Object) ($entries.Name | Sort-Object) -CaseSensitive).Count){throw 'STAGING_EXTRA_FILES'}
+          if(@($m.files).Count -ne 4 -or @((Compare-Object ($expected | Sort-Object) (@($m.files.name) | Sort-Object) -CaseSensitive)).Count){throw 'MANIFEST_INVENTORY'}
+          foreach($f in $m.files){
+            $path=Join-Path $stage $f.name
+            $actual=Get-Item -LiteralPath $path
+            $sha=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            if($actual.Length -le 0 -or $actual.Length -ne $f.length -or $sha -cne $f.sha256){throw "STAGE_HASH $($f.name)"}
+            Write-Host "NX02_UNSIGNED_STAGE_FILE $($f.name) $($actual.Length) $sha"
+          }
+          $copies=@{
+            'protected-supervisor-transport.py'='src/security/protected-supervisor-transport.py'
+            'windows-protected-supervisor-worker-launch.h'='native/windows-protected-supervisor-worker-launch.h'
+            'windows-protected-supervisor-service-custody.h'='native/windows-protected-supervisor-service-custody.h'
+          }
+          foreach($n in $copies.Keys){
+            if((Get-FileHash -LiteralPath (Join-Path $stage $n)).Hash -cne (Get-FileHash -LiteralPath $copies[$n]).Hash){throw "STAGE_SOURCE_COPY $n"}
+          }
+          function Assert-UnsignedX64PE([string]$file,[bool]$dll){
+            $b=[IO.File]::ReadAllBytes($file)
+            if($b.Length -lt 256 -or [BitConverter]::ToUInt16($b,0) -ne 0x5a4d){throw 'PE_MZ'}
+            $p=[BitConverter]::ToInt32($b,60)
+            if($p -lt 64 -or $p -gt ($b.Length-256) -or [BitConverter]::ToUInt32($b,$p) -ne 0x4550 -or [BitConverter]::ToUInt16($b,$p+4) -ne 0x8664){throw 'PE_X64'}
+            $o=$p+24
+            if([BitConverter]::ToUInt16($b,$o) -ne 0x20b -or [BitConverter]::ToUInt16($b,$p+20) -lt 152){throw 'PE_OPTIONAL'}
+            $flags=[BitConverter]::ToUInt16($b,$p+22)
+            if(($flags -band 2) -eq 0 -or ((($flags -band 0x2000) -ne 0) -ne $dll)){throw 'PE_IMAGE_KIND'}
+            if([BitConverter]::ToUInt32($b,$o+144) -ne 0 -or [BitConverter]::ToUInt32($b,$o+148) -ne 0){throw 'UNEXPECTED_CERTIFICATE_TABLE'}
+          }
+          Assert-UnsignedX64PE (Join-Path $stage 'windows-protected-supervisor-worker.exe') $false
+          Assert-UnsignedX64PE (Join-Path $root 'windows-job-owner.exe') $false
+          Assert-UnsignedX64PE (Join-Path $root 'windows-native-installer.exe') $false
+          Assert-UnsignedX64PE (Join-Path $root 'nx_recovery_clock.node') $true
+          foreach($name in @('windows-job-owner.exe','windows-job-owner.sha256','windows-native-installer.exe','nx_recovery_clock.node')){
+            $file=Get-Item -LiteralPath (Join-Path $root $name)
+            $sha=(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "NX02_UNSIGNED_BUILD_FILE $name $($file.Length) $sha"
+          }
+          Write-Host "NX02_UNSIGNED_STAGE_MANIFEST_SHA256 $((Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant())"
+          Write-Host 'NX02_UNSIGNED_STAGE_INVENTORY_PASS 4+1'
+          Write-Host 'NX02_UNSIGNED_X64_PE_PASS 4'
+          Write-Host 'NX02_BUILD_ONLY_FLAGS_FALSE PASS'
