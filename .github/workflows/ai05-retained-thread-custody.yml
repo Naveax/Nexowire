@@ -1,0 +1,62 @@
+name: AI05 retained primary thread local custody
+on:
+  push:
+    branches: ['agent/nx-05-native-installer-20261202']
+    paths:
+      - '.github/workflows/ai05-retained-thread-custody.yml'
+      - 'test/fixtures/windows-job-retained-thread-lab.c'
+permissions:
+  contents: read
+concurrency:
+  group: ai05-retained-thread-custody-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build existing guardian and only new retained thread native fixture
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_MISMATCH'}
+          $pins=@{
+            'native/windows-job-owner.c'='0684fabb02eed6bfca3dd84170fe9c727c186c5e'
+            'test/fixtures/windows-job-retained-thread-lab.c'='565a38563dfc281ea0785234c92b31296656bdba'
+            'src/agent/windows-job-owner.ts'='1267f9ba98809d23562b4ca3987d0286a22deb59'
+            'src/agent/windows-job-kernel-attestation.ts'='b237adc4758a7da5fc536c1b3b2e542691fe0bd3'
+            'src/agent/windows-scheduled-v6-provider-review.ts'='c4face81329298b75f77ea6213dccd54ddaa8154'
+            'src/agent/windows-scheduled-v6-registered-use.ts'='9ebd4e49b02e0bf55cbd0bf9d44363d4fd151e4e'
+            'src/agent/windows-scheduled-v6-use-ledger.ts'='a1582cd77a0f2de1e4faca19c010c2eee5084332'
+            'src/agent/windows-scheduled-v6-evidence.ts'='7dfb569b7a08917b556ed92a624787359a6e028d'
+          }
+          foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "CUSTODY_PIN $p"}}
+          $work=Join-Path $env:RUNNER_TEMP ('nx-thread-'+[guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $work|Out-Null
+          try{
+            $repo=(Resolve-Path .).Path
+            $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+            $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath|Select-Object -First 1)
+            $vc=Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
+            $exe=Join-Path $work 'retained-thread.exe'
+            $guardian=Join-Path $work 'windows-job-owner.exe'
+            $batch=Join-Path $work 'build.cmd'
+            $commands=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
+              ('cl.exe /nologo /W4 /WX /MT /O2 /utf-8 /Fo:"'+(Join-Path $work 'guardian.obj')+'" /Fe:"'+$guardian+'" "'+(Join-Path $repo 'native/windows-job-owner.c')+'" shell32.lib advapi32.lib kernel32.lib'),
+              'if errorlevel 1 exit /b 1',
+              ('cl.exe /nologo /W4 /WX /wd4505 /MT /O2 /utf-8 /Fo:"'+(Join-Path $work 'fixture.obj')+'" /Fe:"'+$exe+'" "'+(Join-Path $repo 'test/fixtures/windows-job-retained-thread-lab.c')+'" shell32.lib advapi32.lib kernel32.lib'),
+              'exit /b %errorlevel%')
+            [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
+            & cmd.exe /d /c $batch
+            if($LASTEXITCODE -ne 0){throw 'RETAINED_THREAD_BUILD_FAILED'}
+            $output=@(& $exe)
+            $output|Write-Host
+            if($LASTEXITCODE -ne 0){throw 'RETAINED_THREAD_CUSTODY_FAILED'}
+            foreach($marker in @('NX_AI05_RETAINED_ORIGINAL_PROCESS_THREAD_JOB PASS','NX_AI05_FOREIGN_THREAD_PROCESS_JOB_SESSION_STICKY_DENIAL PASS','NX_AI05_INHERITABLE_THREAD_AND_EXIT_DENIAL PASS','NX_AI05_RETAINED_THREAD_NO_RESUME_NO_AUTHORITY PASS')){
+              if($output -cnotcontains $marker){throw "MISSING $marker"}
+            }
+          }finally{Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop}
