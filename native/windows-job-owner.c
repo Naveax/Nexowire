@@ -315,11 +315,109 @@ cleanup:
   return created;
 }
 
+/* Local custody of the original CREATE_SUSPENDED process, primary thread and
+ * unnamed Job. Query-only duplicate references prevent numeric HANDLE reuse
+ * from becoming object identity. This is NOT an independent signed receipt,
+ * a suspend-count attestation, a new release gate or a permanent OS fence.
+ * No process/thread is reopened by PID/TID and no extra resume is introduced. */
+typedef BOOL (WINAPI *NX_JOB_COMPARE_OBJECTS)(HANDLE,HANDLE);
+typedef struct NX_MANAGED_ROOT_CUSTODY {
+  HANDLE process,thread,job;
+  HANDLE process_guard,thread_guard,job_guard;
+  DWORD pid,tid,session;
+  FILETIME process_created,thread_created;
+  BOOL attached,failed;
+} NX_MANAGED_ROOT_CUSTODY;
+
+static BOOL nx_job_same_object(HANDLE left,HANDLE right){
+  HMODULE kernel=GetModuleHandleW(L"kernelbase.dll");
+  FARPROC raw=kernel?GetProcAddress(kernel,"CompareObjectHandles"):NULL;
+  NX_JOB_COMPARE_OBJECTS compare=NULL;
+  if(!raw||sizeof(raw)!=sizeof(compare))return FALSE;
+  memcpy(&compare,&raw,sizeof(compare));
+  return compare(left,right);
+}
+static BOOL nx_job_private_handle(HANDLE h){
+  DWORD flags=0;
+  return h&&h!=INVALID_HANDLE_VALUE&&GetHandleInformation(h,&flags)&&!(flags&HANDLE_FLAG_INHERIT);
+}
+static void nx_managed_root_custody_close(NX_MANAGED_ROOT_CUSTODY *c){
+  if(c->thread_guard)CloseHandle(c->thread_guard);
+  if(c->process_guard)CloseHandle(c->process_guard);
+  if(c->job_guard)CloseHandle(c->job_guard);
+  ZeroMemory(c,sizeof(*c));
+}
+static BOOL nx_managed_root_custody_live(NX_MANAGED_ROOT_CUSTODY *c,
+    const PROCESS_INFORMATION *pi,HANDLE job,DWORD session){
+  if(!c||c->failed)return FALSE;
+  FILETIME pc={0},pe={0},pk={0},pu={0},tc={0},te={0},tk={0},tu={0};
+  DWORD actualSession=0;BOOL inside=FALSE;
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
+  JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting={0};
+  if(!c->attached||!pi||pi->hProcess!=c->process||pi->hThread!=c->thread||
+     job!=c->job||session!=c->session||pi->dwProcessId!=c->pid||pi->dwThreadId!=c->tid||
+     !nx_job_private_handle(c->process)||!nx_job_private_handle(c->thread)||!nx_job_private_handle(job)||
+     !nx_job_private_handle(c->process_guard)||!nx_job_private_handle(c->thread_guard)||!nx_job_private_handle(c->job_guard)||
+     !nx_job_same_object(c->process,c->process_guard)||!nx_job_same_object(c->thread,c->thread_guard)||
+     !nx_job_same_object(job,c->job_guard)||
+     GetProcessId(c->process_guard)!=c->pid||GetThreadId(c->thread_guard)!=c->tid||
+     GetProcessIdOfThread(c->thread_guard)!=c->pid||
+     WaitForSingleObject(c->process_guard,0)!=WAIT_TIMEOUT||WaitForSingleObject(c->thread_guard,0)!=WAIT_TIMEOUT||
+     !GetProcessTimes(c->process_guard,&pc,&pe,&pk,&pu)||CompareFileTime(&pc,&c->process_created)!=0||
+     !GetThreadTimes(c->thread_guard,&tc,&te,&tk,&tu)||CompareFileTime(&tc,&c->thread_created)!=0||
+     !ProcessIdToSessionId(c->pid,&actualSession)||actualSession!=session||
+     !IsProcessInJob(c->process_guard,c->job_guard,&inside)||!inside||
+     !QueryInformationJobObject(c->job_guard,JobObjectExtendedLimitInformation,&limits,sizeof(limits),NULL)||
+     !(limits.BasicLimitInformation.LimitFlags&JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)||
+     (limits.BasicLimitInformation.LimitFlags&(JOB_OBJECT_LIMIT_BREAKAWAY_OK|JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK))||
+     !QueryInformationJobObject(c->job_guard,JobObjectBasicAccountingInformation,&accounting,sizeof(accounting),NULL)||
+     accounting.ActiveProcesses!=1||accounting.TotalProcesses!=1||
+     WaitForSingleObject(c->process_guard,0)!=WAIT_TIMEOUT||WaitForSingleObject(c->thread_guard,0)!=WAIT_TIMEOUT){
+    c->failed=TRUE;return FALSE;
+  }
+  return TRUE;
+}
+static BOOL nx_managed_root_custody_attach(NX_MANAGED_ROOT_CUSTODY *c,
+    const PROCESS_INFORMATION *pi,HANDLE job,DWORD session){
+  if(!c||c->attached||c->failed||c->process_guard||c->thread_guard||c->job_guard)return FALSE;
+  if(!pi||!pi->dwProcessId||!pi->dwThreadId||
+     !nx_job_private_handle(pi->hProcess)||!nx_job_private_handle(pi->hThread)||!nx_job_private_handle(job)){
+    c->failed=TRUE;return FALSE;
+  }
+  c->process=pi->hProcess;c->thread=pi->hThread;c->job=job;
+  c->pid=pi->dwProcessId;c->tid=pi->dwThreadId;c->session=session;
+  HANDLE self=GetCurrentProcess();FILETIME e={0},k={0},u={0};
+  if(!DuplicateHandle(self,c->process,self,&c->process_guard,SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,0)||
+     !DuplicateHandle(self,c->thread,self,&c->thread_guard,SYNCHRONIZE|THREAD_QUERY_LIMITED_INFORMATION,FALSE,0)||
+     !DuplicateHandle(self,job,self,&c->job_guard,JOB_OBJECT_QUERY,FALSE,0)||
+     !GetProcessTimes(c->process_guard,&c->process_created,&e,&k,&u)||
+     !GetThreadTimes(c->thread_guard,&c->thread_created,&e,&k,&u)){
+    nx_managed_root_custody_close(c);c->failed=TRUE;return FALSE;
+  }
+  c->attached=TRUE;
+  if(nx_managed_root_custody_live(c,pi,job,session))return TRUE;
+  nx_managed_root_custody_close(c);c->failed=TRUE;return FALSE;
+}
+
 static BOOL cancellation_pending(const wchar_t *file){
   DWORD a=GetFileAttributesW(file);
   if(a!=INVALID_FILE_ATTRIBUTES)return TRUE;
   // Unknown or inaccessible control state also cancels; never permits work.
   return GetLastError()!=ERROR_FILE_NOT_FOUND;
+}
+
+/* Keep the existing final STOP/owner-loss observation after custody queries.
+ * This is local fail-closed observation only, not an atomic independent
+ * release or proof against a stop racing the actual kernel resume. */
+static BOOL nx_managed_root_final_stop(NX_MANAGED_ROOT_CUSTODY *c,
+    const PROCESS_INFORMATION *pi,HANDLE job,DWORD session,HANDLE parent,
+    const wchar_t *cancelPath,BOOL *ownerLost,BOOL *stop){
+  if(!parent||!cancelPath||!ownerLost||!stop)return FALSE;
+  *ownerLost=TRUE;*stop=TRUE;
+  if(!nx_managed_root_custody_live(c,pi,job,session))return FALSE;
+  *ownerLost=WaitForSingleObject(parent,0)!=WAIT_TIMEOUT;
+  *stop=*ownerLost||cancellation_pending(cancelPath);
+  return TRUE;
 }
 
 static BOOL terminate_and_observe_empty(HANDLE job,HANDLE root,DWORD reason){
@@ -493,13 +591,21 @@ int main(void){
     return managed ? 512 : 73;
   }
   unsigned long long ticks=((unsigned long long)c.dwHighDateTime<<32)|c.dwLowDateTime;
+  NX_MANAGED_ROOT_CUSTODY custody={0};
+  if(managed&&!nx_managed_root_custody_attach(&custody,&pi,job,session)){
+    diagnostic(L"managed_root_custody_attach");
+    (void)terminate_and_observe_empty(job,pi.hProcess,79);
+    CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
+    if(parent)CloseHandle(parent);
+    return 512;
+  }
   wchar_t message[128]={0};
   int length=0;
   if(managed){
     FILETIME gc,ge,gk,gu;
     if(!GetProcessTimes(GetCurrentProcess(),&gc,&ge,&gk,&gu)){
       (void)terminate_and_observe_empty(job,pi.hProcess,79);
-      CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
+      nx_managed_root_custody_close(&custody);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
       if(parent)CloseHandle(parent);
       return 512;
     }
@@ -510,16 +616,23 @@ int main(void){
     (unsigned long long)(uintptr_t)job);
   if(length<=0 || length>=128){
     (void)terminate_and_observe_empty(job,pi.hProcess,74);
-    CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
+    nx_managed_root_custody_close(&custody);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
     if(parent)CloseHandle(parent);
     return managed ? 512 : 74;
+  }
+  if(managed&&!nx_managed_root_custody_live(&custody,&pi,job,session)){
+    diagnostic(L"managed_root_custody_before_publication");
+    (void)terminate_and_observe_empty(job,pi.hProcess,79);
+    nx_managed_root_custody_close(&custody);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
+    if(parent)CloseHandle(parent);
+    return 512;
   }
   HANDLE marker=CreateFileW(statusPath,GENERIC_WRITE,0,NULL,CREATE_NEW,
     FILE_ATTRIBUTE_NORMAL,NULL);
   if(marker==INVALID_HANDLE_VALUE){
     diagnostic(L"status_create");
     TerminateJobObject(job,74);
-    CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
+    nx_managed_root_custody_close(&custody);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
     return managed ? 512 : 74;
   }
   char utf8[128]={0};DWORD count=0;
@@ -531,7 +644,7 @@ int main(void){
     diagnostic(L"status_write");
     DeleteFileW(statusPath);
     TerminateJobObject(job,75);
-    CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
+    nx_managed_root_custody_close(&custody);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
     return managed ? 512 : 75;
   }
   // The suspended root MUST remain suspended until the Agent independently
@@ -553,7 +666,7 @@ int main(void){
   if(!released){
     fwprintf(stderr,L"NEXOWIRE_WINJOB_ERROR verification_gate_timeout\\n");
     TerminateJobObject(job,76);
-    CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
+    nx_managed_root_custody_close(&custody);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
     if(parent)CloseHandle(parent);
     return managed ? 512 : 76;
   }
@@ -562,7 +675,7 @@ int main(void){
   // A stolen handle from the initial attestation window remains P0 BLOCKED.
   if(!seal_guardian_after_attestation()){
     TerminateJobObject(job,79);
-    CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
+    nx_managed_root_custody_close(&custody);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
     if(parent)CloseHandle(parent);
     return managed ? 512 : 79;
   }
@@ -580,15 +693,25 @@ int main(void){
        (observed.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))){
       if(terminalFile!=INVALID_HANDLE_VALUE)CloseHandle(terminalFile);
       (void)terminate_and_observe_empty(job,pi.hProcess,76);
-      CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
+      nx_managed_root_custody_close(&custody);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
       if(parent)CloseHandle(parent);
       return 512;
     }
   }
   DWORD reason=0; // 0 natural, 1 requested stop, 2 timeout, 3 owner loss
   BOOL empty=FALSE;
-  BOOL ownerLost=parent && WaitForSingleObject(parent,0)!=WAIT_TIMEOUT;
-  if(managed && (ownerLost || cancellation_pending(cancelPath))){
+  BOOL ownerLost=FALSE,stop=FALSE;
+  if(managed){
+    if(!nx_managed_root_final_stop(&custody,&pi,job,session,parent,cancelPath,&ownerLost,&stop)){
+      diagnostic(L"managed_root_custody_before_existing_resume");
+      if(terminalFile!=INVALID_HANDLE_VALUE)CloseHandle(terminalFile);
+      (void)terminate_and_observe_empty(job,pi.hProcess,79);
+      nx_managed_root_custody_close(&custody);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
+      if(parent)CloseHandle(parent);
+      return 512;
+    }
+  }else ownerLost=parent && WaitForSingleObject(parent,0)!=WAIT_TIMEOUT;
+  if(managed && stop){
     // The release handshake succeeded, but STOP raced the first resume.
     // Never run the suspended root just to obtain a terminal observation.
     reason=ownerLost?3:1;
@@ -597,11 +720,11 @@ int main(void){
     diagnostic(L"resume");
     if(terminalFile!=INVALID_HANDLE_VALUE)CloseHandle(terminalFile);
     TerminateJobObject(job,76);
-    CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
+    nx_managed_root_custody_close(&custody);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);CloseHandle(job);
     if(parent)CloseHandle(parent);
     return managed ? 512 : 76;
   }
-  CloseHandle(pi.hThread);
+  nx_managed_root_custody_close(&custody);CloseHandle(pi.hThread);
   // A Job handle is NOT signaled on ordinary last-process exit. Query the
   // accounting instead, and also watch the owning Agent for volatile tasks.
   ULONGLONG began=GetTickCount64();

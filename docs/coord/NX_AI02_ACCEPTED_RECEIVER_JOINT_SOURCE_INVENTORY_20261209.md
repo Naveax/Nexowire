@@ -1,25 +1,26 @@
 # AI02 final joint source inventory — 2026-12-09
 
-Status: PINNED_CANDIDATE_ONLY / AUTHENTICATED_HOST_BLOCKED / PRODUCTION_NO_GO.
-This document is a source selection record, not a build, grant, dispatcher, test adapter, or approval.
+Status: ASSEMBLED_SOURCE_ONLY / NOT_COMPILED_NATIVE / AUTHENTICATED_HOST_BLOCKED / PRODUCTION_NO_GO.
+This document records actual selected blobs assembled on the AI02 owner branch. It is not a compiled build, grant, dispatcher, test adapter, or approval.
 
 ## Exact owner heads
 
 | Owner | Commit | Scope |
 |---|---|---|
-| AI02 baseline | `7a1d1fdcd472320abbb7548598a7d7c1d44a3101` | Current TS startup/admission, historical 13 scoped TAP; this revision imports only the two AI07 blobs below |
-| AI01 | `9accc3b94db3e90f2ec77647b789c22d445ce363` | Actual borrowed Node descriptor LAB + receipt namespace / deferred close LAB |
+| AI02 baseline | `036a2b6326173d11e356b61be429729db5f513cb` | Existing TS startup/admission, historical 13 scoped TAP and exact ingress typecheck |
+| AI01 | `a6d09a325cb7cd888b4601e13ab4c98e89de2988` | Latest original receipt handoff and worker retirement LAB delta |
 | AI05 | `a466159a25110463b8902a0393e3ddb02eeca3f4` | Native readback/Helper union and retained thread/final STOP LAB |
 | AI07 | `68b7647d354b7d062937f5817bfa2ec99b9b39a9` | Worker, held IO, publisher, immutable receipt ingress and single-parse wire |
+| AI04 | `a84cd3cdd1f02036cfd8b81c2789401c9e7c3ffa` | Exact accepted dependency remediation, 9e19abad lock |
 | Canonical | `5d03f105b5a67960f3a7d3468cf03a1fe061c7c2` | FROZEN draft/unmerged, AI00 fan-in only |
 
-## Native candidate roots (not assembled)
+## Native candidate root (assembled source-only)
 
-Use AI01's new full launcher with the unchanged shared SCM source, not AI05's older 145702d7 launcher or AI02 historical native root. AI05's previous native union remains accepted only at its own exact; the new launcher has not been jointly built with AI05 latest lifecycle. The existing unsigned stage script uses separate installer and clock roots. AI05 latest NWJOB6 is a separate native Job owner executable, not the protected supervisor worker.
+The selected AI01 full launcher replaces AI02 historical 0ee20494 and the selected AI05 NWJOB6 replaces historical 40253fe2. Shared SCM/supervisor/worker and the eight worker/installer include sources are byte-identical AI01/AI05. The existing unsigned stage script accepts separate installer and clock roots; for this assembled source tree the same exact checkout can supply both root arguments, subject to future build validation. AI05 latest NWJOB6 remains a separate native Job owner executable. No native compile or joint acceptance was performed.
 
 | Path | Select from | Exact Git blob |
 |---|---|---|
-| native/windows-protected-supervisor-worker-launch.h | AI01 only | 3dcbd0f772e5d887a48dbcd0e1e6e77f16581d49 |
+| native/windows-protected-supervisor-worker-launch.h | AI01 only | 766a0669be799b23d73d1b0b4dee114d5cab7cc3 |
 | native/windows-protected-supervisor-service-custody.h | AI01 / AI05 | fd607214c0749cfadb5b3cc9747e37f429c79683 |
 | native/windows-protected-supervisor.h | AI01 | d4cc46358cbddb991c1cb9f88f3671d1d403938b |
 | native/windows-protected-supervisor-worker.c | AI01 | ffcbf9d3abe509c27dd61b7d42e2c8cf16249f9b |
@@ -28,6 +29,18 @@ Use AI01's new full launcher with the unchanged shared SCM source, not AI05's ol
 | native/windows-native-installer.c | AI05 installer source root | 198dec88934eb265f1827ae7d49c46b4e27f3e43 |
 | native/windows-recovery-precise-clock-load-custody.h | AI02 clock source root | 907dd155901d9edb63891714d17d1df8a410a8ab |
 | native/windows-job-owner.c | AI05 | ce22026dbf327bf69871a8ef74f8b2b2dbdd300a |
+| native/windows-installer-lifecycle-custody.h | Shared or existing exact | 29433b914a4826dc5f17e7c335b24339997c4ea6 |
+| native/windows-installer-supervisor-binding.h | Shared or existing exact | 6157639a074606afacafea36297808a5d4b6eeda |
+| native/windows-ordinary-writer-fence-session.h | Shared or existing exact | 61da28f12166ca0cd5f8244717f9ec1648036d35 |
+| native/windows-ordinary-writer-r5-boundary.h | Shared or existing exact | c53528a0b65b867c0ac0a2c46131a9197286042e |
+| native/windows-ordinary-writer-r6-archive.h | Shared or existing exact | 1a26f382ad10bfa53ec82bd9a6770049d2a6fccc |
+| native/windows-ordinary-writer-r6-history.h | Shared or existing exact | d32e0a4ccfef2523b7d18373ca0432bba89a500b |
+| native/windows-scheduled-v6-writer-fence.h | Shared or existing exact | fdd21c1e40fd646be38f0a82b928291701e9d883 |
+| native/windows-scheduled-v6-custody.c | Shared or existing exact | a4941f6b4b0c9dfdb331230a6c8b03c2323e00a9 |
+| native/recovery-precise-clock/binding.gyp | Shared or existing exact | 78415506e9c819d737f1495e38493e5b4bfc957a |
+| native/recovery-precise-clock/clock.c | Shared or existing exact | 2d0bdef56fa3a798616de016eb6c81f426a86378 |
+| scripts/build-windows-native-installer.ps1 | AI05 | c8d45adfa4b0b85093b099ad0fe538b4eb28048d |
+| scripts/build-windows-job-owner.ps1 | Shared or existing exact | ac0ebfcc1760f6ee84fb1cc5f67b816c2a9c7aa4 |
 
 The stage script compiles the worker and a loader translation unit, then stages four unsigned files; it does not build or provision the missing authenticated host. Source pins are not a complete signed dependency inventory.
 
@@ -53,8 +66,19 @@ The stage script compiles the worker and a loader translation unit, then stages 
 | src/agent/windows-prelogin-lifecycle.ts | AI05 | 97df4ff53a97af965d301170c0c4941d4c193e7b |
 | src/agent/windows-scheduled-v6-registered-use.ts | AI05 | 9ebd4e49b02e0bf55cbd0bf9d44363d4fd151e4e |
 | src/agent/windows-scheduled-v6-use-ledger.ts | AI05 | a1582cd77a0f2de1e4faca19c010c2eee5084332 |
+| sql/scheduled-agent-v6-use-ledger.sql | AI02 = AI05 | 89c5bbb576a12c945c2413ea78fe36c54d2170dc |
+| src/hub/system-hub-state-cutover.ts | AI05 | 8dd68e4f9b6a5c08e50343d9518d969e68a28e4a |
+| src/security/recovery-runtime-clock.ts | AI02 | ebc7a534ecda96428d0b2f726cc1df70e06d674b |
+| package.json | AI02 = AI04 = AI05 | c63eb0fcdf4898a6953f29b97217872159054ede |
+| package-lock.json | AI04 | 9e19abadac9830ce1f0ab62258be6c42b9c021b1 |
 
 Keep the AI02 Windows factory: the AI07 donor factory drops contentBase64. No wholesale owner-tree import. Preserve payload, immutable signed receipt/commit, original claim, pending recovery, Helper scope and runtime drain. New wire freezes parsed binding/lease/intent and uses captured contentBase64/first through existing publisher call; new store snapshots direct ingress and retains same-descriptor barrier. No new capability, signature schema or activation.
+
+## Source assembly and dependency scope
+
+- Import existing AI05 scheduled prelogin lifecycle, registered-use and provider review (no new review layer), plus existing hub cutover receipt-readback delta; unchanged machine-startup hard denial retained. Existing scheduled evidence/ledger/SQL and runtime participant role checks are already present. Do not provision or execute them. Other independent machine-startup accepted-runtime-manifest review deltas were not included in this targeted assembly; those remain owner fan-in work.
+- AI04 exact old lock b4b0e6feacc5a340133363f68ff63b44ee649dc5 replaced by accepted 9e19abad. Root package record and exact package.json match. Changed nine dependency entries only: @hono/node-server, body-parser, cross-spawn, fast-uri, hono, ip-address, qs, ws, zod. Prior AI04 run47118095956 audit job144294468472 raw full/production totals 9 -> 0 and four Linux/Windows Node22/24 compatibility jobs SUCCESS at AI04 exact; not renewed audit or acceptance for this assembled source tree. No dependency regeneration. Do not import AI01 package.json's unrelated exclusion delta. Release packaging and signed package verification remain separate gates.
+- No LAB receiver addon or new native authority entrypoint copied. Existing optional native-installer fixture build is not supported in this candidate (test/fixtures/windows-native-installer-cancel.c not imported); production source-only build inputs present. Existing three Job build fixtures remain in baseline, not executed.
 
 ## Accepted scopes and exclusions
 
@@ -65,12 +89,14 @@ Keep the AI02 Windows factory: the AI07 donor factory drops contentBase64. No wh
 - AI07 48302127681/job148296928808 terminal SUCCESS, 5/5 TAP 313.848875ms: own primitive receipt/binding/intent snapshots before verification/serialization/await; lookup snapshot; original wire parsed once before path policy awaits; immutable payload/first/claim and publish-kind checks. Same-descriptor receipt flush retained. Donor historical49, not AI02 TAP.
 - AI01 48302454930/job148298041834 terminal SUCCESS: distinct receipt namespace, sticky late-name denial and deferred finished cleanup, plus SCM cleanup. One composite native scope, not TAP. Read-only existing receipt OPEN_EXISTING is not original writer descriptor handoff. Receipt absence point-in-time only, no trusted writer exclusion. Actual fixture closes write HANDLE before readback reopen; local finished flag not signed finish. No combined stage/receipt hold across settlement accepted. Positive exit cleanup does not establish bounded failure retirement.
 
+- AI01 48307760471/job148316527781 and 48308624097/job148319519072 terminal SUCCESS: local original writer same-kernel-object receipt handoff (seven-byte literal, not signed receipt), combined retirement quarantine, explicit worker retirement and final close, plus cleanup. Later launcher retains original process/job/image/pipe on uncertain close, receipt_dependents prevents stage close. Native local handoff is not cross-process Node writer adoption; safe creation sharing/no uncontrolled writer aliases and actual signed receipt/original claim verification remain external. No forced kernel termination failure or slow-retirement positive proof.
+
 ## BOOL close and original descriptor ownership
 
 - `nx_transfer_process_readback_close` and `nx_transfer_target_stage_readback_close` now return BOOL. FALSE means defer, retain the original host context, file/parent/process/job references and original slots even if local finished. Do not free/reuse context or infer release. A failed open with remote slot allocated can also need deferred cleanup even when output is NULL. Source uses process close; existing native owner must propagate the result, not ignore it.
-- `NX_TRANSFER_RECEIPT_READBACK` retains a pointer to the original TARGET context. Receipt directory/object guards have separate lifetime; target context storage must outlive them, even after target local close. Neither process exit nor TRUE close proves settlement, durable reconciliation, permanent fence or authority to release; caller must establish these separately. Do not invoke cleanup while original settlement continuation unresolved.
+- `NX_TRANSFER_RECEIPT_READBACK` retains a pointer to the original TARGET context. Receipt directory/object guards have separate lifetime; target context storage must outlive them. New receipt_dependents blocks target wrapper close until receipt guards release; do not bypass it via base close. Neither process exit nor TRUE close proves settlement, durable reconciliation, permanent fence or authority to release; caller must establish these separately. Do not invoke cleanup while original settlement continuation unresolved.
 - Original receipt handoff must occur while existing store persist descriptor is still open, with same-kernel-object comparison and verified signed immutable bytes, original claim and protected directory/file identity. No post-close path reopen presented as continuous custody. Actual native writer must retain stage/target/receipt/namespace from original effect through awaited one-shot settlement and authenticated finish, and enforce absent-name exclusion against trusted competing writers. Do not add an alternate callback/transport; integrate into existing real owner when supplied. No such production owner is available at this exact.
-- Failure retirement: preserve original context in existing owner quarantine until confirmed exact receiver exit and independent fence. A timeout or unchecked terminate/wait is not cleanup proof. Do not claim bounded retirement from the positive LAB fixture.
+- Failure retirement: new local bounded exact process/job retirement and worker quarantine exist; enclosing signed host must preserve address-stable context on FALSE (including nx_worker_launch_fail returning FALSE) until actual retirement and applicable independent recovery. No implicit retry or timeout-as-release. Local bounded retirement success does not prove forced kernel failure handling or independent permanent fence.
 
 ## Existing callsites and unresolved owner delivery
 
