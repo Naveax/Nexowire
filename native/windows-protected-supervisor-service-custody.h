@@ -321,10 +321,10 @@ typedef struct NX_SCM_RUNTIME_OWNER {
   NX_CLOCK_LOAD_CUSTODY *clock;
   NX_HELD_FILE *manifest,*signature;
   HANDLE manifest_handle,signature_handle;
-  FILE_ID_INFO manifest_id,signature_id,worker_id,python_id;
-  BYTE manifest_sha[32],signature_sha[32],worker_sha[32],python_sha[32];
-  DWORD python_index;
-  HANDLE python_handle;
+  FILE_ID_INFO manifest_id,signature_id,worker_id,python_id,node_id;
+  BYTE manifest_sha[32],signature_sha[32],worker_sha[32],python_sha[32],node_sha[32];
+  DWORD python_index,node_index;
+  HANDLE python_handle,node_handle;
   BOOL attached,failed;
 } NX_SCM_RUNTIME_OWNER;
 static BOOL nx_scm_runtime_owner_live(NX_SCM_RUNTIME_OWNER *o){
@@ -387,6 +387,9 @@ static BOOL nx_scm_runtime_owner_attach(NX_SCM_RUNTIME_OWNER *o,NX_SCM_IDENTITY 
   for(DWORD n=0;n<4;n++)if(!nx_scm_inventory_pe(inventory,indices[n],pins[indices[n]].path,publishers[n],FALSE))return FALSE;
   o->identity=identity;o->inventory=inventory;o->clock=clock;o->manifest=manifest;o->signature=signature;
   o->manifest_handle=manifest->file;o->signature_handle=signature->file;o->manifest_id=manifest->id;o->signature_id=signature->id;
+  o->node_index=indices[1];o->node_handle=inventory->files[indices[1]].file;
+  o->node_id=inventory->files[indices[1]].id;
+  memcpy(o->node_sha,inventory->files[indices[1]].sha256,32);
   o->python_index=indices[2];o->python_handle=inventory->files[indices[2]].file;
   o->python_id=inventory->files[indices[2]].id;
   memcpy(o->python_sha,inventory->files[indices[2]].sha256,32);

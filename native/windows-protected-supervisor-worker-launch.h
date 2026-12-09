@@ -565,6 +565,257 @@ static BOOL nx_observer_process_ledger_presented_stage(NX_OBSERVER_PROCESS_LEDGE
 static BOOL nx_observer_process_ledger_presented_finish(NX_OBSERVER_PROCESS_LEDGER *v,HANDLE presented){
   return nx_observer_process_ledger_presented_live(v,presented)&&nx_observer_process_ledger_finish(v);
 }
+/* Transfer readback custody, separate from installer ledger and its 256MiB
+ * hash policy. The existing role-specific provider must authenticate peer,
+ * registration, original operation and independently accepted anchor/fence.
+ * These private local primitives cannot grant I/O or certify a remote reply.
+ * No mutation, target creation, publication, signer or new transport. */
+#define NX_TRANSFER_DEFAULT_BYTES (4ULL*1024*1024*1024)
+typedef struct NX_TRANSFER_READ_OBJECT {
+  NX_HELD_FILE file; /* Retained ancestors/file only: no installer hash. */
+  FILE_BASIC_INFO basic;
+  FILE_ID_INFO parent_id;
+  ULONGLONG size;
+  wchar_t path[PATH_CAP];
+} NX_TRANSFER_READ_OBJECT;
+static BOOL nx_transfer_read_object_live(NX_TRANSFER_READ_OBJECT *f){
+  if(!f||!f->file.file||!f->file.ancestor_count||!nx_noninheritable(f->file.file)||
+     !nx_no_reparse(f->file.file))return FALSE;
+  FILE_ID_INFO id={0},parent={0};FILE_BASIC_INFO basic={0};
+  BY_HANDLE_FILE_INFORMATION info={0};LARGE_INTEGER size={0};wchar_t path[PATH_CAP+4];
+  HANDLE dir=f->file.ancestors[f->file.ancestor_count-1];
+  if(!GetFileInformationByHandle(f->file.file,&info)||info.nNumberOfLinks!=1||
+     (info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||
+     !GetFileInformationByHandleEx(f->file.file,FileIdInfo,&id,sizeof(id))||
+     !nx_r6_archive_same_id(&id,&f->file.id)||
+     !GetFileInformationByHandleEx(f->file.file,FileBasicInfo,&basic,sizeof(basic))||
+     basic.LastWriteTime.QuadPart!=f->basic.LastWriteTime.QuadPart||
+     basic.ChangeTime.QuadPart!=f->basic.ChangeTime.QuadPart||
+     !GetFileSizeEx(f->file.file,&size)||size.QuadPart<0||(ULONGLONG)size.QuadPart!=f->size||
+     !GetFileInformationByHandleEx(dir,FileIdInfo,&parent,sizeof(parent))||
+     !nx_r6_archive_same_id(&parent,&f->parent_id)||
+     !nx_scm_held_path(f->file.file,path,(DWORD)(sizeof(path)/sizeof(path[0])))||
+     _wcsicmp(path+4,f->path))return FALSE;
+  for(DWORD n=0;n<f->file.ancestor_count;n++)
+    if(!nx_noninheritable(f->file.ancestors[n])||!nx_no_reparse(f->file.ancestors[n]))return FALSE;
+  return TRUE;
+}
+/* Path and expected identity originate from the trusted role owner, never
+ * from MCP input. Existing source and stage only; no write/delete sharing.
+ * Size is 64-bit, empty allowed, no full-file allocation or native rehash.
+ * Actual bounded streaming/hash remains the existing AI07 held reader. */
+static BOOL nx_transfer_read_object_open(NX_TRANSFER_READ_OBJECT *f,const wchar_t *path,
+    const FILE_ID_INFO *expected,ULONGLONG extent,ULONGLONG policy){
+  if(!f||f->file.file||!expected||!policy||policy>NX_TRANSFER_DEFAULT_BYTES||
+     extent>policy||!plain_path(path)||!nx_canonical_path(path)||wcscpy_s(f->path,PATH_CAP,path))return FALSE;
+  wchar_t copy[PATH_CAP];if(wcscpy_s(copy,PATH_CAP,path))return FALSE;
+  wchar_t saved=copy[3];copy[3]=0;
+  if(!nx_hold_ancestor(&f->file,copy))goto fail;
+  copy[3]=saved;
+  for(wchar_t *c=copy+3;*c;++c)if(*c==L'\\'){
+    *c=0;if(!nx_hold_ancestor(&f->file,copy))goto fail;*c=L'\\';
+  }
+  f->file.file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,
+    FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,NULL);
+  if(f->file.file==INVALID_HANDLE_VALUE||
+     !GetFileInformationByHandleEx(f->file.file,FileIdInfo,&f->file.id,sizeof(f->file.id))||
+     !nx_r6_archive_same_id(&f->file.id,expected)||
+     !GetFileInformationByHandleEx(f->file.file,FileBasicInfo,&f->basic,sizeof(f->basic))||
+     !GetFileInformationByHandleEx(f->file.ancestors[f->file.ancestor_count-1],FileIdInfo,&f->parent_id,sizeof(f->parent_id)))goto fail;
+  f->size=extent;
+  if(nx_transfer_read_object_live(f))return TRUE;
+fail:
+  nx_v6_close_file(&f->file);return FALSE;
+}
+typedef struct NX_TRANSFER_PROCESS_READBACK {
+  NX_OBSERVER_PROCESS_LEDGER identity; /* reuse existing process identity checks only */
+  NX_SCM_IDENTITY *service;
+  NX_SCM_RUNTIME_OWNER *runtime;
+  HANDLE *original_process,*original_job;
+  NX_TRANSFER_READ_OBJECT object;
+  ULONGLONG until;
+  BOOL attached,failed,finished;
+} NX_TRANSFER_PROCESS_READBACK;
+static BOOL nx_transfer_process_readback_fail(NX_TRANSFER_PROCESS_READBACK *v){
+  if(v)v->failed=TRUE;return FALSE;
+}
+static BOOL nx_transfer_original_process_live(NX_TRANSFER_PROCESS_READBACK *v){
+  return v&&v->original_process&&v->original_job&&*v->original_process&&*v->original_job&&
+    nx_noninheritable(*v->original_process)&&nx_noninheritable(*v->original_job)&&
+    nx_installer_same_kernel_file(*v->original_process,v->identity.process)&&
+    nx_installer_same_kernel_file(*v->original_job,v->identity.job)&&nx_observer_process_identity_live(&v->identity);
+}
+static BOOL nx_transfer_process_readback_live(NX_TRANSFER_PROCESS_READBACK *v){
+  if(!v||!v->attached||v->failed||v->finished||GetTickCount64()>=v->until||
+     !nx_scm_identity_live(v->service)||!nx_transfer_original_process_live(v)||
+     !nx_transfer_read_object_live(&v->object)||
+     !nx_installer_same_kernel_file(v->identity.guard,v->object.file.file))return nx_transfer_process_readback_fail(v);
+  HANDLE back=NULL;FILE_ID_INFO id={0};
+  BOOL ok=DuplicateHandle(v->identity.process,v->identity.remote,GetCurrentProcess(),&back,0,FALSE,DUPLICATE_SAME_ACCESS)&&
+    nx_noninheritable(back)&&nx_installer_same_kernel_file(v->identity.guard,back)&&
+    GetFileInformationByHandleEx(back,FileIdInfo,&id,sizeof(id))&&nx_r6_archive_same_id(&id,&v->object.file.id);
+  if(back)CloseHandle(back);
+  return ok&&nx_transfer_original_process_live(v)&&GetTickCount64()<v->until?TRUE:nx_transfer_process_readback_fail(v);
+}
+static void nx_transfer_process_readback_close(NX_TRANSFER_PROCESS_READBACK *v){
+  if(!v)return;
+  if(!v->finished){
+    v->failed=TRUE;
+    if(v->identity.remote&&v->identity.process&&WaitForSingleObject(v->identity.process,0)!=WAIT_OBJECT_0)return;
+  }
+  if(v->identity.guard)CloseHandle(v->identity.guard);
+  if(v->identity.process)CloseHandle(v->identity.process);
+  if(v->identity.job)CloseHandle(v->identity.job);
+  v->identity.guard=NULL;v->identity.process=NULL;v->identity.job=NULL;v->identity.remote=NULL;
+  /* Remote slot belongs to receiver. Host must retain original Job and
+   * ensure receiver cleanup before releasing exclusion on ambiguous exit. */
+  nx_v6_close_file(&v->object.file);v->attached=FALSE;
+}
+static BOOL nx_transfer_process_readback_open(NX_TRANSFER_PROCESS_READBACK *v,NX_SCM_IDENTITY *service,
+    HANDLE *process,HANDLE *job,const wchar_t *image,const wchar_t *path,const FILE_ID_INFO *expected,
+    ULONGLONG extent,ULONGLONG policy,ULONGLONG until,HANDLE *out){
+  if(out)*out=NULL;
+  if(!v||!out||v->attached||v->failed||v->finished||!service||!process||!job||
+     !*process||!*job||GetTickCount64()>=until||!plain_path(image))return nx_transfer_process_readback_fail(v);
+  v->service=service;v->original_process=process;v->original_job=job;v->until=until;
+  NX_OBSERVER_PROCESS_LEDGER *p=&v->identity;HANDLE self=GetCurrentProcess();
+  FILETIME c={0},e={0},k={0},u={0};p->thread=GetCurrentThreadId();
+  if(!nx_scm_identity_live(service)||wcscpy_s(p->image,PATH_CAP,image)||
+     !DuplicateHandle(self,*process,self,&p->process,0,FALSE,DUPLICATE_SAME_ACCESS)||
+     !DuplicateHandle(self,*job,self,&p->job,0,FALSE,DUPLICATE_SAME_ACCESS)||
+     !GetProcessTimes(p->process,&c,&e,&k,&u))goto fail;
+  p->pid=GetProcessId(p->process);p->creation=((ULONGLONG)c.dwHighDateTime<<32)|c.dwLowDateTime;
+  if(!nx_transfer_original_process_live(v)||!nx_transfer_read_object_open(&v->object,path,expected,extent,policy)||
+     !DuplicateHandle(self,v->object.file.file,self,&p->guard,0,FALSE,DUPLICATE_SAME_ACCESS)||
+     !DuplicateHandle(self,v->object.file.file,p->process,&p->remote,GENERIC_READ,FALSE,0))goto fail;
+  v->attached=TRUE;
+  if(!nx_transfer_process_readback_live(v))goto fail;
+  *out=p->remote;return TRUE;
+fail:
+  v->failed=TRUE;
+  if(!v->identity.remote)nx_transfer_process_readback_close(v);
+  return FALSE;
+}
+/* Signed Node role prerequisite. The existing authenticated session and
+ * role-specific original operation must be checked by its owner separately. */
+static BOOL nx_transfer_node_runtime_live(NX_TRANSFER_PROCESS_READBACK *v){
+  NX_SCM_RUNTIME_OWNER *o=v?v->runtime:NULL;wchar_t path[PATH_CAP+4];
+  if(!o||!nx_scm_runtime_owner_live(o)||o->identity!=v->service||o->node_index>=o->inventory->count)return FALSE;
+  NX_HELD_FILE *f=&o->inventory->files[o->node_index];
+  return f->file==o->node_handle&&nx_r6_archive_same_id(&f->id,&o->node_id)&&
+    !memcmp(f->sha256,o->node_sha,32)&&nx_v6_recheck_file(f)&&
+    nx_scm_held_path(f->file,path,(DWORD)(sizeof(path)/sizeof(path[0])))&&!_wcsicmp(path+4,v->identity.image);
+}
+typedef struct NX_TRANSFER_SOURCE_READBACK { NX_TRANSFER_PROCESS_READBACK read; } NX_TRANSFER_SOURCE_READBACK;
+typedef enum NX_TRANSFER_PARENT_CHECK {
+  NX_PARENT_NONE=0,NX_PARENT_INPUT,NX_PARENT_PATH,NX_PARENT_SPLIT,NX_PARENT_OPEN,
+  NX_PARENT_HANDLE_FLAGS,NX_PARENT_INHERIT,NX_PARENT_ATTRIBUTES,NX_PARENT_NOT_DIRECTORY,
+  NX_PARENT_REPARSE,NX_PARENT_FILE_ID,NX_PARENT_ID_MISMATCH,NX_PARENT_ACL,NX_PARENT_OK
+} NX_TRANSFER_PARENT_CHECK;
+typedef struct NX_TRANSFER_TARGET_STAGE_READBACK {
+  NX_TRANSFER_PROCESS_READBACK read; FILE_ID_INFO parent; HANDLE parent_acl;
+  NX_TRANSFER_PARENT_CHECK parent_check; DWORD parent_error;
+} NX_TRANSFER_TARGET_STAGE_READBACK;
+/* SOURCE only. No target claim or target write access. */
+static BOOL nx_transfer_source_readback_open(NX_TRANSFER_SOURCE_READBACK *s,NX_SCM_RUNTIME_OWNER *o,
+    HANDLE *process,HANDLE *job,const wchar_t *path,const FILE_ID_INFO *id,ULONGLONG extent,
+    ULONGLONG policy,ULONGLONG until,HANDLE *out){
+  if(out)*out=NULL;
+  wchar_t image[PATH_CAP+4];
+  if(!s||!out||!nx_scm_runtime_owner_live(o)||
+     !nx_scm_held_path(o->node_handle,image,(DWORD)(sizeof(image)/sizeof(image[0]))))return FALSE;
+  if(!nx_transfer_process_readback_open(&s->read,o->identity,process,job,image+4,path,id,extent,policy,until,out))return FALSE;
+  s->read.runtime=o;
+  if(nx_transfer_node_runtime_live(&s->read)&&GetTickCount64()<until)return TRUE;
+  *out=NULL;return nx_transfer_process_readback_fail(&s->read);
+}
+/* TARGET existing stage only, independently pinned parent identity and
+ * stage identity. No absent-name proof, write, rename or publication. */
+static BOOL nx_transfer_target_stage_parent_live(NX_TRANSFER_TARGET_STAGE_READBACK *t){
+  FILE_ID_INFO id={0};wchar_t actual[PATH_CAP+4],parent[PATH_CAP];
+  if(!t||!t->parent_acl||!t->read.object.file.ancestor_count||
+     wcscpy_s(parent,PATH_CAP,t->read.object.path))return FALSE;
+  wchar_t *slash=wcsrchr(parent,L'\\');if(!slash||slash==parent+2)return FALSE;*slash=0;
+  return nx_noninheritable(t->parent_acl)&&nx_no_reparse(t->parent_acl)&&
+    GetFileInformationByHandleEx(t->parent_acl,FileIdInfo,&id,sizeof(id))&&
+    nx_r6_archive_same_id(&id,&t->parent)&&nx_r6_archive_same_id(&t->parent,&t->read.object.parent_id)&&
+    nx_scm_held_path(t->parent_acl,actual,(DWORD)(sizeof(actual)/sizeof(actual[0])))&&!_wcsicmp(actual+4,parent)&&
+    nx_supervisor_protected_file_acl(t->read.object.file.file)&&nx_supervisor_protected_file_acl(t->parent_acl);
+}
+/* Directory semantics: FILE_ADD_FILE/FILE_ADD_SUBDIRECTORY alias
+ * FILE_WRITE_DATA/FILE_APPEND_DATA. Existing ACL verifier also rejects
+ * FILE_DELETE_CHILD and non-admin ACL/owner changes. No relaxed policy. */
+static BOOL nx_transfer_target_stage_pin_parent(NX_TRANSFER_TARGET_STAGE_READBACK *t,const wchar_t *stage,
+    const FILE_ID_INFO *expected){
+  wchar_t path[PATH_CAP];FILE_ID_INFO id={0};FILE_ATTRIBUTE_TAG_INFO tag={0};DWORD flags=0;
+  if(!t)return FALSE;
+  t->parent_check=NX_PARENT_INPUT;t->parent_error=0;
+  if(t->parent_acl||!expected||!stage)return FALSE;
+  t->parent_check=NX_PARENT_PATH;
+  if(!plain_path(stage)||wcscpy_s(path,PATH_CAP,stage))return FALSE;
+  t->parent_check=NX_PARENT_SPLIT;
+  wchar_t *slash=wcsrchr(path,L'\\');if(!slash||slash==path+2)return FALSE;*slash=0;
+  t->parent_check=NX_PARENT_OPEN;
+  HANDLE dir=CreateFileW(path,READ_CONTROL|FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+  if(dir==INVALID_HANDLE_VALUE){t->parent_error=GetLastError();return FALSE;}
+  t->parent_check=NX_PARENT_HANDLE_FLAGS;
+  if(!GetHandleInformation(dir,&flags)){t->parent_error=GetLastError();goto fail;}
+  t->parent_check=NX_PARENT_INHERIT;if(flags&HANDLE_FLAG_INHERIT)goto fail;
+  t->parent_check=NX_PARENT_ATTRIBUTES;
+  if(!GetFileInformationByHandleEx(dir,FileAttributeTagInfo,&tag,sizeof(tag))){t->parent_error=GetLastError();goto fail;}
+  t->parent_check=NX_PARENT_NOT_DIRECTORY;if(!(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY))goto fail;
+  t->parent_check=NX_PARENT_REPARSE;if(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)goto fail;
+  t->parent_check=NX_PARENT_FILE_ID;
+  if(!GetFileInformationByHandleEx(dir,FileIdInfo,&id,sizeof(id))){t->parent_error=GetLastError();goto fail;}
+  t->parent_check=NX_PARENT_ID_MISMATCH;if(!nx_r6_archive_same_id(&id,expected))goto fail;
+  t->parent_check=NX_PARENT_ACL;
+  BOOL acl_ok=nx_supervisor_protected_file_acl(dir);
+#ifdef NX_TRANSFER_PARENT_LAB_INSPECT
+  /* Compile-time disposable fixture diagnostics only, never an admission
+   * callback. Inspect the SAME live handle, before closing it. */
+  NX_TRANSFER_PARENT_LAB_INSPECT(dir,expected,&id,acl_ok);
+#endif
+  if(!acl_ok)goto fail;
+  t->parent=*expected;t->parent_acl=dir;t->parent_check=NX_PARENT_OK;return TRUE;
+fail:
+  CloseHandle(dir);return FALSE;
+}
+static void nx_transfer_target_stage_readback_close(NX_TRANSFER_TARGET_STAGE_READBACK *t){
+  if(!t)return;
+  nx_transfer_process_readback_close(&t->read);
+  if(!t->read.attached&&!t->read.identity.remote&&t->parent_acl){
+    CloseHandle(t->parent_acl);t->parent_acl=NULL;
+  }
+}
+static BOOL nx_transfer_target_stage_readback_open(NX_TRANSFER_TARGET_STAGE_READBACK *t,NX_SCM_RUNTIME_OWNER *o,
+    HANDLE *process,HANDLE *job,const wchar_t *stage,const FILE_ID_INFO *id,const FILE_ID_INFO *parent,
+    ULONGLONG extent,ULONGLONG policy,ULONGLONG until,HANDLE *out){
+  if(out)*out=NULL;
+  wchar_t image[PATH_CAP+4];
+  if(!t||!parent||!out||!nx_scm_runtime_owner_live(o)||
+     !nx_scm_held_path(o->node_handle,image,(DWORD)(sizeof(image)/sizeof(image[0]))))return FALSE;
+  if(!nx_transfer_target_stage_pin_parent(t,stage,parent))return FALSE;
+  if(!nx_transfer_process_readback_open(&t->read,o->identity,process,job,image+4,stage,id,extent,policy,until,out)){
+    nx_transfer_target_stage_readback_close(t);return FALSE;
+  }
+  t->read.runtime=o;
+  if(nx_transfer_target_stage_parent_live(t)&&nx_transfer_node_runtime_live(&t->read)&&GetTickCount64()<until)return TRUE;
+  *out=NULL;return nx_transfer_process_readback_fail(&t->read);
+}
+/* Local explicit finish only, to be called AFTER existing authenticated
+ * response/signature checks, not proof of those checks. No generic permit. */
+static BOOL nx_transfer_source_readback_finish(NX_TRANSFER_SOURCE_READBACK *s){
+  if(!s||!nx_transfer_process_readback_live(&s->read)||!nx_transfer_node_runtime_live(&s->read)||
+     GetTickCount64()>=s->read.until)return s?nx_transfer_process_readback_fail(&s->read):FALSE;
+  s->read.finished=TRUE;return TRUE;
+}
+static BOOL nx_transfer_target_stage_readback_finish(NX_TRANSFER_TARGET_STAGE_READBACK *t){
+  if(!t||!nx_transfer_process_readback_live(&t->read)||!nx_transfer_target_stage_parent_live(t)||
+     !nx_transfer_node_runtime_live(&t->read)||GetTickCount64()>=t->read.until)
+    return t?nx_transfer_process_readback_fail(&t->read):FALSE;
+  t->read.finished=TRUE;return TRUE;
+}
 /* Only a fresh installer owner may attach rollback custody. Forward
  * archive and current ledger are held independently and cannot alias any
  * release artifact. This does not prove consent, signature or permanence. */

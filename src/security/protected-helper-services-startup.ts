@@ -122,7 +122,7 @@ export async function assertHelperSelectionStartup(pool:DispatchStorePool,input:
   signal?.throwIfAborted();
   const scope=Object.freeze(scopeSchema.parse(input));
   const connection=await pool.connect();
-  let begun=false,destroy=false;
+  let begun=false,destroy=false,verified=false;
   try{
     signal?.throwIfAborted();
     await connection.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');begun=true;
@@ -133,10 +133,14 @@ export async function assertHelperSelectionStartup(pool:DispatchStorePool,input:
     const row=(await connection.query('SELECT * FROM helper_selection.selections WHERE authority_id=$1 AND device_id=$2',args)).rows[0];
     if(grant?.state!=='ACTIVE'||!exactSelectionIdentity(grant,scope)||!row||!exactSelectionIdentity(row,scope))
       throw Error('HELPER_STARTUP_SCOPE_UNVERIFIED');
-    selected(row);signal?.throwIfAborted();
+    selected(row);signal?.throwIfAborted();verified=true;
   }catch(error){destroy=true;throw error;}
   finally{
     if(begun&&!destroy)try{await connection.query('ROLLBACK');}catch{destroy=true;}
     connection.release(destroy);
+    if(verified&&destroy)throw Error('HELPER_STARTUP_CONNECTION_UNVERIFIED');
   }
+  // Successful readback is provisional until cleanup has completed. A late
+  // cancellation must not let the existing three-listener startup proceed.
+  signal?.throwIfAborted();
 }

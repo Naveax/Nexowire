@@ -1,10 +1,10 @@
-name: AI05 coordinated helper drain cleanup lifetime
+name: AI05 Helper startup cleanup union
 on:
   push:
     branches: ['agent/nx-05-native-installer-20261202']
     paths:
       - 'src/security/protected-helper-services-startup.ts'
-      - 'test/ai05/helper-drain-cleanup-lifetime.test.mjs'
+      - 'test/ai05/helper-startup-cleanup-union.test.mjs'
       - '.github/workflows/ai05-helper-drain-readback-continuity.yml'
 permissions:
   contents: read
@@ -39,10 +39,10 @@ jobs:
           node-version: '22'
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
-      - name: Exact existing signed observers and cleanup lifetime denial
+      - name: Exact Helper startup cleanup only; prior drain not repeated
         shell: bash
         env:
-          NX_AI05_DRAIN_CONTINUITY_LAB: '1'
+          NX_AI05_HELPER_STARTUP_UNION_LAB: '1'
           NEXOWIRE_HELPER_SELECTION_PG_PORT: ${{ job.services.postgres.ports[5432] }}
         run: |
           set -euo pipefail
@@ -50,4 +50,8 @@ jobs:
           test "$(git rev-parse HEAD:src/agent/protected-native-completion-reader.ts)" = "4077add7a27ca9d3eaf6f4e431a01ea4de76efeb"
           test "$(git rev-parse HEAD:src/security/signed-helper-selection-evidence.ts)" = "5f94a5655e31eb63fb03ee1db2cb27e7b6dafbcf"
           test "$(git rev-parse HEAD:src/security/protected-helper-rollback-guard.ts)" = "4465600818391506ae740aefc75d2d698c6cfdb1"
-          node --import tsx --test test/ai05/helper-drain-cleanup-lifetime.test.mjs
+          test "$(git rev-parse HEAD:src/security/protected-helper-services-startup.ts)" = "b16c33a6e0152fc13800dd30c86671656b9b7989"
+          node --import tsx --test test/ai05/helper-startup-cleanup-union.test.mjs | tee "$RUNNER_TEMP/nx05-startup.tap"
+          grep -Fx '# pass 1' "$RUNNER_TEMP/nx05-startup.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx05-startup.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx05-startup.tap"

@@ -6,7 +6,11 @@
 #include <io.h>
 #include <fcntl.h>
 #include "windows-recovery-precise-clock-load-custody.h"
+#include <sddl.h>
+static void lab_parent_inspect(HANDLE,const FILE_ID_INFO *,const FILE_ID_INFO *,BOOL);
+#define NX_TRANSFER_PARENT_LAB_INSPECT lab_parent_inspect
 #include "../../native/windows-protected-supervisor-worker-launch.h"
+#undef NX_TRANSFER_PARENT_LAB_INSPECT
 static wchar_t service_name[]=L"NexowireProtectedSupervisorLab";
 static SERVICE_STATUS_HANDLE status_handle;
 static SERVICE_STATUS service_status={0};
@@ -213,6 +217,160 @@ done:
   if(files){for(DWORD n=0;n<16;n++)nx_v6_close_file(&files[n]);HeapFree(GetProcessHeap(),0,files);}
   nx_scm_inventory_close(&inv);return ok;
 }
+/* Scoped Windows process readback: no child instructions, no signed peer,
+ * no transfer mutation. Actual 4GiB sparse object is supplied by LAB runner. */
+static const char *transfer_failure="TRANSFER_SETUP_DENIED";
+static char transfer_detail[256];
+/* Diagnostics of the exact native ACL handle, no reopen, no decision
+ * override. FileIdInfo + full owner/DACL SDDL for disposable LAB objects. */
+static char parent_trace[16384];
+static size_t parent_trace_len;
+static void lab_parent_inspect(HANDLE dir,const FILE_ID_INFO *expected,const FILE_ID_INFO *id,BOOL accepted){
+  PSECURITY_DESCRIPTOR sd=NULL;PSID owner=NULL;PACL dacl=NULL;LPWSTR sddl=NULL;
+  DWORD rc=GetSecurityInfo(dir,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,
+    &owner,NULL,&dacl,NULL,&sd);
+  wchar_t fileid[33],expectedid[33],path[PATH_CAP+4];
+  nx_worker_hex(id->FileId.Identifier,16,fileid);
+  nx_worker_hex(expected->FileId.Identifier,16,expectedid);
+  BOOL path_ok=nx_scm_held_path(dir,path,(DWORD)(sizeof(path)/sizeof(path[0])));
+  BOOL sddl_ok=rc==ERROR_SUCCESS&&sd&&ConvertSecurityDescriptorToStringSecurityDescriptorW(sd,SDDL_REVISION_1,
+    OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&sddl,NULL);
+  if(parent_trace_len<sizeof(parent_trace)-1){
+    int n=sprintf_s(parent_trace+parent_trace_len,sizeof(parent_trace)-parent_trace_len,
+      "NX_LAB_NATIVE_PARENT accepted=%u acl_rc=%lu volume=%016llx fileid=%ls expected_volume=%016llx expected_fileid=%ls path=%ls sddl=%ls\n",
+      (unsigned)accepted,(unsigned long)rc,(unsigned long long)id->VolumeSerialNumber,fileid,
+      (unsigned long long)expected->VolumeSerialNumber,expectedid,path_ok?path:L"UNAVAILABLE",sddl_ok?sddl:L"UNAVAILABLE");
+    if(n>0)parent_trace_len+=(size_t)n;
+  }
+  if(sddl)LocalFree(sddl);if(sd)LocalFree(sd);
+  /* Independent raw kernel descriptor read on this same HANDLE. Distinguish
+   * API projection from actual differing security descriptors. */
+  DWORD needed=0,error=0;
+  SECURITY_INFORMATION info=OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
+  PSECURITY_DESCRIPTOR raw=NULL;LPWSTR raw_sddl=NULL;
+  if(GetKernelObjectSecurity(dir,info,NULL,0,&needed)||GetLastError()!=ERROR_INSUFFICIENT_BUFFER||
+     !needed||needed>65536){error=GetLastError();}
+  else{
+    raw=LocalAlloc(LPTR,needed);
+    if(!raw)error=ERROR_NOT_ENOUGH_MEMORY;
+    else if(!GetKernelObjectSecurity(dir,info,raw,needed,&needed))error=GetLastError();
+    else if(!IsValidSecurityDescriptor(raw)||
+      !ConvertSecurityDescriptorToStringSecurityDescriptorW(raw,SDDL_REVISION_1,info,&raw_sddl,NULL))
+      error=ERROR_INVALID_SECURITY_DESCR;
+  }
+  if(parent_trace_len<sizeof(parent_trace)-1){
+    int n=sprintf_s(parent_trace+parent_trace_len,sizeof(parent_trace)-parent_trace_len,
+      "NX_LAB_KERNEL_PARENT rc=%lu volume=%016llx fileid=%ls sddl=%ls\n",
+      (unsigned long)error,(unsigned long long)id->VolumeSerialNumber,fileid,raw_sddl?raw_sddl:L"UNAVAILABLE");
+    if(n>0)parent_trace_len+=(size_t)n;
+  }
+  if(raw_sddl)LocalFree(raw_sddl);if(raw)LocalFree(raw);
+}
+static BOOL lab_transfer_process(NX_SCM_IDENTITY *identity,const wchar_t *parent){
+  NX_TRANSFER_SOURCE_READBACK source={0};NX_TRANSFER_TARGET_STAGE_READBACK target={0};
+  NX_TRANSFER_READ_OBJECT over={0};HANDLE job=NULL,target_job=NULL,remote=NULL,stage_remote=NULL,original=NULL;
+  PROCESS_INFORMATION pi={0},ti={0};STARTUPINFOEXW si={0};SIZE_T bytes=0;BOOL attrs=FALSE,ok=FALSE;
+  LPPROC_THREAD_ATTRIBUTE_LIST list=NULL;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
+  wchar_t path[PATH_CAP],stage[PATH_CAP];FILE_ID_INFO source_id={0},stage_id={0},parent_id={0};
+  if(swprintf_s(path,PATH_CAP,L"%ls\\source.bin",parent)<0||
+     swprintf_s(stage,PATH_CAP,L"%ls\\stage.part",parent)<0)goto done;
+  HANDLE file=CreateFileW(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
+  if(file==INVALID_HANDLE_VALUE)goto done;
+  BOOL got=GetFileInformationByHandleEx(file,FileIdInfo,&source_id,sizeof(source_id));CloseHandle(file);if(!got)goto done;
+  file=CreateFileW(stage,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
+  if(file==INVALID_HANDLE_VALUE)goto done;
+  got=GetFileInformationByHandleEx(file,FileIdInfo,&stage_id,sizeof(stage_id));CloseHandle(file);if(!got)goto done;
+  file=CreateFileW(parent,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,NULL);
+  if(file==INVALID_HANDLE_VALUE)goto done;
+  got=GetFileInformationByHandleEx(file,FileIdInfo,&parent_id,sizeof(parent_id));CloseHandle(file);if(!got)goto done;
+  /* Independent negative ACL directory: exact identity but untrusted write. */
+  wchar_t bad[PATH_CAP],bad_stage[PATH_CAP];FILE_ID_INFO bad_id={0};
+  NX_TRANSFER_TARGET_STAGE_READBACK negative={0};
+  transfer_failure="TRANSFER_NEGATIVE_ACL_SETUP_DENIED";
+  if(swprintf_s(bad,PATH_CAP,L"%ls\\negative-parent",parent)<0||
+     swprintf_s(bad_stage,PATH_CAP,L"%ls\\stage.part",bad)<0)goto done;
+  file=CreateFileW(bad,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,NULL);
+  if(file==INVALID_HANDLE_VALUE)goto done;
+  got=GetFileInformationByHandleEx(file,FileIdInfo,&bad_id,sizeof(bad_id));CloseHandle(file);if(!got)goto done;
+  transfer_failure="TRANSFER_UNTRUSTED_WRITE_ACE_ACCEPTED_OR_WRONG_REASON";
+  if(nx_transfer_target_stage_pin_parent(&negative,bad_stage,&bad_id)){
+    nx_transfer_target_stage_readback_close(&negative);goto done;
+  }
+  if(negative.parent_check!=NX_PARENT_ACL)goto done;
+  transfer_failure="TRANSFER_PARENT_PIN_DENIED";
+  if(!nx_transfer_target_stage_pin_parent(&target,stage,&parent_id)){
+    sprintf_s(transfer_detail,sizeof(transfer_detail),"TRANSFER_PARENT_PIN_DENIED predicate=%u win32=%lu",
+      (unsigned)target.parent_check,(unsigned long)target.parent_error);
+    transfer_failure=transfer_detail;goto done;
+  }
+  transfer_failure="TRANSFER_OVER_POLICY_ACCEPTED";
+  if(nx_transfer_read_object_open(&over,path,&source_id,NX_TRANSFER_DEFAULT_BYTES+1,NX_TRANSFER_DEFAULT_BYTES))goto done;
+  transfer_failure="TRANSFER_SOURCE_LOCAL_HOLD_DENIED";
+  if(!nx_transfer_read_object_open(&over,path,&source_id,NX_TRANSFER_DEFAULT_BYTES,NX_TRANSFER_DEFAULT_BYTES))goto done;
+  nx_v6_close_file(&over.file);
+  transfer_failure="TRANSFER_CHILD_SETUP_DENIED";
+  job=CreateJobObjectW(NULL,NULL);target_job=CreateJobObjectW(NULL,NULL);if(!job||!target_job)goto done;
+  limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))goto done;
+  InitializeProcThreadAttributeList(NULL,1,0,&bytes);if(!bytes)goto done;
+  list=HeapAlloc(GetProcessHeap(),0,bytes);if(!list||!InitializeProcThreadAttributeList(list,1,0,&bytes))goto done;attrs=TRUE;
+  if(!UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&job,sizeof(job),NULL,NULL))goto done;
+  si.StartupInfo.cb=sizeof(si);si.lpAttributeList=list;
+  if(!CreateProcessW(identity->image,NULL,NULL,NULL,FALSE,CREATE_SUSPENDED|CREATE_NO_WINDOW|
+     EXTENDED_STARTUPINFO_PRESENT,NULL,NULL,&si.StartupInfo,&pi))goto done;
+  if(!SetInformationJobObject(target_job,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))goto done;
+  DeleteProcThreadAttributeList(list);attrs=FALSE;
+  if(!InitializeProcThreadAttributeList(list,1,0,&bytes))goto done;attrs=TRUE;
+  if(!UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&target_job,sizeof(target_job),NULL,NULL)||
+     !CreateProcessW(identity->image,NULL,NULL,NULL,FALSE,CREATE_SUSPENDED|CREATE_NO_WINDOW|
+     EXTENDED_STARTUPINFO_PRESENT,NULL,NULL,&si.StartupInfo,&ti))goto done;
+  transfer_failure="TRANSFER_PROCESS_JOB_OBJECT_COMPARE_DENIED";
+  HANDLE process_guard=NULL,job_guard=NULL;
+  BOOL compared=DuplicateHandle(GetCurrentProcess(),pi.hProcess,GetCurrentProcess(),&process_guard,0,FALSE,DUPLICATE_SAME_ACCESS)&&
+    DuplicateHandle(GetCurrentProcess(),job,GetCurrentProcess(),&job_guard,0,FALSE,DUPLICATE_SAME_ACCESS)&&
+    nx_installer_same_kernel_file(pi.hProcess,process_guard)&&nx_installer_same_kernel_file(job,job_guard);
+  if(process_guard)CloseHandle(process_guard);if(job_guard)CloseHandle(job_guard);
+  if(!compared)goto done;
+  ULONGLONG until=GetTickCount64()+5000;
+  transfer_failure="TRANSFER_SOURCE_PROCESS_ATTACH_DENIED";
+  if(!nx_transfer_process_readback_open(&source.read,identity,&pi.hProcess,&job,identity->image,path,&source_id,
+     NX_TRANSFER_DEFAULT_BYTES,NX_TRANSFER_DEFAULT_BYTES,until,&remote))goto done;
+  transfer_failure="TRANSFER_TARGET_PROCESS_ATTACH_DENIED";
+  if(!nx_transfer_process_readback_open(&target.read,identity,&ti.hProcess,&target_job,identity->image,stage,&stage_id,
+     0,NX_TRANSFER_DEFAULT_BYTES,until,&stage_remote))goto done;
+  transfer_failure="TRANSFER_TARGET_PARENT_LIVE_DENIED";
+  if(!nx_transfer_target_stage_parent_live(&target))goto done;
+  transfer_failure="TRANSFER_WRITE_EXCLUSION_DENIED";
+  if(!lab_write_denied(path)||!lab_write_denied(stage))goto done;
+  transfer_failure="TRANSFER_PROCESS_LIVE_DENIED";
+  if(!nx_transfer_process_readback_live(&source.read)||!nx_transfer_process_readback_live(&target.read))goto done;
+  transfer_failure="TRANSFER_CROSS_ROLE_SUBSTITUTION_DENIED_SETUP";
+  /* Actual cross-role substitution: put the target file object into the
+   * source process table. Numeric values are never compared across processes. */
+  HANDLE foreign=NULL;
+  if(!DuplicateHandle(ti.hProcess,stage_remote,pi.hProcess,&foreign,GENERIC_READ,FALSE,0))goto done;
+  HANDLE saved=source.read.identity.remote;source.read.identity.remote=foreign;
+  transfer_failure="TRANSFER_CROSS_ROLE_SUBSTITUTION_ACCEPTED";
+  if(nx_transfer_process_readback_live(&source.read)||!source.read.failed)goto done;
+  source.read.identity.remote=saved;
+  /* Original host slot loss is denied despite retained duplicate process. */
+  transfer_failure="TRANSFER_ORIGINAL_SLOT_LOSS_ACCEPTED";
+  original=ti.hProcess;ti.hProcess=NULL;
+  BOOL denied=!nx_transfer_process_readback_live(&target.read)&&target.read.failed;
+  ti.hProcess=original;original=NULL;if(!denied)goto done;
+  ok=TRUE;
+done:
+  if(original)ti.hProcess=original;
+  if(pi.hProcess){TerminateProcess(pi.hProcess,1);WaitForSingleObject(pi.hProcess,2000);}
+  if(ti.hProcess){TerminateProcess(ti.hProcess,1);WaitForSingleObject(ti.hProcess,2000);}
+  nx_transfer_process_readback_close(&source.read);nx_transfer_target_stage_readback_close(&target);
+  nx_v6_close_file(&over.file);
+  if(pi.hProcess)CloseHandle(pi.hProcess);if(pi.hThread)CloseHandle(pi.hThread);
+  if(ti.hProcess)CloseHandle(ti.hProcess);if(ti.hThread)CloseHandle(ti.hThread);
+  if(job)CloseHandle(job);if(target_job)CloseHandle(target_job);
+  if(attrs)DeleteProcThreadAttributeList(list);if(list)HeapFree(GetProcessHeap(),0,list);
+  return ok;
+}
 static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   (void)argc;(void)argv;
   deadline=GetTickCount64()+60000;
@@ -240,6 +398,14 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   if(swprintf_s(fd_marker,PATH_CAP,L"%ls\\ledger-view-only",parent)<0)goto done;
   wchar_t process_marker[PATH_CAP];
   if(swprintf_s(process_marker,PATH_CAP,L"%ls\\process-view-only",parent)<0)goto done;
+  wchar_t transfer_marker[PATH_CAP];
+  if(swprintf_s(transfer_marker,PATH_CAP,L"%ls\\transfer-process-only",parent)<0)goto done;
+  if(GetFileAttributesW(transfer_marker)!=INVALID_FILE_ATTRIBUTES){
+    out="TRANSFER_PROCESS_READBACK_DENIED";
+    if(!lab_transfer_process(&identity,parent)){out=transfer_failure;goto done;}
+    out="NX_SCM_CUSTODY transfer_4gib_source_empty_stage_remote_identity_original_owner_denial PASS";
+    goto done;
+  }
   wchar_t lifetime_marker[PATH_CAP];
   if(swprintf_s(lifetime_marker,PATH_CAP,L"%ls\\observer-lifetime-only",parent)<0)goto done;
   if(GetFileAttributesW(lifetime_marker)!=INVALID_FILE_ATTRIBUTES){
@@ -312,12 +478,128 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   out="NX_SCM_CUSTODY measurement_late_file_late_subdirectory_sticky_and_unprovisioned_observer_denial PASS";
 done:
   nx_scm_inventory_close(&third);nx_scm_inventory_close(&second);nx_scm_inventory_close(&inventory);nx_scm_identity_close(&identity);
-  RemoveDirectoryW(late);DeleteFileW(extra);lab_write(result,out);
+  RemoveDirectoryW(late);DeleteFileW(extra);
+  if(parent_trace_len){
+    wchar_t trace[PATH_CAP];
+    if(swprintf_s(trace,PATH_CAP,L"%ls\\native-parent-trace.txt",parent)<0||!lab_write(trace,parent_trace))
+      out="NATIVE_PARENT_TRACE_WRITE_DENIED";
+  }
+  lab_write(result,out);
   Sleep(200);
   report_status(SERVICE_STOPPED,!strncmp(out,"NX_SCM_CUSTODY ",15)?0:ERROR_INVALID_DATA);
 }
+/* Raw ACL comparisons in the disposable fixture only. No ancestor mutation.
+ * Use the same handle and native checker; managed Get-Acl can omit ACEs. */
+static BOOL lab_raw_dir(const wchar_t *path){
+  HANDLE h=CreateFileW(path,READ_CONTROL|FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+  if(h==INVALID_HANDLE_VALUE)return FALSE;
+  FILE_ID_INFO id={0};BOOL ok=nx_no_reparse(h)&&GetFileInformationByHandleEx(h,FileIdInfo,&id,sizeof(id));
+  if(ok)lab_parent_inspect(h,&id,&id,nx_supervisor_protected_file_acl(h));
+  CloseHandle(h);return ok;
+}
+/* Only repair the exact demonstrated disposable fixture defect. This is
+ * never compiled into a product. No changes to trusted SID/ACE policy.
+ * Refuse unexpected descriptors rather than erase arbitrary permissions. */
+static BOOL lab_fix_root_acl(const wchar_t *root){
+  HANDLE h=CreateFileW(root,READ_CONTROL|WRITE_DAC|FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+  if(h==INVALID_HANDLE_VALUE)return FALSE;
+  PSECURITY_DESCRIPTOR sd=NULL,replacement=NULL;PSID owner=NULL,ow=NULL;PACL dacl=NULL,new_acl=NULL;
+  SECURITY_DESCRIPTOR_CONTROL control=0;DWORD revision=0;FILE_ID_INFO id={0},after={0};
+  BOOL ok=FALSE,present=FALSE,defaulted=FALSE;
+  DWORD trusted=0,extra=0;
+  if(!nx_no_reparse(h)||!GetFileInformationByHandleEx(h,FileIdInfo,&id,sizeof(id))||
+     GetSecurityInfo(h,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,NULL,&dacl,NULL,&sd)!=ERROR_SUCCESS||
+     !sd||!IsValidSecurityDescriptor(sd)||!nx_supervisor_trusted_sid(owner)||!dacl||!IsValidAcl(dacl)||
+     !GetSecurityDescriptorControl(sd,&control,&revision)||!(control&SE_DACL_PROTECTED)||
+     !ConvertStringSidToSidW(L"S-1-3-4",&ow))goto done;
+  lab_parent_inspect(h,&id,&id,nx_supervisor_protected_file_acl(h));
+  for(DWORD n=0;n<dacl->AceCount;n++){
+    void *p=NULL;if(!GetAce(dacl,n,&p)||!p)goto done;
+    ACCESS_ALLOWED_ACE *ace=(ACCESS_ALLOWED_ACE*)p;PSID sid=(PSID)&ace->SidStart;
+    if(ace->Header.AceType!=ACCESS_ALLOWED_ACE_TYPE||ace->Header.AceSize<sizeof(*ace)||
+       !IsValidSid(sid)||GetLengthSid(sid)>(DWORD)ace->Header.AceSize-(DWORD)FIELD_OFFSET(ACCESS_ALLOWED_ACE,SidStart)||
+       ace->Mask!=FILE_ALL_ACCESS)goto done;
+    if(ace->Header.AceFlags==(OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE)&&IsWellKnownSid(sid,WinLocalSystemSid)){
+      if(trusted&1)goto done;trusted|=1;
+    }else if(ace->Header.AceFlags==(OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE)&&IsWellKnownSid(sid,WinBuiltinAdministratorsSid)){
+      if(trusted&2)goto done;trusted|=2;
+    }else if(ace->Header.AceFlags==INHERIT_ONLY_ACE&&EqualSid(sid,ow)){extra++;}
+    else goto done;
+  }
+  if(trusted!=3||extra>1)goto done;
+  if(extra){
+    if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+        SDDL_REVISION_1,&replacement,NULL)||
+       !GetSecurityDescriptorDacl(replacement,&present,&new_acl,&defaulted)||!present||!new_acl||
+       SetSecurityInfo(h,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION,
+         NULL,NULL,new_acl,NULL)!=ERROR_SUCCESS)goto done;
+  }
+  if(!GetFileInformationByHandleEx(h,FileIdInfo,&after,sizeof(after))||!nx_r6_archive_same_id(&id,&after))goto done;
+  lab_parent_inspect(h,&id,&after,nx_supervisor_protected_file_acl(h));
+  if(sd){LocalFree(sd);sd=NULL;}owner=NULL;dacl=NULL;
+  if(GetSecurityInfo(h,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,NULL,&dacl,NULL,&sd)!=ERROR_SUCCESS||
+     !sd||!dacl||!IsValidAcl(dacl)||dacl->AceCount!=2||!nx_supervisor_trusted_sid(owner))goto done;
+  trusted=0;
+  for(DWORD n=0;n<dacl->AceCount;n++){
+    void *p=NULL;if(!GetAce(dacl,n,&p)||!p)goto done;
+    ACCESS_ALLOWED_ACE *ace=(ACCESS_ALLOWED_ACE*)p;PSID sid=(PSID)&ace->SidStart;
+    if(ace->Header.AceType!=ACCESS_ALLOWED_ACE_TYPE||ace->Header.AceSize<sizeof(*ace)||
+       !IsValidSid(sid)||GetLengthSid(sid)>(DWORD)ace->Header.AceSize-(DWORD)FIELD_OFFSET(ACCESS_ALLOWED_ACE,SidStart)||
+       ace->Mask!=FILE_ALL_ACCESS||ace->Header.AceFlags!=(OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE))goto done;
+    if(IsWellKnownSid(sid,WinLocalSystemSid))trusted|=1;
+    else if(IsWellKnownSid(sid,WinBuiltinAdministratorsSid))trusted|=2;
+    else goto done;
+  }
+  ok=trusted==3&&nx_supervisor_protected_file_acl(h);
+  if(ok)printf("NX_LAB_RAW_ROOT_DACL PASS repaired=%lu\n",(unsigned long)extra);
+done:
+  if(ow)LocalFree(ow);if(sd)LocalFree(sd);if(replacement)LocalFree(replacement);CloseHandle(h);return ok;
+}
+/* Read-only diagnostic in the very same disposable executable and root.
+ * Never a service/production mode; no path argument, no ACL mutation. */
+static BOOL lab_runner_parent_probe(BOOL provision){
+  wchar_t root[PATH_CAP],marker[PATH_CAP],stage[PATH_CAP],bad[PATH_CAP];
+  DWORD n=GetModuleFileNameW(NULL,root,PATH_CAP);
+  if(!n||n>=PATH_CAP)return FALSE;
+  wchar_t *slash=wcsrchr(root,L'\\');if(!slash)return FALSE;*slash=0;
+  if(swprintf_s(marker,PATH_CAP,L"%ls\\transfer-process-only",root)<0||
+     GetFileAttributesW(marker)==INVALID_FILE_ATTRIBUTES||
+     swprintf_s(stage,PATH_CAP,L"%ls\\stage.part",root)<0||
+     swprintf_s(bad,PATH_CAP,L"%ls\\negative-parent\\stage.part",root)<0)return FALSE;
+  wchar_t ancestor[PATH_CAP],mode700[PATH_CAP],mode777[PATH_CAP];
+  if(wcscpy_s(ancestor,PATH_CAP,root)||
+     swprintf_s(mode700,PATH_CAP,L"%ls\\mode700",root)<0||
+     swprintf_s(mode777,PATH_CAP,L"%ls\\mode777",root)<0)return FALSE;
+  wchar_t *end=wcsrchr(ancestor,L'\\');if(!end||end==ancestor+2)return FALSE;*end=0;
+  if(!lab_raw_dir(ancestor)||!lab_raw_dir(root)||!lab_raw_dir(mode700)||!lab_raw_dir(mode777))return FALSE;
+  if(provision){
+    BOOL ok=lab_fix_root_acl(root);
+    fputs(parent_trace,stdout);fflush(stdout);
+    return ok;
+  }
+  const wchar_t *paths[]={bad,stage};
+  for(DWORD k=0;k<2;k++){
+    wchar_t parent[PATH_CAP];FILE_ID_INFO expected={0};NX_TRANSFER_TARGET_STAGE_READBACK t={0};
+    if(wcscpy_s(parent,PATH_CAP,paths[k]))return FALSE;
+    wchar_t *parent_end=wcsrchr(parent,L'\\');if(!parent_end)return FALSE;*parent_end=0;
+    HANDLE dir=CreateFileW(parent,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,
+      OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+    if(dir==INVALID_HANDLE_VALUE)return FALSE;
+    BOOL ok=GetFileInformationByHandleEx(dir,FileIdInfo,&expected,sizeof(expected));CloseHandle(dir);
+    if(!ok)return FALSE;
+    BOOL accepted=nx_transfer_target_stage_pin_parent(&t,paths[k],&expected);
+    if(t.parent_acl)CloseHandle(t.parent_acl);
+    if(!accepted&&t.parent_check!=NX_PARENT_ACL)return FALSE;
+  }
+  if(!parent_trace_len)return FALSE;
+  fputs(parent_trace,stdout);return fflush(stdout)==0;
+}
 int wmain(int argc,wchar_t **argv){
-  (void)argv;if(argc!=1)return 64;
+  if(argc==2&&!wcscmp(argv[1],L"--lab-parent-readback"))return lab_runner_parent_probe(FALSE)?0:66;
+  if(argc==2&&!wcscmp(argv[1],L"--lab-parent-provision"))return lab_runner_parent_probe(TRUE)?0:67;
+  if(argc!=1)return 64;
   SERVICE_TABLE_ENTRYW dispatch[]={{service_name,service_main},{NULL,NULL}};
   return StartServiceCtrlDispatcherW(dispatch)?0:65;
 }
