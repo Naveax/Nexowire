@@ -24,31 +24,57 @@ export class ProtectedTransferReceiptStore {
     const file=this.file(p),data=Buffer.from(JSON.stringify(r),'utf8');
     if(data.length>MAX_RECEIPT)deny('TRANSFER_RECEIPT_TOO_LARGE');
     // Never overwrite an existing receipt or repair an ambiguous partial file.
-    const fd=await fs.open(file,'wx',0o600);
-    try{await fd.writeFile(data);await fd.sync();const s=await fd.stat({bigint:true}),c=await fs.lstat(file,{bigint:true});
-      if(!s.isFile()||!c.isFile()||s.nlink!==1n||c.nlink!==1n||s.dev!==c.dev||s.ino!==c.ino||s.size!==BigInt(data.length))deny('TRANSFER_RECEIPT_STORE_CHANGED');
+    const fd=await fs.open(file,'wx+',0o600);
+    try{
+      await fd.writeFile(data);await fd.sync();
+      const opened=await fd.stat({bigint:true}),before=await fs.lstat(file,{bigint:true});
+      if(!opened.isFile()||opened.nlink!==1n||opened.size!==BigInt(data.length)||!before.isFile()||
+         before.dev!==opened.dev||before.ino!==opened.ino||before.nlink!==1n||before.size!==opened.size||
+         before.mtimeNs!==opened.mtimeNs||before.ctimeNs!==opened.ctimeNs)deny('TRANSFER_RECEIPT_STORE_CHANGED');
+      // Keep this exact descriptor through the namespace durability barrier.
+      // The independent native owner must additionally keep its original
+      // namespace/receipt custody through settlement and explicit finish.
+      await this.flush(this.root);
+      const readback=Buffer.alloc(data.length);
+      for(let at=0;at<readback.length;){
+        const n=await fd.read(readback,at,readback.length-at,at);
+        if(!Number.isSafeInteger(n.bytesRead)||n.bytesRead<=0||n.bytesRead>readback.length-at)deny('TRANSFER_RECEIPT_STORE_CHANGED');
+        at+=n.bytesRead;
+      }
+      const after=await fd.stat({bigint:true}),current=await fs.lstat(file,{bigint:true});
+      if(!readback.equals(data))deny('TRANSFER_RECEIPT_STORE_CHANGED');
+      for(const s of [after,current])if(!s.isFile()||s.dev!==opened.dev||s.ino!==opened.ino||s.nlink!==1n||s.size!==opened.size||s.mtimeNs!==opened.mtimeNs||s.ctimeNs!==opened.ctimeNs)deny('TRANSFER_RECEIPT_STORE_CHANGED');
     }finally{await fd.close();}
-    await this.flush(this.root);
   }
   async lookup(b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>):Promise<LargeTransferFinalReceipt|undefined>{
     const file=this.file(p);let before;
     try{before=await fs.lstat(file,{bigint:true});}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw e;}
     if(!before.isFile()||before.nlink!==1n||before.size<1n||before.size>BigInt(MAX_RECEIPT))return deny('TRANSFER_RECEIPT_STORE_CHANGED');
-    const fd=await fs.open(file,'r');let bytes:Buffer;
+    const fd=await fs.open(file,'r');
     try{
       const opened=await fd.stat({bigint:true});
-      if(opened.dev!==before.dev||opened.ino!==before.ino||opened.nlink!==1n||opened.size!==before.size)return deny('TRANSFER_RECEIPT_STORE_CHANGED');
-      bytes=Buffer.alloc(Number(opened.size));let offset=0;
-      while(offset<bytes.length){const n=await fd.read(bytes,offset,bytes.length-offset,offset);if(!n.bytesRead)return deny('TRANSFER_RECEIPT_STORE_CHANGED');offset+=n.bytesRead;}
+      if(!opened.isFile()||opened.dev!==before.dev||opened.ino!==before.ino||opened.nlink!==1n||opened.size!==before.size||
+         opened.mtimeNs!==before.mtimeNs||opened.ctimeNs!==before.ctimeNs)return deny('TRANSFER_RECEIPT_STORE_CHANGED');
+      const bytes=Buffer.alloc(Number(opened.size));let offset=0;
+      while(offset<bytes.length){const n=await fd.read(bytes,offset,bytes.length-offset,offset);if(!Number.isSafeInteger(n.bytesRead)||n.bytesRead<=0||n.bytesRead>bytes.length-offset)return deny('TRANSFER_RECEIPT_STORE_CHANGED');offset+=n.bytesRead;}
       const after=await fd.stat({bigint:true}),current=await fs.lstat(file,{bigint:true});
       for(const s of [after,current])if(!s.isFile()||s.dev!==opened.dev||s.ino!==opened.ino||s.nlink!==1n||s.size!==opened.size||s.mtimeNs!==opened.mtimeNs||s.ctimeNs!==opened.ctimeNs)return deny('TRANSFER_RECEIPT_STORE_CHANGED');
+      const r=JSON.parse(bytes.toString('utf8')) as LargeTransferFinalReceipt;
+      if(!r||Object.keys(r).sort().join(',')!=='epoch,jobId,proof,requestId,sha256,size,targetDeviceId,targetPath'||!receiptFor(b,p,r,this.publicKey))return deny('TRANSFER_RECEIPT_INVALID');
+      // A previous persist may have failed AFTER writing the signed bytes but
+      // BEFORE the namespace flush. Re-establish the barrier on the SAME
+      // descriptor; a successful flush of a replaced name is not proof.
+      await this.flush(this.root);
+      const readback=Buffer.alloc(bytes.length);
+      for(let at=0;at<readback.length;){
+        const n=await fd.read(readback,at,readback.length-at,at);
+        if(!Number.isSafeInteger(n.bytesRead)||n.bytesRead<=0||n.bytesRead>readback.length-at)return deny('TRANSFER_RECEIPT_STORE_CHANGED');
+        at+=n.bytesRead;
+      }
+      const final=await fd.stat({bigint:true}),named=await fs.lstat(file,{bigint:true});
+      if(!readback.equals(bytes))return deny('TRANSFER_RECEIPT_STORE_CHANGED');
+      for(const s of [final,named])if(!s.isFile()||s.dev!==opened.dev||s.ino!==opened.ino||s.nlink!==1n||s.size!==opened.size||s.mtimeNs!==opened.mtimeNs||s.ctimeNs!==opened.ctimeNs)return deny('TRANSFER_RECEIPT_STORE_CHANGED');
+      return Object.freeze({...r});
     }finally{await fd.close();}
-    const r=JSON.parse(bytes.toString('utf8')) as LargeTransferFinalReceipt;
-    if(!r||Object.keys(r).sort().join(',')!=='epoch,jobId,proof,requestId,sha256,size,targetDeviceId,targetPath'||!receiptFor(b,p,r,this.publicKey))return deny('TRANSFER_RECEIPT_INVALID');
-    // A previous persist may have failed AFTER writing the signed bytes but
-    // BEFORE the namespace flush. Re-establish that barrier before returning
-    // any recoverable receipt; never turn a failed flush into durable proof.
-    await this.flush(this.root);
-    return Object.freeze({...r});
   }
 }
