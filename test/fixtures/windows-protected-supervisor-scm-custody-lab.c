@@ -418,6 +418,7 @@ static BOOL lab_node_receiver(NX_SCM_IDENTITY *identity,const wchar_t *parent,BO
   wchar_t node[PATH_CAP],script[PATH_CAP],data[PATH_CAP],path[PATH_CAP],command[PATH_CAP*3];
   FILE_ID_INFO id={0},parent_id={0};DWORD written=0,exit_code=~0U,budget=8192;char msg[128],reply[128];
   node_failure="NODE_RECEIVER_SETUP_DENIED";
+  lab_node_trace("ROLE",target?"TARGET":"SOURCE",6);
   if(swprintf_s(node,PATH_CAP,L"%ls\\node.exe",parent)<0||
      swprintf_s(script,PATH_CAP,L"%ls\\receiver.mjs",parent)<0||
      swprintf_s(data,PATH_CAP,L"%ls\\receiver-data",parent)<0||
@@ -461,7 +462,6 @@ static BOOL lab_node_receiver(NX_SCM_IDENTITY *identity,const wchar_t *parent,BO
   if(n<=0||!WriteFile(pipe_owner.input.write_end,msg,(DWORD)n,&written,NULL)||written!=(DWORD)n||
      ResumeThread(pi.hThread)!=1)goto done;
   node_failure=target?"NODE_TARGET_BORROWED_READ_DENIED":"NODE_SOURCE_BORROWED_READ_DENIED";
-  lab_node_trace("ROLE",target?"TARGET":"SOURCE",6);
   const char *common[]={"RECEIVER_LOADED",NULL,"NODE_CRT_ADOPTED","NODE_FSTAT_PASS","NODE_POSITIONAL_READ_PASS","NODE_PATH_CORRESPONDENCE_PASS"};
   for(DWORD k=0;k<sizeof(common)/sizeof(common[0]);k++){
     node_failure=common[k]?common[k]:"NODE_LOCAL_CRT_PROBE_DENIED";
@@ -505,9 +505,9 @@ done:
       WaitForSingleObject(pi.hProcess,INFINITE);
     }
     GetExitCodeProcess(pi.hProcess,&after);
-    char exit_text[128];int n=sprintf_s(exit_text,sizeof(exit_text),"before=%lu after=%lu result=%s",
+    char exit_text[128];int exit_len=sprintf_s(exit_text,sizeof(exit_text),"before=%lu after=%lu result=%s",
       (unsigned long)before,(unsigned long)after,ok?"PASS":node_failure);
-    if(n>0)lab_node_trace("CHILD_EXIT",exit_text,(DWORD)n);
+    if(exit_len>0)lab_node_trace("CHILD_EXIT",exit_text,(DWORD)exit_len);
   }
   lab_node_drain(pipe_owner.output.read_end,"STDOUT_TAIL",&budget);
   lab_node_drain(pipe_owner.errors.read_end,"STDERR_TAIL",&budget);
