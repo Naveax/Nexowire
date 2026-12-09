@@ -30,16 +30,17 @@ jobs:
           test "$(git hash-object test/ai07/transfer-operation-intent-review.test.cjs)" = 849b83262f2048bb12acb6ba35b05965a0b91f44
           test "$(git hash-object test/ai07/transfer-ambiguous-write-recovery.test.cjs)" = d53f225bf56e489d5e20da76b27044b2b662a5bf
           test "$(git hash-object src/security/transfer-operation-intent.ts)" = de933a2910cda0f66ec11a03a30a98700536b5ee
-          test "$(git hash-object src/agent/native-transfer-publisher.ts)" = 78356fc96902ada0587298ca13e3eae7f6d1c6b5
+          test "$(git hash-object src/mcp/durable-large-transfer.ts)" = f4a64f573d636a35ab525376310769f0753cdeee
+          test "$(git hash-object test/ai07/transfer-immutable-publication-receipt.test.cjs)" = fc54dacb9cab9f29956acacb0fdef7a802170f28
           test "$(git hash-object src/agent/native-transfer-io.ts)" = faaadab99afa205ccdff2791e0001fd1df7b0aa8
           test "$(git hash-object src/security/transfer-custody-evidence.ts)" = b5b635578652fe2ec76cb582974d1e87a1636f0e
           npm run typecheck
-      - name: New publication receipt snapshot regressions only
+      - name: New TARGET namespace and receipt barrier regressions only
         shell: bash
         run: |
           set -euo pipefail
-          node --import tsx --test test/ai07/transfer-immutable-publication-receipt.test.cjs | tee "$RUNNER_TEMP/nx07-receipt.tap"
-          grep -Fx '# tests 5' "$RUNNER_TEMP/nx07-receipt.tap"
-          grep -Fx '# pass 5' "$RUNNER_TEMP/nx07-receipt.tap"
-          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-receipt.tap"
-          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-receipt.tap"
+          node --import tsx --test test/ai07/transfer-target-namespace-lifetime.test.cjs | tee "$RUNNER_TEMP/nx07-namespace.tap"
+          grep -Fx '# tests 6' "$RUNNER_TEMP/nx07-namespace.tap"
+          grep -Fx '# pass 6' "$RUNNER_TEMP/nx07-namespace.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-namespace.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-namespace.tap"

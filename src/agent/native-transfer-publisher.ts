@@ -6,8 +6,9 @@ import type {LargeTransferBinding,LargeTransferLease,LargeTransferIntent,LargeTr
 
 // Only a protected native bootstrap may install this authority. It must
 // enforce current owner/device grant, exact epoch/offset/request CAS and
-// exclusive protection of the two canonical paths from other mutations for
-// the entire callback. Local locks, an ACK, or Hub checks cannot implement it.
+// exclusive protection of the canonical stage/target AND receipt namespace
+// through the original effect, awaited settlement and authenticated finish.
+// Local locks, an ACK, or Hub checks cannot implement it.
 export interface NativeTransferAdmission {
   admit(binding:Readonly<LargeTransferBinding>,lease:Readonly<LargeTransferLease>,intent:Readonly<LargeTransferIntent>,effect:()=>Promise<void>,contentBase64?:string):Promise<void>;
   resolveProtectedPaths(binding:Readonly<LargeTransferBinding>):Promise<{stage:string;target:string}>;
@@ -43,8 +44,13 @@ export class NativeTransferPublisher {
       await this.admission.admit(b,l,p,async()=>{
         if(!active||called)deny('NATIVE_TRANSFER_CALLBACK_INVALID');called=true;
         const paths=await this.admission.resolveProtectedPaths(b);
-        if(!active||!path.isAbsolute(paths.stage)||!path.isAbsolute(paths.target)||paths.stage!==path.resolve(b.stagePath)||paths.target!==path.resolve(b.targetPath)||path.dirname(paths.stage)!==path.dirname(paths.target)||paths.stage===paths.target)deny('NATIVE_TRANSFER_PATH_DENIED');
-        result=await effect(paths.stage,paths.target);done=true;
+        // The exact authorized names must be the names actually used. Never
+        // re-read mutable provider fields after validating them or run getters.
+        if(!active||!paths||typeof paths!=='object'||Array.isArray(paths))deny('NATIVE_TRANSFER_PATH_DENIED');
+        const s=Object.getOwnPropertyDescriptor(paths,'stage'),t=Object.getOwnPropertyDescriptor(paths,'target');
+        const stage:unknown=s&&Object.hasOwn(s,'value')?s.value:undefined,target:unknown=t&&Object.hasOwn(t,'value')?t.value:undefined;
+        if(typeof stage!=='string'||typeof target!=='string'||!path.isAbsolute(stage)||!path.isAbsolute(target)||stage!==path.resolve(b.stagePath)||target!==path.resolve(b.targetPath)||path.dirname(stage)!==path.dirname(target)||stage===target)deny('NATIVE_TRANSFER_PATH_DENIED');
+        result=await effect(stage as string,target as string);done=true;
       },contentBase64);
       if(!called||!done)deny('NATIVE_TRANSFER_EFFECT_UNCONFIRMED');
       return result;
