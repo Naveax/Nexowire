@@ -1,0 +1,48 @@
+name: AI02 final exact ingress typecheck only
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - '.github/workflows/ai02-final-exact-ingress-typecheck.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-final-exact-ingress-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  typecheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact new ingress and preserved existing owner pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD:src/agent/protected-transfer-receipt-store.ts)" = ce77d0cb6c82c4da47d551afe47a02bbc1cf7cc7
+          test "$(git rev-parse HEAD:src/agent/native-transfer-wire.ts)" = b8501deb7ea4424fc8aa28b9c75adb78faac9995
+          test "$(git rev-parse HEAD:src/agent/native-transfer-publisher.ts)" = aa18070b05665bf6bdf92287310b581e57583f83
+          test "$(git rev-parse HEAD:src/agent/windows-protected-transfer-publisher.ts)" = 993c27f21da46cdf5949657b33c79b85b7d55961
+          test "$(git rev-parse HEAD:src/agent/protected-transfer-startup.ts)" = a1c611e87ef2642722dc5c8367bae1ddeaf462d3
+          test "$(git rev-parse HEAD:src/security/protected-transfer-authority.ts)" = 27fd416e802ccef33011598f51c6736870fb89e8
+          test "$(git rev-parse HEAD:src/security/postgres-protected-transfer-authority.ts)" = 4689119fd07a609fde8095f384c9e16d7539d00d
+          test "$(git rev-parse HEAD:src/security/protected-transfer-services-startup.ts)" = 52bf8018868581740792c1921d97ec65a4dd3b9b
+          test "$(git rev-parse HEAD:src/security/protected-helper-services-startup.ts)" = b16c33a6e0152fc13800dd30c86671656b9b7989
+          test "$(git rev-parse HEAD:src/security/recovery-provider-runtime-admission.ts)" = f9ae948336ba49916e166f3c44ebf9a943538b23
+          test "$(git rev-parse HEAD:src/mcp/durable-large-transfer.ts)" = f4a64f573d636a35ab525376310769f0753cdeee
+          test "$(git rev-parse HEAD:src/agent/native-transfer-io.ts)" = faaadab99afa205ccdff2791e0001fd1df7b0aa8
+          test "$(git rev-parse HEAD:src/agent/native-agent.ts)" = 38abcec5b2c02a2c1cf62fe0ca95bb691397b2bd
+          test "$(git rev-parse HEAD:docs/coord/NX_AI02_ACCEPTED_RECEIVER_JOINT_SOURCE_INVENTORY_20261209.md)" = 62eda15de85eaf0ec2a5c5383c7f959ee86abfb5
+          echo NX02_FINAL_EXACT_INGRESS_PINS_PASS
+      - run: npm ci --ignore-scripts
+      - name: Typecheck only (historical and donor tests not repeated)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run typecheck
+          echo NX02_FINAL_EXACT_INGRESS_TYPECHECK_PASS
