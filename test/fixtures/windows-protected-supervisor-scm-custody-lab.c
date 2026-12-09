@@ -371,6 +371,95 @@ done:
   if(attrs)DeleteProcThreadAttributeList(list);if(list)HeapFree(GetProcessHeap(),0,list);
   return ok;
 }
+/* LAB ONLY: actual Node receiver, existing private channel and native
+ * readback custody. No production signed process/session or effect grant. */
+static const char *node_failure="NODE_RECEIVER_SETUP_DENIED";
+static BOOL lab_node_receiver(NX_SCM_IDENTITY *identity,const wchar_t *parent,BOOL target){
+  NX_TRANSFER_SOURCE_READBACK source={0};NX_TRANSFER_TARGET_STAGE_READBACK stage={0};
+  NX_TRANSFER_PROCESS_READBACK *read=target?&stage.read:&source.read;
+  NX_WORKER_LAUNCH pipe_owner={0};HANDLE job=NULL,remote=NULL;
+  PROCESS_INFORMATION pi={0};STARTUPINFOEXW si={0};SIZE_T bytes=0;BOOL attrs=FALSE,ok=FALSE;
+  LPPROC_THREAD_ATTRIBUTE_LIST list=NULL;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
+  wchar_t node[PATH_CAP],script[PATH_CAP],data[PATH_CAP],path[PATH_CAP],command[PATH_CAP*3];
+  FILE_ID_INFO id={0},parent_id={0};DWORD written=0,exit_code=~0U;char msg[128],reply[128];
+  node_failure="NODE_RECEIVER_SETUP_DENIED";
+  if(swprintf_s(node,PATH_CAP,L"%ls\\node.exe",parent)<0||
+     swprintf_s(script,PATH_CAP,L"%ls\\receiver.mjs",parent)<0||
+     swprintf_s(data,PATH_CAP,L"%ls\\receiver-data",parent)<0||
+     swprintf_s(path,PATH_CAP,L"%ls\\%ls",data,target?L"stage.part":L"source.bin")<0||
+     swprintf_s(command,sizeof(command)/sizeof(command[0]),L"\"%ls\" --experimental-strip-types \"%ls\" %ls",
+       node,script,target?L"target":L"source")<0)goto done;
+  HANDLE file=CreateFileW(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+  if(file==INVALID_HANDLE_VALUE)goto done;
+  BOOL got=GetFileInformationByHandleEx(file,FileIdInfo,&id,sizeof(id));CloseHandle(file);if(!got)goto done;
+  if(target){
+    file=CreateFileW(data,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,NULL);
+    if(file==INVALID_HANDLE_VALUE)goto done;
+    got=GetFileInformationByHandleEx(file,FileIdInfo,&parent_id,sizeof(parent_id));CloseHandle(file);
+    if(!got||!nx_transfer_target_stage_pin_parent(&stage,path,&parent_id))goto done;
+  }
+  if(!nx_v6_open_channel(&pipe_owner.input)||!nx_v6_open_channel(&pipe_owner.output)||!nx_v6_open_channel(&pipe_owner.errors))goto done;
+  HANDLE inherit[3]={pipe_owner.input.read_end,pipe_owner.output.write_end,pipe_owner.errors.write_end};
+  for(DWORD n=0;n<3;n++)if(!SetHandleInformation(inherit[n],HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT))goto done;
+  job=CreateJobObjectW(NULL,NULL);if(!job)goto done;
+  limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))goto done;
+  InitializeProcThreadAttributeList(NULL,2,0,&bytes);if(!bytes)goto done;
+  list=HeapAlloc(GetProcessHeap(),0,bytes);if(!list||!InitializeProcThreadAttributeList(list,2,0,&bytes))goto done;attrs=TRUE;
+  if(!UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherit,sizeof(inherit),NULL,NULL)||
+     !UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&job,sizeof(job),NULL,NULL))goto done;
+  si.StartupInfo.cb=sizeof(si);si.StartupInfo.dwFlags=STARTF_USESTDHANDLES;si.lpAttributeList=list;
+  si.StartupInfo.hStdInput=inherit[0];si.StartupInfo.hStdOutput=inherit[1];si.StartupInfo.hStdError=inherit[2];
+  if(!CreateProcessW(node,command,NULL,NULL,TRUE,CREATE_SUSPENDED|CREATE_NO_WINDOW|EXTENDED_STARTUPINFO_PRESENT,
+     NULL,parent,&si.StartupInfo,&pi))goto done;
+  pipe_owner.process=pi.hProcess;
+  CloseHandle(pipe_owner.input.read_end);pipe_owner.input.read_end=NULL;
+  CloseHandle(pipe_owner.output.write_end);pipe_owner.output.write_end=NULL;
+  CloseHandle(pipe_owner.errors.write_end);pipe_owner.errors.write_end=NULL;
+  node_failure="NODE_RECEIVER_NATIVE_ATTACH_DENIED";
+  ULONGLONG until=GetTickCount64()+5000;
+  if(!nx_transfer_process_readback_open(read,identity,&pi.hProcess,&job,node,path,&id,
+      target?0:6,NX_TRANSFER_DEFAULT_BYTES,until,&remote)||
+     (target&&!nx_transfer_target_stage_parent_live(&stage)))goto done;
+  node_failure="NODE_RECEIVER_DELIVERY_DENIED";
+  int n=sprintf_s(msg,sizeof(msg),"%llu\n",(unsigned long long)(ULONG_PTR)remote);
+  if(n<=0||!WriteFile(pipe_owner.input.write_end,msg,(DWORD)n,&written,NULL)||written!=(DWORD)n||
+     ResumeThread(pi.hThread)!=1)goto done;
+  node_failure=target?"NODE_TARGET_BORROWED_READ_DENIED":"NODE_SOURCE_BORROWED_READ_DENIED";
+  if(!nx_worker_read_frame(&pipe_owner,reply,sizeof(reply),FALSE)||
+     !nx_worker_line_equal(reply,target?"TARGET_READBACK_ONLY":"SOURCE_READBACK_ONLY"))goto done;
+  node_failure="NODE_RECEIVER_DUPLICATE_BACK_DENIED";
+  if(!nx_transfer_process_readback_live(read)||(target&&!nx_transfer_target_stage_parent_live(&stage))||
+     !lab_write_denied(path)||GetTickCount64()>=until)goto done;
+  /* Receiver awaits host acknowledgement with its own CRT descriptor open.
+   * Local readback completion only; never call this signed finish. */
+  if(!WriteFile(pipe_owner.input.write_end,"CLOSE\n",6,&written,NULL)||written!=6)goto done;
+  CloseHandle(pipe_owner.input.write_end);pipe_owner.input.write_end=NULL;
+  node_failure="NODE_RECEIVER_EXIT_DENIED";
+  if(WaitForSingleObject(pi.hProcess,2000)!=WAIT_OBJECT_0||!GetExitCodeProcess(pi.hProcess,&exit_code)||exit_code)goto done;
+  ok=TRUE;
+done:
+  if(pi.hProcess&&WaitForSingleObject(pi.hProcess,0)!=WAIT_OBJECT_0){
+    TerminateProcess(pi.hProcess,1);WaitForSingleObject(pi.hProcess,2000);
+  }
+  if(!ok&&pipe_owner.errors.read_end){
+    char stderr_text[512]={0};DWORD available=0,nread=0;
+    if(PeekNamedPipe(pipe_owner.errors.read_end,NULL,0,NULL,&available,NULL)&&available){
+      DWORD limit=available<(DWORD)sizeof(stderr_text)-1?available:(DWORD)sizeof(stderr_text)-1;
+      if(ReadFile(pipe_owner.errors.read_end,stderr_text,limit,&nread,NULL)){
+        stderr_text[nread]=0;
+        sprintf_s(transfer_detail,sizeof(transfer_detail),"%s child=%.*s",node_failure,160,stderr_text);
+        node_failure=transfer_detail;
+      }
+    }
+  }
+  if(target)nx_transfer_target_stage_readback_close(&stage);else nx_transfer_process_readback_close(&source.read);
+  if(pi.hProcess)CloseHandle(pi.hProcess);if(pi.hThread)CloseHandle(pi.hThread);
+  if(job)CloseHandle(job);
+  nx_v6_close_channel(&pipe_owner.input);nx_v6_close_channel(&pipe_owner.output);nx_v6_close_channel(&pipe_owner.errors);
+  if(attrs)DeleteProcThreadAttributeList(list);if(list)HeapFree(GetProcessHeap(),0,list);
+  return ok;
+}
 static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   (void)argc;(void)argv;
   deadline=GetTickCount64()+60000;
@@ -400,6 +489,13 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   if(swprintf_s(process_marker,PATH_CAP,L"%ls\\process-view-only",parent)<0)goto done;
   wchar_t transfer_marker[PATH_CAP];
   if(swprintf_s(transfer_marker,PATH_CAP,L"%ls\\transfer-process-only",parent)<0)goto done;
+  wchar_t node_marker[PATH_CAP];
+  if(swprintf_s(node_marker,PATH_CAP,L"%ls\\receiver-node-only",parent)<0)goto done;
+  if(GetFileAttributesW(node_marker)!=INVALID_FILE_ATTRIBUTES){
+    if(!lab_node_receiver(&identity,parent,FALSE)||!lab_node_receiver(&identity,parent,TRUE)){out=node_failure;goto done;}
+    out="NX_SCM_CUSTODY actual_node_receiver_borrowed_source_and_target_readback PASS";
+    goto done;
+  }
   if(GetFileAttributesW(transfer_marker)!=INVALID_FILE_ATTRIBUTES){
     out="TRANSFER_PROCESS_READBACK_DENIED";
     if(!lab_transfer_process(&identity,parent)){out=transfer_failure;goto done;}

@@ -84,6 +84,17 @@ def main():
         process_view=observer and sys.argv[2]=='process-view-only'
         transfer_view=observer and sys.argv[2]=='transfer-process-only'
         lifetime_view=observer and sys.argv[2]=='observer-lifetime-only'
+        node_view=len(sys.argv)==3 and sys.argv[2]=='receiver-node-only'
+        if node_view:
+            assets=Path(os.environ['NX_LAB_NODE_ASSETS'])
+            shutil.copyfile(shutil.which('node'),root/'node.exe')
+            for name in ('receiver.mjs','native-transfer-io.mts','receiver.node'):
+                shutil.copyfile(assets/name,root/name)
+            data=root/'receiver-data';data.mkdir(mode=0o777)
+            (data/'source.bin').write_bytes(b'abcdef');(data/'stage.part').touch()
+            (root/'receiver-node-only').touch()
+            acl(data,True)
+            for f in [*data.iterdir(),root/'node.exe',root/'receiver.mjs',root/'native-transfer-io.mts',root/'receiver.node',root/'receiver-node-only']:acl(f)
         if observer:
             (root/(sys.argv[2])).write_bytes(b'local fixture only')
             for n in range(16):(root/f'obs{n:02}.bin').write_bytes(f'observer-fixture-{n}'.encode('ascii'))
@@ -157,6 +168,7 @@ def main():
             if process_view:expected='NX_SCM_CUSTODY remote_process_object_ledger_and_exit_denial PASS'
             if transfer_view:expected='NX_SCM_CUSTODY transfer_4gib_source_empty_stage_remote_identity_original_owner_denial PASS'
             if lifetime_view:expected='NX_SCM_CUSTODY observer_wrong_slot_early_close_explicit_finish_premature_finish_exit_5of5 PASS'
+            if node_view:expected='NX_SCM_CUSTODY actual_node_receiver_borrowed_source_and_target_readback PASS'
             assert out==expected
         finally:
             if created:
