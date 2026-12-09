@@ -519,6 +519,104 @@ done:
   if(attrs)DeleteProcThreadAttributeList(list);if(list)HeapFree(GetProcessHeap(),0,list);
   return ok;
 }
+/* New delta only: independently held receipt directory and persisted
+ * receipt object, and close after local finish while receiver still lives.
+ * No signed runtime, mutation admission or settlement assertion. */
+static const char *receipt_failure="RECEIPT_CUSTODY_SETUP_DENIED";
+static BOOL lab_receipt_custody(NX_SCM_IDENTITY *identity,const wchar_t *parent){
+  NX_TRANSFER_TARGET_STAGE_READBACK t={0};
+  NX_TRANSFER_RECEIPT_READBACK r={0},alias={0},wrong={0},late={0};
+  HANDLE job=NULL,remote=NULL;PROCESS_INFORMATION pi={0};STARTUPINFOEXW si={0};
+  SIZE_T bytes=0;BOOL attrs=FALSE,ok=FALSE;LPPROC_THREAD_ATTRIBUTE_LIST list=NULL;
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
+  wchar_t stage[PATH_CAP],dir[PATH_CAP],receipt_dir[PATH_CAP],receipt[PATH_CAP],same[PATH_CAP],late_path[PATH_CAP];
+  FILE_ID_INFO stage_id={0},parent_id={0},receipt_id={0},receipt_parent={0};
+  if(swprintf_s(dir,PATH_CAP,L"%ls\\new-stage",parent)<0||
+     swprintf_s(receipt_dir,PATH_CAP,L"%ls\\new-receipts",parent)<0||
+     swprintf_s(stage,PATH_CAP,L"%ls\\stage.part",dir)<0||
+     swprintf_s(receipt,PATH_CAP,L"%ls\\original.json",receipt_dir)<0||
+     swprintf_s(same,PATH_CAP,L"%ls\\alias.json",dir)<0||
+     swprintf_s(late_path,PATH_CAP,L"%ls\\late.json",receipt_dir)<0)goto done;
+  HANDLE file=CreateFileW(stage,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
+  if(file==INVALID_HANDLE_VALUE)goto done;
+  BOOL got=GetFileInformationByHandleEx(file,FileIdInfo,&stage_id,sizeof(stage_id));CloseHandle(file);if(!got)goto done;
+  file=CreateFileW(dir,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,NULL);
+  if(file==INVALID_HANDLE_VALUE)goto done;
+  got=GetFileInformationByHandleEx(file,FileIdInfo,&parent_id,sizeof(parent_id));CloseHandle(file);if(!got)goto done;
+  file=CreateFileW(receipt_dir,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,NULL);
+  if(file==INVALID_HANDLE_VALUE)goto done;
+  got=GetFileInformationByHandleEx(file,FileIdInfo,&receipt_parent,sizeof(receipt_parent));CloseHandle(file);if(!got)goto done;
+  if(!nx_transfer_target_stage_pin_parent(&t,stage,&parent_id))goto done;
+  job=CreateJobObjectW(NULL,NULL);if(!job)goto done;
+  limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))goto done;
+  InitializeProcThreadAttributeList(NULL,1,0,&bytes);if(!bytes)goto done;
+  list=HeapAlloc(GetProcessHeap(),0,bytes);if(!list||!InitializeProcThreadAttributeList(list,1,0,&bytes))goto done;attrs=TRUE;
+  if(!UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&job,sizeof(job),NULL,NULL))goto done;
+  si.StartupInfo.cb=sizeof(si);si.lpAttributeList=list;
+  if(!CreateProcessW(identity->image,NULL,NULL,NULL,FALSE,CREATE_SUSPENDED|CREATE_NO_WINDOW|
+     EXTENDED_STARTUPINFO_PRESENT,NULL,NULL,&si.StartupInfo,&pi))goto done;
+  ULONGLONG until=GetTickCount64()+5000;
+  if(!nx_transfer_process_readback_open(&t.read,identity,&pi.hProcess,&job,identity->image,stage,&stage_id,
+    0,NX_TRANSFER_DEFAULT_BYTES,until,&remote))goto done;
+  receipt_failure="RECEIPT_NAMESPACE_ALIAS_OR_WRONG_ID_ACCEPTED";
+  if(nx_transfer_receipt_directory_open(&alias,&t,same,&parent_id)||
+     nx_transfer_receipt_directory_open(&wrong,&t,receipt,&stage_id))goto done;
+  receipt_failure="RECEIPT_NAMESPACE_OR_ABSENT_READBACK_DENIED";
+  if(!nx_transfer_receipt_directory_open(&r,&t,receipt,&receipt_parent)||
+     !nx_transfer_receipt_absent_readback(&r)||
+     !nx_transfer_receipt_directory_open(&late,&t,late_path,&receipt_parent)||
+     !nx_transfer_receipt_absent_readback(&late))goto done;
+  /* Trusted LAB writer can still create a name. Absence is only readback.
+   * The late observation must poison; removing the name cannot heal it. */
+  receipt_failure="RECEIPT_LATE_NAME_NOT_STICKY";
+  if(!lab_write(late_path,"late")||nx_transfer_receipt_absent_readback(&late)||!late.failed||
+     !DeleteFileW(late_path)||nx_transfer_receipt_absent_readback(&late))goto done;
+  receipt_failure="RECEIPT_OBJECT_HOLD_DENIED";
+  /* Fixture-only explicit protected DACL, matching existing native policy.
+   * Inherited-only receipt DACL would not prove the production verifier. */
+  PSECURITY_DESCRIPTOR receipt_sd=NULL;
+  if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;FA;;;SY)(A;;FA;;;BA)",
+    SDDL_REVISION_1,&receipt_sd,NULL))goto done;
+  SECURITY_ATTRIBUTES sa={sizeof(sa),receipt_sd,FALSE};DWORD written=0;
+  file=CreateFileW(receipt,GENERIC_WRITE,0,&sa,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
+  LocalFree(receipt_sd);
+  if(file==INVALID_HANDLE_VALUE)goto done;
+  BOOL wrote=WriteFile(file,"receipt",7,&written,NULL)&&written==7&&FlushFileBuffers(file);
+  CloseHandle(file);if(!wrote)goto done;
+  file=CreateFileW(receipt,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
+  if(file==INVALID_HANDLE_VALUE)goto done;
+  got=GetFileInformationByHandleEx(file,FileIdInfo,&receipt_id,sizeof(receipt_id));CloseHandle(file);if(!got)goto done;
+  if(!nx_transfer_receipt_object_open(&r,&receipt_id,7)||!nx_transfer_receipt_object_live(&r)||
+     !lab_write_denied(receipt)||!lab_write_denied(stage))goto done;
+  receipt_failure="RECEIPT_EARLY_RELEASE_ACCEPTED";
+  if(nx_transfer_receipt_readback_close(&r)||!r.receipt.file.file||!r.directory.file||
+     !nx_transfer_process_readback_live(&t.read))goto done;
+  /* Deliberate local-only readback finish after actual recheck; not a
+   * forged signed runtime finish or provider settlement. */
+  if(!nx_transfer_target_stage_parent_live(&t)||!nx_transfer_process_readback_live(&t.read))goto done;
+  t.read.finished=TRUE;
+  if(nx_transfer_target_stage_readback_close(&t)||!t.read.identity.guard||!t.parent_acl||
+     !lab_write_denied(stage)||!nx_transfer_receipt_object_live(&r))goto done;
+  if(nx_transfer_target_stage_readback_close(&t)||!t.read.identity.remote)goto done;
+  receipt_failure="RECEIPT_RECEIVER_EXIT_OR_INDEPENDENT_HOLD_DENIED";
+  if(!TerminateProcess(pi.hProcess,1)||WaitForSingleObject(pi.hProcess,2000)!=WAIT_OBJECT_0||
+     !nx_transfer_target_stage_readback_close(&t)||t.parent_acl||t.read.identity.remote||
+     !nx_transfer_receipt_object_live(&r)||!lab_write_denied(receipt))goto done;
+  if(!nx_transfer_receipt_readback_close(&r)||r.receipt.file.file||r.directory.file)goto done;
+  ok=TRUE;
+done:
+  if(pi.hProcess&&WaitForSingleObject(pi.hProcess,0)!=WAIT_OBJECT_0){
+    if(job)TerminateJobObject(job,1);
+    TerminateProcess(pi.hProcess,1);WaitForSingleObject(pi.hProcess,INFINITE);
+  }
+  nx_transfer_receipt_readback_close(&r);nx_transfer_receipt_readback_close(&alias);
+  nx_transfer_receipt_readback_close(&wrong);nx_transfer_receipt_readback_close(&late);
+  nx_transfer_target_stage_readback_close(&t);
+  if(pi.hProcess)CloseHandle(pi.hProcess);if(pi.hThread)CloseHandle(pi.hThread);
+  if(job)CloseHandle(job);if(attrs)DeleteProcThreadAttributeList(list);if(list)HeapFree(GetProcessHeap(),0,list);
+  return ok;
+}
 static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   (void)argc;(void)argv;
   deadline=GetTickCount64()+60000;
@@ -548,6 +646,13 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   if(swprintf_s(process_marker,PATH_CAP,L"%ls\\process-view-only",parent)<0)goto done;
   wchar_t transfer_marker[PATH_CAP];
   if(swprintf_s(transfer_marker,PATH_CAP,L"%ls\\transfer-process-only",parent)<0)goto done;
+  wchar_t receipt_marker[PATH_CAP];
+  if(swprintf_s(receipt_marker,PATH_CAP,L"%ls\\receipt-custody-only",parent)<0)goto done;
+  if(GetFileAttributesW(receipt_marker)!=INVALID_FILE_ATTRIBUTES){
+    if(!lab_receipt_custody(&identity,parent)){out=receipt_failure;goto done;}
+    out="NX_SCM_CUSTODY distinct_receipt_namespace_late_name_and_deferred_finished_cleanup PASS";
+    goto done;
+  }
   wchar_t node_marker[PATH_CAP];
   if(swprintf_s(node_marker,PATH_CAP,L"%ls\\receiver-node-only",parent)<0)goto done;
   if(GetFileAttributesW(node_marker)!=INVALID_FILE_ATTRIBUTES){

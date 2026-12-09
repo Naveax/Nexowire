@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scope: [receiver-node-only] # accepted Transfer/observer scopes are not repeated
+        scope: [receipt-custody-only] # prior ACL, observer and Node scopes not repeated
     name: Windows ${{ matrix.scope }}
     runs-on: windows-2022
     timeout-minutes: 10
@@ -39,14 +39,6 @@ jobs:
           ref: 7e0f5a4fe21f40738155cf0ad29f9a30c1ae8c35
           persist-credentials: false
           path: ai05
-      - uses: actions/checkout@v4
-        with:
-          ref: c073924da945ad49ac24b343d0fa4059821f6a0a
-          persist-credentials: false
-          path: ai07
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22.16.0'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -75,25 +67,6 @@ jobs:
             [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
             & cmd.exe /d /c $batch
             if($LASTEXITCODE -ne 0){throw 'SCM_BUILD_FAILED'}
-            $assets=Join-Path $work 'receiver'
-            New-Item -ItemType Directory -Path $assets|Out-Null
-            Copy-Item (Join-Path $repo 'test/fixtures/ai01-node-receiver/*') $assets
-            $ai07=(Resolve-Path ai07).Path
-            if((git -C $ai07 rev-parse 'HEAD:src/agent/native-transfer-io.ts').Trim() -cne 'faaadab99afa205ccdff2791e0001fd1df7b0aa8'){throw 'AI07_IO_BLOB_MISMATCH'}
-            Copy-Item (Join-Path $ai07 'src/agent/native-transfer-io.ts') (Join-Path $assets 'native-transfer-io.mts')
-            $gyp=Join-Path (Split-Path (Get-Command node.exe).Source) 'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js'
-            & node $gyp rebuild --directory $assets
-            if($LASTEXITCODE -ne 0){throw 'LAB_NODE_ADDON_BUILD_FAILED'}
-            Copy-Item (Join-Path $assets 'build/Release/receiver.node') (Join-Path $assets 'receiver.node')
-            $env:NX_LAB_NODE_ASSETS=$assets
             & python -u (Join-Path $repo 'test/ai01/protected-supervisor-scm-custody.py') $exe '${{ matrix.scope }}'
             if($LASTEXITCODE -ne 0){throw 'SCM_CUSTODY_FAILED'}
-            if('${{ matrix.scope }}' -eq 'transfer-process-only'){
-            & (Join-Path $repo 'scripts/build-windows-protected-supervisor.ps1') -OutputDirectory (Join-Path $work 'stage') -InstallerSourceRoot $ai05 -ClockSourceRoot $ai02
-            if($LASTEXITCODE -ne 0){throw 'STAGING_FAILED'}
-            $m=Get-Content -Raw (Join-Path $work 'stage/supervisor-staging-manifest.json')|ConvertFrom-Json
-            if($m.runtimeAuthorized -or $m.effectAuthorized -or $m.productionReady -or @($m.files).Count -ne 4){throw 'STAGE_GATE'}
-            if(@($m.files.name) -cnotcontains 'windows-protected-supervisor-service-custody.h'){throw 'MISSING_SCM_SOURCE'}
-            Write-Host 'NX_SCM_CUSTODY exact_unsigned_staging_package_4_files_no_authority PASS'
-            }
           }finally{Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop}

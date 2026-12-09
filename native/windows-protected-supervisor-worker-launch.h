@@ -657,19 +657,20 @@ static BOOL nx_transfer_process_readback_live(NX_TRANSFER_PROCESS_READBACK *v){
   if(back)CloseHandle(back);
   return ok&&nx_transfer_original_process_live(v)&&GetTickCount64()<v->until?TRUE:nx_transfer_process_readback_fail(v);
 }
-static void nx_transfer_process_readback_close(NX_TRANSFER_PROCESS_READBACK *v){
-  if(!v)return;
-  if(!v->finished){
-    v->failed=TRUE;
-    if(v->identity.remote&&v->identity.process&&WaitForSingleObject(v->identity.process,0)!=WAIT_OBJECT_0)return;
-  }
+/* A local finish is not receiver closure or durable settlement. Keep the
+ * original file/ancestor/process/job exclusion even after explicit finish.
+ * Caller must retain the containing owner and handle FALSE as deferred. */
+static BOOL nx_transfer_process_readback_close(NX_TRANSFER_PROCESS_READBACK *v){
+  if(!v)return FALSE;
+  if(!v->finished)v->failed=TRUE;
+  if(v->identity.remote&&(!v->identity.process||WaitForSingleObject(v->identity.process,0)!=WAIT_OBJECT_0))return FALSE;
   if(v->identity.guard)CloseHandle(v->identity.guard);
   if(v->identity.process)CloseHandle(v->identity.process);
   if(v->identity.job)CloseHandle(v->identity.job);
   v->identity.guard=NULL;v->identity.process=NULL;v->identity.job=NULL;v->identity.remote=NULL;
   /* Remote slot belongs to receiver. Host must retain original Job and
    * ensure receiver cleanup before releasing exclusion on ambiguous exit. */
-  nx_v6_close_file(&v->object.file);v->attached=FALSE;
+  nx_v6_close_file(&v->object.file);v->attached=FALSE;return TRUE;
 }
 static BOOL nx_transfer_process_readback_open(NX_TRANSFER_PROCESS_READBACK *v,NX_SCM_IDENTITY *service,
     HANDLE *process,HANDLE *job,const wchar_t *image,const wchar_t *path,const FILE_ID_INFO *expected,
@@ -781,12 +782,10 @@ static BOOL nx_transfer_target_stage_pin_parent(NX_TRANSFER_TARGET_STAGE_READBAC
 fail:
   CloseHandle(dir);return FALSE;
 }
-static void nx_transfer_target_stage_readback_close(NX_TRANSFER_TARGET_STAGE_READBACK *t){
-  if(!t)return;
-  nx_transfer_process_readback_close(&t->read);
-  if(!t->read.attached&&!t->read.identity.remote&&t->parent_acl){
-    CloseHandle(t->parent_acl);t->parent_acl=NULL;
-  }
+static BOOL nx_transfer_target_stage_readback_close(NX_TRANSFER_TARGET_STAGE_READBACK *t){
+  if(!t||!nx_transfer_process_readback_close(&t->read))return FALSE;
+  if(t->parent_acl){CloseHandle(t->parent_acl);t->parent_acl=NULL;}
+  return TRUE;
 }
 static BOOL nx_transfer_target_stage_readback_open(NX_TRANSFER_TARGET_STAGE_READBACK *t,NX_SCM_RUNTIME_OWNER *o,
     HANDLE *process,HANDLE *job,const wchar_t *stage,const FILE_ID_INFO *id,const FILE_ID_INFO *parent,
@@ -815,6 +814,120 @@ static BOOL nx_transfer_target_stage_readback_finish(NX_TRANSFER_TARGET_STAGE_RE
      !nx_transfer_node_runtime_live(&t->read)||GetTickCount64()>=t->read.until)
     return t?nx_transfer_process_readback_fail(&t->read):FALSE;
   t->read.finished=TRUE;return TRUE;
+}
+/* Separate TARGET receipt namespace/receipt readback. The authenticated
+ * original operation owner supplies the independently enrolled directory
+ * and exact original request receipt path, then the independently observed
+ * persisted receipt identity. This is READBACK ONLY, not name reservation,
+ * publication, signature verification or a settlement/cleanup grant.
+ * Keep this context independently of receiver exit until the original
+ * continuation and applicable reconciliation policy permit local release. */
+#define NX_TRANSFER_RECEIPT_MAX 16384ULL
+typedef struct NX_TRANSFER_RECEIPT_READBACK {
+  NX_TRANSFER_TARGET_STAGE_READBACK *target;
+  NX_HELD_FILE directory;
+  NX_TRANSFER_READ_OBJECT receipt;
+  wchar_t path[PATH_CAP],parent[PATH_CAP];
+  FILE_ID_INFO parent_id,target_parent_id;
+  BOOL attached,receipt_held,failed;
+} NX_TRANSFER_RECEIPT_READBACK;
+static BOOL nx_transfer_receipt_readback_fail(NX_TRANSFER_RECEIPT_READBACK *r){
+  if(r)r->failed=TRUE;return FALSE;
+}
+static BOOL nx_transfer_receipt_directory_live(NX_TRANSFER_RECEIPT_READBACK *r){
+  wchar_t actual[PATH_CAP+4];FILE_ID_INFO id={0};FILE_ATTRIBUTE_TAG_INFO tag={0};
+  if(!r||!r->attached||r->failed||!r->target||!r->directory.file||
+     !r->directory.ancestor_count||!nx_noninheritable(r->directory.file)||
+     !GetFileInformationByHandleEx(r->directory.file,FileAttributeTagInfo,&tag,sizeof(tag))||
+     !(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||
+     !GetFileInformationByHandleEx(r->directory.file,FileIdInfo,&id,sizeof(id))||
+     !nx_r6_archive_same_id(&id,&r->parent_id)||nx_r6_archive_same_id(&id,&r->target_parent_id)||
+     !nx_r6_archive_same_id(&r->target->parent,&r->target_parent_id)||
+     !nx_scm_held_path(r->directory.file,actual,(DWORD)(sizeof(actual)/sizeof(actual[0])))||
+     _wcsicmp(actual+4,r->parent)||!nx_supervisor_protected_file_acl(r->directory.file))
+    return nx_transfer_receipt_readback_fail(r);
+  for(DWORD n=0;n<r->directory.ancestor_count;n++)
+    if(!nx_noninheritable(r->directory.ancestors[n])||!nx_no_reparse(r->directory.ancestors[n]))
+      return nx_transfer_receipt_readback_fail(r);
+  return TRUE;
+}
+/* Case-insensitive component containment, not a pathname prefix alias. */
+static BOOL nx_transfer_namespace_contains(const wchar_t *a,const wchar_t *b){
+  size_t n=wcslen(a);return !_wcsnicmp(a,b,n)&&(b[n]==0||b[n]==L'\\');
+}
+static BOOL nx_transfer_receipt_readback_close(NX_TRANSFER_RECEIPT_READBACK *r){
+  if(!r)return FALSE;
+  /* Never allow receiver-local cleanup to drop these independent guards.
+   * The host may invoke this only after the original continuation is
+   * resolved or its existing recovery authority allows local release. */
+  if(r->target&&r->target->read.identity.remote&&
+     (!r->target->read.identity.process||WaitForSingleObject(r->target->read.identity.process,0)!=WAIT_OBJECT_0))
+    return FALSE;
+  nx_v6_close_file(&r->receipt.file);nx_v6_close_file(&r->directory);
+  r->target=NULL;r->attached=FALSE;r->receipt_held=FALSE;r->failed=TRUE;return TRUE;
+}
+static BOOL nx_transfer_receipt_directory_open(NX_TRANSFER_RECEIPT_READBACK *r,
+    NX_TRANSFER_TARGET_STAGE_READBACK *t,const wchar_t *path,const FILE_ID_INFO *expected){
+  wchar_t target_parent[PATH_CAP],copy[PATH_CAP];NX_SCM_DIRECTORY pinned={0};
+  NX_SCM_INVENTORY one={0};one.dirs=&pinned;
+  if(!r||r->attached||r->failed||r->directory.file||r->directory.ancestor_count||!t||!expected||
+     !nx_transfer_process_readback_live(&t->read)||!nx_transfer_target_stage_parent_live(t)||
+     !nx_canonical_path(path)||wcscpy_s(r->path,PATH_CAP,path)||wcscpy_s(r->parent,PATH_CAP,path)||
+     wcscpy_s(target_parent,PATH_CAP,t->read.object.path))return nx_transfer_receipt_readback_fail(r);
+  wchar_t *slash=wcsrchr(r->parent,L'\\'),*target_slash=wcsrchr(target_parent,L'\\');
+  if(!slash||slash==r->parent+2||!target_slash||target_slash==target_parent+2)goto fail;
+  *slash=0;*target_slash=0;
+  if(nx_transfer_namespace_contains(r->parent,target_parent)||nx_transfer_namespace_contains(target_parent,r->parent)||
+     nx_r6_archive_same_id(expected,&t->parent)||!plain_path(r->parent)||wcscpy_s(copy,PATH_CAP,r->parent))goto fail;
+  wchar_t saved=copy[3];copy[3]=0;
+  if(!nx_hold_ancestor(&r->directory,copy))goto fail;
+  copy[3]=saved;
+  for(wchar_t *c=copy+3;*c;++c)if(*c==L'\\'){
+    *c=0;if(!nx_hold_ancestor(&r->directory,copy))goto fail;*c=L'\\';
+  }
+  if(!nx_scm_inventory_dir(&one,r->parent))goto fail;
+  r->directory.file=pinned.handle;
+  if(!nx_r6_archive_same_id(&pinned.id,expected))goto fail;
+  r->parent_id=*expected;r->target_parent_id=t->parent;r->target=t;r->attached=TRUE;
+  if(nx_transfer_receipt_directory_live(r)&&nx_transfer_target_stage_parent_live(t)&&
+     nx_transfer_process_readback_live(&t->read))return TRUE;
+fail:
+  /* No remote receipt delivery has occurred. Only our local, incomplete
+   * receipt directory attachment is released; original stage is untouched. */
+  nx_v6_close_file(&r->directory);r->target=NULL;r->attached=FALSE;return nx_transfer_receipt_readback_fail(r);
+}
+/* Point-in-time absent-name observation only. A trusted equal-privilege
+ * writer can create the name after this check. No exclusive reservation. */
+static BOOL nx_transfer_receipt_absent_readback(NX_TRANSFER_RECEIPT_READBACK *r){
+  if(!r||r->receipt_held||!nx_transfer_receipt_directory_live(r)||
+     !nx_transfer_target_stage_parent_live(r->target)||!nx_transfer_process_readback_live(&r->target->read))
+    return nx_transfer_receipt_readback_fail(r);
+  DWORD attr=GetFileAttributesW(r->path);
+  if(attr!=INVALID_FILE_ATTRIBUTES||GetLastError()!=ERROR_FILE_NOT_FOUND||
+     !nx_transfer_receipt_directory_live(r)||!nx_transfer_process_readback_live(&r->target->read))
+    return nx_transfer_receipt_readback_fail(r);
+  return TRUE;
+}
+static BOOL nx_transfer_receipt_object_live(NX_TRANSFER_RECEIPT_READBACK *r){
+  if(!r||!r->receipt_held||!nx_transfer_receipt_directory_live(r)||
+     !nx_transfer_read_object_live(&r->receipt)||
+     !nx_r6_archive_same_id(&r->receipt.parent_id,&r->parent_id)||
+     !nx_supervisor_protected_file_acl(r->receipt.file.file))return nx_transfer_receipt_readback_fail(r);
+  return TRUE;
+}
+/* Attach the existing persisted receipt without reopening for content or
+ * writing it. Signature/bytes/durable receipt verification remains AI07's
+ * original operation; this preserves the native object after that readback. */
+static BOOL nx_transfer_receipt_object_open(NX_TRANSFER_RECEIPT_READBACK *r,
+    const FILE_ID_INFO *expected,ULONGLONG extent){
+  if(!r||r->receipt_held||!expected||!extent||extent>NX_TRANSFER_RECEIPT_MAX||
+     !nx_transfer_receipt_directory_live(r)||!nx_transfer_process_readback_live(&r->target->read)||
+     !nx_transfer_target_stage_parent_live(r->target)||
+     !nx_transfer_read_object_open(&r->receipt,r->path,expected,extent,NX_TRANSFER_RECEIPT_MAX))
+    return nx_transfer_receipt_readback_fail(r);
+  r->receipt_held=TRUE;
+  return nx_transfer_receipt_object_live(r)&&nx_transfer_process_readback_live(&r->target->read)?
+    TRUE:nx_transfer_receipt_readback_fail(r);
 }
 /* Only a fresh installer owner may attach rollback custody. Forward
  * archive and current ledger are held independently and cannot alias any
