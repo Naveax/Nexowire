@@ -26,6 +26,23 @@ function canonicalWin(p:string){return typeof p==='string'&&p.length<=4096&&/^[A
 function bindingValid(b:LargeTransferBinding){scopeValid(b);if(!uuid.test(b.id)||!canonicalWin(b.sourcePath)||!canonicalWin(b.targetPath)||!canonicalWin(b.stagePath)||b.targetPath.toLowerCase().includes('.nexowire-upload-')||b.stagePath!==b.targetPath+'.nexowire-upload-'+b.id+'.part'||!Number.isSafeInteger(b.size)||b.size<0||!hex.test(b.sha256)||b.size===0&&b.sha256!==sha(''))deny('TRANSFER_PG_BINDING_INVALID');}
 function leaseValid(l:LargeTransferLease){if(!l||!Number.isSafeInteger(l.epoch)||l.epoch<1||typeof l.token!=='string'||!/^[A-Za-z0-9_-]{32,256}$/.test(l.token))deny('TRANSFER_PG_LEASE_INVALID');}
 function receiptMatches(b:LargeTransferBinding,p:LargeTransferIntent,r:LargeTransferFinalReceipt){return p.kind==='publish'&&p.dispatched&&r.jobId===b.id&&r.requestId===p.requestId&&r.epoch===p.epoch&&r.targetDeviceId===b.targetDeviceId&&r.targetPath===b.targetPath&&r.size===b.size&&r.sha256===b.sha256;}
+/** Copy signed scalar fields once, before any asynchronous verification.
+ * Accessor/inherited properties cannot supply publication authority.
+ * This preserves the original signed bytes; it is not signature verification. */
+function snapshotPublicationReceipt(raw:unknown):Readonly<LargeTransferFinalReceipt>{
+  const bad=()=>deny('TRANSFER_PG_PUBLICATION_UNVERIFIED');
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))return bad();
+  const data=(k:string):unknown=>{
+    const d=Object.getOwnPropertyDescriptor(raw,k);
+    if(!d||!Object.hasOwn(d,'value'))return bad();return d.value;
+  };
+  const jobId=data('jobId'),requestId=data('requestId'),epoch=data('epoch'),targetDeviceId=data('targetDeviceId'),
+    targetPath=data('targetPath'),size=data('size'),sha256=data('sha256'),proof=data('proof');
+  if(typeof jobId!=='string'||typeof requestId!=='string'||typeof epoch!=='number'||!Number.isSafeInteger(epoch)||epoch<1||
+     typeof targetDeviceId!=='string'||typeof targetPath!=='string'||typeof size!=='number'||!Number.isSafeInteger(size)||size<0||
+     typeof sha256!=='string'||typeof proof!=='string')return bad();
+  return Object.freeze({jobId,requestId,epoch,targetDeviceId,targetPath,size,sha256,proof});
+}
 export interface IndependentTransferObservation {
   jobId:string;requestId:string;epoch:number;intentSha256:string;
   /** The exact original permit can NEVER run again, including delayed ACKs,
@@ -276,18 +293,31 @@ export class PostgresProtectedTransferAuthority implements ProtectedTransferAuth
       await tx.db.query('UPDATE transfer_authority.claims SET state=$2 WHERE request_id=$1',[p.requestId,outcome==='completed'?'SETTLED':'UNKNOWN']);
     });
   }
-  async verifyFinal(b:LargeTransferBinding,r:LargeTransferFinalReceipt){return this.tx(b,async tx=>verifyNativeTransferReceipt(b,r,await this.grant(tx,b,b)));}
-  private async finish(tx:Tx,b:LargeTransferBinding,j:Row,p:LargeTransferIntent,r:LargeTransferFinalReceipt){
+  async verifyFinal(b:LargeTransferBinding,r:LargeTransferFinalReceipt){
+    const receipt=snapshotPublicationReceipt(r),binding=Object.freeze({...b});bindingValid(binding);
+    return this.tx(binding,async tx=>verifyNativeTransferReceipt(binding,receipt,await this.grant(tx,binding,binding)));
+  }
+  private async readPublicationReceipt(b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>){
+    // Snapshot inside the observer wrapper, at acquisition, before its
+    // deadline/abort handling and any further owner transaction awaits.
+    return runLegacyObserver(async signal=>{
+      const raw=await this.config.readNativeReceipt(b,p,signal);
+      return raw===undefined?undefined:snapshotPublicationReceipt(raw);
+    });
+  }
+  private async finish(tx:Tx,b:Readonly<LargeTransferBinding>,j:Row,p:Readonly<LargeTransferIntent>,r:Readonly<LargeTransferFinalReceipt>){
     const key=await this.grant(tx,b,b),pending=await this.pending(tx,j,b);
     if(!pending||!sameIntent(pending.p,p)||!receiptMatches(b,p,r)||!verifyNativeTransferReceipt(b,r,key)||await this.observe(b,p,pending.claim)!=='applied')return deny('TRANSFER_PG_PUBLICATION_UNVERIFIED');
-    const actual=await runLegacyObserver(signal=>this.config.readNativeReceipt(b,p,signal));
+    const actual=await this.readPublicationReceipt(b,p);
     if(!actual||!receiptMatches(b,p,actual)||!verifyNativeTransferReceipt(b,actual,key)||actual.proof!==r.proof)return deny('TRANSFER_PG_PUBLICATION_UNVERIFIED');
     await this.grant(tx,b,b);const commit:LargeTransferCommit={jobId:b.id,requestId:p.requestId,epoch:p.epoch,sha256:b.sha256,commitId:randomUUID()};
     await tx.db.query("UPDATE transfer_authority.claims SET state='APPLIED' WHERE request_id=$1",[p.requestId]);
     await tx.db.query("UPDATE transfer_authority.jobs SET state='COMPLETE',pending_id=NULL,final_receipt=$2,final_commit=$3 WHERE id=$1",[b.id,JSON.stringify(r),JSON.stringify(commit)]);return commit;
   }
   async commitPublished(b:LargeTransferBinding,l:LargeTransferLease,r:LargeTransferFinalReceipt){
-    return this.tx(b,async tx=>{await this.grant(tx,b,b);const j=await this.job(tx,b);this.active(j,l);const pending=await this.pending(tx,j,b);if(!pending||pending.p.epoch!==l.epoch)return deny('TRANSFER_PG_PUBLICATION_UNVERIFIED');return this.finish(tx,b,j,pending.p,r);});
+    const receipt=snapshotPublicationReceipt(r),binding=Object.freeze({...b}),current=Object.freeze({...l});
+    bindingValid(binding);leaseValid(current);
+    return this.tx(binding,async tx=>{await this.grant(tx,binding,binding);const j=await this.job(tx,binding);this.active(j,current);const pending=await this.pending(tx,j,binding);if(!pending||pending.p.epoch!==current.epoch)return deny('TRANSFER_PG_PUBLICATION_UNVERIFIED');return this.finish(tx,binding,j,Object.freeze({...pending.p}),receipt);});
   }
   async recoverPublished(b:LargeTransferBinding,p:LargeTransferIntent){
     return this.tx(b,async tx=>{const key=await this.grant(tx,b,b),j=await this.job(tx,b);if(j.state!=='COMPLETE')return undefined;
@@ -296,9 +326,13 @@ export class PostgresProtectedTransferAuthority implements ProtectedTransferAuth
   }
   async recoverNativeReceipt(b:LargeTransferBinding,p:LargeTransferIntent){
     return this.tx(b,async tx=>{const key=await this.grant(tx,b,b),j=await this.job(tx,b);this.active(j);const pending=await this.pending(tx,j,b);if(!pending||!sameIntent(pending.p,p)||p.kind!=='publish'||await this.observe(b,p,pending.claim)!=='applied')return undefined;
-      const r=await runLegacyObserver(signal=>this.config.readNativeReceipt(b,p,signal));if(!r)return undefined;if(!receiptMatches(b,p,r)||!verifyNativeTransferReceipt(b,r,key))return deny('TRANSFER_PG_PUBLICATION_UNVERIFIED');return r;});
+      const r=await this.readPublicationReceipt(b,p);if(!r)return undefined;if(!receiptMatches(b,p,r)||!verifyNativeTransferReceipt(b,r,key))return deny('TRANSFER_PG_PUBLICATION_UNVERIFIED');return r;});
   }
-  async commitRecoveredPublication(b:LargeTransferBinding,p:LargeTransferIntent,r:LargeTransferFinalReceipt){return this.tx(b,async tx=>{await this.grant(tx,b,b);const j=await this.job(tx,b);this.active(j);return this.finish(tx,b,j,p,r);});}
+  async commitRecoveredPublication(b:LargeTransferBinding,p:LargeTransferIntent,r:LargeTransferFinalReceipt){
+    const receipt=snapshotPublicationReceipt(r),binding=Object.freeze({...b}),original=Object.freeze({...p});
+    bindingValid(binding);
+    return this.tx(binding,async tx=>{await this.grant(tx,binding,binding);const j=await this.job(tx,binding);this.active(j);return this.finish(tx,binding,j,original,receipt);});
+  }
   async cancelTransfer(b:LargeTransferBinding,l:LargeTransferLease){
     await this.tx(b,async tx=>{await this.grant(tx,b,b);const j=await this.job(tx,b);leaseValid(l);if(integer(j.epoch,1)!==l.epoch||j.lease_hash!==sha(l.token)||j.state==='COMPLETE')return deny('TRANSFER_PG_LEASE_FENCED');if(j.state==='CANCELLED')return;await tx.db.query("UPDATE transfer_authority.jobs SET state='CANCELLED' WHERE id=$1",[b.id]);});
   }

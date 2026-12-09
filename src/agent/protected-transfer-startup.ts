@@ -110,6 +110,31 @@ export function createTransferRuntimeLeaseAuthority(transport:HelperSelectionLea
   });
 }
 
+/** Existing startup guard wrapper. Track detached callbacks independently
+ * from the outer admission. A local drain is not authenticated native proof.
+ * A guard must await both callbacks while holding original native custody. */
+export function guardProtectedTransferRuntime(runtimeDrain:ProtectedRuntimeDrain,
+  guard:Parameters<typeof createProtectedNativeTransferAdmission>[1]):Parameters<typeof createProtectedNativeTransferAdmission>[1]{
+  return async(b,l,p,claim,effect,contentBase64,settleCompletedWhileHeld)=>{
+    let called=false,completed=false,settlementCalled=false,settlementDone=false,active=true,invalid=false;
+    const reject=():never=>{invalid=true;runtimeDrain.markUnknown();throw Error('PROTECTED_RUNTIME_CALLBACK_INVALID');};
+    try{
+      await guard(b,l,p,claim,async()=>{
+        if(!active||called||invalid)reject();called=true;
+        await runtimeDrain.run(effect);
+        if(!active||invalid)reject();completed=true;
+      },contentBase64,async()=>{
+        if(!active||!completed||settlementCalled||invalid)reject();settlementCalled=true;
+        await runtimeDrain.run(settleCompletedWhileHeld);
+        if(!active||invalid)reject();settlementDone=true;
+      });
+      if(!called||!completed||!settlementCalled||!settlementDone||invalid)
+        throw Error('PROTECTED_RUNTIME_EFFECT_UNCONFIRMED');
+    }catch(error){runtimeDrain.markUnknown();throw error;}
+    finally{active=false;}
+  };
+}
+
 export interface ProtectedTransferNativeStartup {
   publisher:Omit<WindowsProtectedTransferConfig,'flushHelper'|'flushHelperSha256'|'flushHelperSignerSha256'|'authority'>;
   helperSelection:HelperSelectionTlsConfig;
@@ -137,19 +162,7 @@ export async function runProtectedTransferNativeAgent(config:ProtectedTransferNa
   const store=createWindowsTransferHelperArtifactStore(config.publisher.assertInstalledRuntime);
   const client=new ProtectedTransferAuthorityClient(config.tls);
   const runtimeDrain=new ProtectedRuntimeDrain();
-  const admission=createProtectedNativeTransferAdmission(client,async (b,l,p,claim,effect)=>{
-    let called=false,completed=false,active=true,invalid=false;
-    try{
-      await config.withProtectedEffect(b,l,p,claim,async()=>{
-        if(!active||called){invalid=true;runtimeDrain.markUnknown();throw Error('PROTECTED_RUNTIME_CALLBACK_INVALID');}
-        called=true;
-        await runtimeDrain.run(effect);
-        completed=true;
-      });
-      if(!called||!completed||invalid)throw Error('PROTECTED_RUNTIME_EFFECT_UNCONFIRMED');
-    }catch(error){runtimeDrain.markUnknown();throw error;}
-    finally{active=false;}
-  });
+  const admission=createProtectedNativeTransferAdmission(client,guardProtectedTransferRuntime(runtimeDrain,config.withProtectedEffect));
   const helperAuthority=createTransferRuntimeLeaseAuthority(new ProtectedHelperSelectionClient(config.helperSelection));
   return withVerifiedTransferHelper(helperAuthority,store,async (binding,scope)=>{
     const check=async()=>{
@@ -159,17 +172,20 @@ export async function runProtectedTransferNativeAgent(config:ProtectedTransferNa
     };
     const runtime=await createWindowsProtectedTransferPublisher({...config.publisher,...binding,
       async assertInstalledRuntime(){await check();await config.publisher.assertInstalledRuntime();await check();},
-      authority:{async admit(b,l,p,effect){
+      authority:{async admit(b,l,p,effect,contentBase64){
         // Count the complete admission and the actual callback separately:
         // a provider that detaches an in-flight callback cannot fake drain.
         await runtimeDrain.run(async()=>{
           await check();
+          // Empty string is the canonical zero-byte payload, not absence.
+          if(p.kind==='write'&&typeof contentBase64!=='string'||p.kind==='publish'&&contentBase64!==undefined)
+            throw Error('TRANSFER_AUTHORITY_PAYLOAD_INVALID');
           try{
             await admission.admit(b,l,p,async()=>{
               await check();
               await effect();
               await check();
-            });
+            },contentBase64);
             await check();
           }catch(error){runtimeDrain.markUnknown();throw error;}
         });
@@ -178,10 +194,12 @@ export async function runProtectedTransferNativeAgent(config:ProtectedTransferNa
     await check();
     try{
       await runNativeAgent(env,config.nativeMutationProvider,config.coreConsentProvider,runtime.publisher,config.publisher.deviceId,scope.signal,()=>runtimeDrain.seal(),config.shutdownSignal);
-      await runtimeDrain.wait();
-      // A local return never releases the lease itself. The exact mTLS
-      // selection provider asks the independent observer for RELEASE proof.
-      await scope.assertActive();
-    }finally{runtimeDrain.seal();}
+    }catch(error){runtimeDrain.markUnknown();throw error;}
+    finally{
+      // Also on abnormal Agent exit, keep the lease while tracked callbacks
+      // unwind. Timeout/uncertainty is NOT an independent RELEASE receipt.
+      runtimeDrain.seal();await runtimeDrain.wait();
+    }
+    await scope.assertActive();
   });
 }

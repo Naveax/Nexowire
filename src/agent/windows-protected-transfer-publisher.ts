@@ -92,7 +92,7 @@ export async function createWindowsProtectedTransferPublisher(config:Readonly<Wi
     return {stage:b.stagePath,target:b.targetPath};
   };
   const publisher=new NativeTransferPublisher(c.deviceId,{
-    admit:(b,l,p,effect)=>c.authority.admit(b,l,p,effect),
+    admit:(b,l,p,effect,contentBase64)=>c.authority.admit(b,l,p,effect,contentBase64),
     resolveProtectedPaths:paths,flushDirectory:flush,
     async signFinal(data){return sign(null,data,key).toString('base64url');},
     persistFinalReceipt:(b,p,r)=>receipts.persist(b,p,r),

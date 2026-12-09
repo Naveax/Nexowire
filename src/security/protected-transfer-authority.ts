@@ -172,6 +172,7 @@ export function createProtectedNativeTransferAdmission(client:ProtectedTransferA
     // This continuation supplies no native authority; an old guard that
     // does not participate fails closed, with original pending retained.
     let active=true,called=false,done=false,settlementStarted=false,settled=false,poisoned=false;
+    let inFlightSettlement:Promise<void>|undefined;
     const invalid=():never=>{poisoned=true;return fail('TRANSFER_AUTHORITY_NATIVE_CALLBACK_INVALID');};
     try{
       await withProtectedEffect(b,current,i,c,async()=>{
@@ -182,8 +183,11 @@ export function createProtectedNativeTransferAdmission(client:ProtectedTransferA
         // Native owner invokes only after its actual live-custody checks,
         // while holding the original scope. It must await the RPC and
         // check custody through authenticated finish before returning.
-        await client.settleNativeEffect(b,current,i,c,'completed');
-        if(!active||poisoned)invalid();settled=true;
+        inFlightSettlement=client.settleNativeEffect(b,current,i,c,'completed');
+        await inFlightSettlement;
+        // Record the remote acknowledgement even if the local guard has
+        // detached. It is never permission to return a successful receipt.
+        settled=true;if(!active||poisoned)invalid();
       });
       if(!called||!done||!settled||poisoned)fail('TRANSFER_AUTHORITY_NATIVE_EFFECT_UNCONFIRMED');
     }catch(e){
@@ -192,6 +196,10 @@ export function createProtectedNativeTransferAdmission(client:ProtectedTransferA
       // Never retry completed, rewrite SETTLED, or assert NO_EFFECT. Only
       // best-effort UNKNOWN on the original still-ACTIVE claim; its PG
       // pending pointer remains until independent APPLIED/NO_EFFECT.
+      // Do not race UNKNOWN with a still-running completed RPC. The
+      // production client has a bounded request; the runtime drain tracks
+      // the callback independently. A rejected RPC is still ambiguous.
+      if(inFlightSettlement)await inFlightSettlement.then(()=>{settled=true;},()=>undefined);
       if(!settled)await client.settleNativeEffect(b,current,i,c,'unknown').catch(()=>undefined);
       throw e;
     }finally{active=false;}
