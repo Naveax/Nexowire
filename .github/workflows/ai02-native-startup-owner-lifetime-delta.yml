@@ -1,0 +1,50 @@
+name: AI02 actual startup owner lifetime delta (Linux only)
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - '.github/workflows/ai02-native-startup-owner-lifetime-delta.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-native-startup-owner-lifetime-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  startup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact current startup delta and preserved payload receipt dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD:src/security/protected-helper-services-startup.ts)" = b16c33a6e0152fc13800dd30c86671656b9b7989
+          test "$(git rev-parse HEAD:src/agent/protected-transfer-startup.ts)" = a1c611e87ef2642722dc5c8367bae1ddeaf462d3
+          test "$(git rev-parse HEAD:src/security/postgres-protected-transfer-authority.ts)" = 4689119fd07a609fde8095f384c9e16d7539d00d
+          test "$(git rev-parse HEAD:src/security/protected-transfer-services-startup.ts)" = 52bf8018868581740792c1921d97ec65a4dd3b9b
+          test "$(git rev-parse HEAD:src/mcp/durable-large-transfer.ts)" = f4a64f573d636a35ab525376310769f0753cdeee
+          test "$(git rev-parse HEAD:src/agent/native-transfer-publisher.ts)" = 78356fc96902ada0587298ca13e3eae7f6d1c6b5
+          test "$(git rev-parse HEAD:src/agent/windows-protected-transfer-publisher.ts)" = 993c27f21da46cdf5949657b33c79b85b7d55961
+          test "$(git rev-parse HEAD:src/security/protected-transfer-authority.ts)" = 27fd416e802ccef33011598f51c6736870fb89e8
+          test "$(git rev-parse HEAD:src/security/recovery-provider-runtime-admission.ts)" = f9ae948336ba49916e166f3c44ebf9a943538b23
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Only new affected actual startup lifetime cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          node --import tsx --test test/ai02/native-startup-owner-lifetime-delta.test.cjs | tee "$RUNNER_TEMP/nx02-startup-delta.tap"
+          grep -Fx '# tests 3' "$RUNNER_TEMP/nx02-startup-delta.tap"
+          grep -Fx '# pass 3' "$RUNNER_TEMP/nx02-startup-delta.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx02-startup-delta.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx02-startup-delta.tap"
+          for case in STARTUP_HELPER_SCOPE_SETTLEMENT_FINISH_HOLD ACTUAL_HELPER_STARTUP_CLEANUP_GATE ACTUAL_TRANSFER_REVOKE_DRAIN_CLEANUP_GATE; do
+            grep -Fx "# NX02_${case} PASS" "$RUNNER_TEMP/nx02-startup-delta.tap"
+          done
