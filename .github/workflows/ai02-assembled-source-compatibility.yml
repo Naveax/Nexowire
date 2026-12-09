@@ -1,0 +1,101 @@
+name: AI02 assembled source compatibility only
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - '.github/workflows/ai02-assembled-source-compatibility.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-assembled-source-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact assembled tree pins (no native build)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD:docs/coord/NX_AI02_ACCEPTED_RECEIVER_JOINT_SOURCE_INVENTORY_20261209.md)" = a90af92fe075c201866547145458aed3fa312683
+          test "$(git rev-parse HEAD:native/windows-protected-supervisor-worker-launch.h)" = 766a0669be799b23d73d1b0b4dee114d5cab7cc3
+          test "$(git rev-parse HEAD:native/windows-protected-supervisor-service-custody.h)" = fd607214c0749cfadb5b3cc9747e37f429c79683
+          test "$(git rev-parse HEAD:native/windows-protected-supervisor.h)" = d4cc46358cbddb991c1cb9f88f3671d1d403938b
+          test "$(git rev-parse HEAD:native/windows-protected-supervisor-worker.c)" = ffcbf9d3abe509c27dd61b7d42e2c8cf16249f9b
+          test "$(git rev-parse HEAD:src/security/protected-supervisor-transport.py)" = 8507df6133094238128641ca94261459ebe3b65c
+          test "$(git rev-parse HEAD:scripts/build-windows-protected-supervisor.ps1)" = c9c03932dee14b3a5aa3b973d7113d4ea59432a3
+          test "$(git rev-parse HEAD:native/windows-native-installer.c)" = 198dec88934eb265f1827ae7d49c46b4e27f3e43
+          test "$(git rev-parse HEAD:native/windows-recovery-precise-clock-load-custody.h)" = 907dd155901d9edb63891714d17d1df8a410a8ab
+          test "$(git rev-parse HEAD:native/windows-job-owner.c)" = ce22026dbf327bf69871a8ef74f8b2b2dbdd300a
+          test "$(git rev-parse HEAD:native/windows-installer-lifecycle-custody.h)" = 29433b914a4826dc5f17e7c335b24339997c4ea6
+          test "$(git rev-parse HEAD:native/windows-installer-supervisor-binding.h)" = 6157639a074606afacafea36297808a5d4b6eeda
+          test "$(git rev-parse HEAD:native/windows-ordinary-writer-fence-session.h)" = 61da28f12166ca0cd5f8244717f9ec1648036d35
+          test "$(git rev-parse HEAD:native/windows-ordinary-writer-r5-boundary.h)" = c53528a0b65b867c0ac0a2c46131a9197286042e
+          test "$(git rev-parse HEAD:native/windows-ordinary-writer-r6-archive.h)" = 1a26f382ad10bfa53ec82bd9a6770049d2a6fccc
+          test "$(git rev-parse HEAD:native/windows-ordinary-writer-r6-history.h)" = d32e0a4ccfef2523b7d18373ca0432bba89a500b
+          test "$(git rev-parse HEAD:native/windows-scheduled-v6-writer-fence.h)" = fdd21c1e40fd646be38f0a82b928291701e9d883
+          test "$(git rev-parse HEAD:native/windows-scheduled-v6-custody.c)" = a4941f6b4b0c9dfdb331230a6c8b03c2323e00a9
+          test "$(git rev-parse HEAD:native/recovery-precise-clock/binding.gyp)" = 78415506e9c819d737f1495e38493e5b4bfc957a
+          test "$(git rev-parse HEAD:native/recovery-precise-clock/clock.c)" = 2d0bdef56fa3a798616de016eb6c81f426a86378
+          test "$(git rev-parse HEAD:scripts/build-windows-native-installer.ps1)" = c8d45adfa4b0b85093b099ad0fe538b4eb28048d
+          test "$(git rev-parse HEAD:scripts/build-windows-job-owner.ps1)" = ac0ebfcc1760f6ee84fb1cc5f67b816c2a9c7aa4
+          test "$(git rev-parse HEAD:src/agent/protected-transfer-startup.ts)" = a1c611e87ef2642722dc5c8367bae1ddeaf462d3
+          test "$(git rev-parse HEAD:src/agent/windows-protected-transfer-publisher.ts)" = 993c27f21da46cdf5949657b33c79b85b7d55961
+          test "$(git rev-parse HEAD:src/agent/native-transfer-publisher.ts)" = aa18070b05665bf6bdf92287310b581e57583f83
+          test "$(git rev-parse HEAD:src/agent/protected-transfer-receipt-store.ts)" = ce77d0cb6c82c4da47d551afe47a02bbc1cf7cc7
+          test "$(git rev-parse HEAD:src/agent/native-transfer-wire.ts)" = b8501deb7ea4424fc8aa28b9c75adb78faac9995
+          test "$(git rev-parse HEAD:src/security/protected-transfer-authority.ts)" = 27fd416e802ccef33011598f51c6736870fb89e8
+          test "$(git rev-parse HEAD:src/security/postgres-protected-transfer-authority.ts)" = 4689119fd07a609fde8095f384c9e16d7539d00d
+          test "$(git rev-parse HEAD:src/security/protected-transfer-services-startup.ts)" = 52bf8018868581740792c1921d97ec65a4dd3b9b
+          test "$(git rev-parse HEAD:src/security/protected-helper-services-startup.ts)" = b16c33a6e0152fc13800dd30c86671656b9b7989
+          test "$(git rev-parse HEAD:src/security/recovery-provider-runtime-admission.ts)" = f9ae948336ba49916e166f3c44ebf9a943538b23
+          test "$(git rev-parse HEAD:src/mcp/durable-large-transfer.ts)" = f4a64f573d636a35ab525376310769f0753cdeee
+          test "$(git rev-parse HEAD:src/agent/native-transfer-io.ts)" = faaadab99afa205ccdff2791e0001fd1df7b0aa8
+          test "$(git rev-parse HEAD:src/agent/windows-job-owner.ts)" = 1267f9ba98809d23562b4ca3987d0286a22deb59
+          test "$(git rev-parse HEAD:src/agent/windows-scheduled-v6-provider-review.ts)" = c4face81329298b75f77ea6213dccd54ddaa8154
+          test "$(git rev-parse HEAD:src/agent/windows-scheduled-v6-evidence.ts)" = 7dfb569b7a08917b556ed92a624787359a6e028d
+          test "$(git rev-parse HEAD:src/agent/windows-prelogin-lifecycle.ts)" = 97df4ff53a97af965d301170c0c4941d4c193e7b
+          test "$(git rev-parse HEAD:src/agent/windows-scheduled-v6-registered-use.ts)" = 9ebd4e49b02e0bf55cbd0bf9d44363d4fd151e4e
+          test "$(git rev-parse HEAD:src/agent/windows-scheduled-v6-use-ledger.ts)" = a1582cd77a0f2de1e4faca19c010c2eee5084332
+          test "$(git rev-parse HEAD:sql/scheduled-agent-v6-use-ledger.sql)" = 89c5bbb576a12c945c2413ea78fe36c54d2170dc
+          test "$(git rev-parse HEAD:src/hub/system-hub-state-cutover.ts)" = 8dd68e4f9b6a5c08e50343d9518d969e68a28e4a
+          test "$(git rev-parse HEAD:src/security/recovery-runtime-clock.ts)" = ebc7a534ecda96428d0b2f726cc1df70e06d674b
+          test "$(git rev-parse HEAD:package.json)" = c63eb0fcdf4898a6953f29b97217872159054ede
+          test "$(git rev-parse HEAD:package-lock.json)" = 9e19abadac9830ce1f0ab62258be6c42b9c021b1
+          echo NX02_ASSEMBLED_EXACT_SOURCE_PINS_PASS 44
+          # Source-level quoted include closure for the two native roots.
+          node <<'NODE'
+          const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
+          const seen=new Set();
+          function visit(file){
+            if(seen.has(file))return;seen.add(file);
+            const source=fs.readFileSync(file,'utf8');
+            for(const m of source.matchAll(/^\s*#\s*include\s*"([^"]+)"/gm)){
+              const next=path.join(path.dirname(file),m[1]);
+              assert.ok(fs.statSync(next).isFile(),next);visit(next);
+            }
+          }
+          for(const file of ['native/windows-protected-supervisor-worker.c','native/windows-native-installer.c','native/windows-protected-supervisor-worker-launch.h','native/windows-recovery-precise-clock-load-custody.h','native/windows-job-owner.c'])visit(file);
+          console.log('NX02_NATIVE_QUOTED_INCLUDE_CLOSURE_PASS',seen.size);
+          NODE
+      - name: Exact remediated lock install (no scripts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          test "$(git hash-object package-lock.json)" = 9e19abadac9830ce1f0ab62258be6c42b9c021b1
+          npm ls --all --json > "$RUNNER_TEMP/nx02-installed-tree.json"
+          echo NX02_ASSEMBLED_LOCK_INSTALL_PASS
+      - name: Typecheck only (no native or historical acceptance)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run typecheck
+          echo NX02_ASSEMBLED_TYPECHECK_PASS
