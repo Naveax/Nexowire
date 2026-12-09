@@ -93,15 +93,25 @@ def main():
             with source.open('r+b') as f:f.truncate(4*1024**3)
             (root/'stage.part').touch()
             (root/'negative-parent').mkdir();(root/'negative-parent'/'stage.part').touch()
+            (root/'mode700').mkdir(mode=0o700)
+            (root/'mode777').mkdir(mode=0o777)
             transfer_acl(root,'before')
+            # Same native probe on fresh directories, before any legacy ACL changes.
+            print('NX_LAB_NATIVE_BEFORE_LEGACY\n'+run(str(exe),'--lab-parent-readback').stdout,flush=True)
         for d in (root,payload,sub):acl(d,True)
         if transfer_view:
             acl(root/'negative-parent',True)
+            acl(root/'mode700',True);acl(root/'mode777',True)
             for f in (root/'source.bin',root/'stage.part',root/'negative-parent'/'stage.part'):acl(f)
         if observer:
             for f in [root/(sys.argv[2]),*(root.glob('obs*.bin'))]:acl(f)
         for f in (exe,payload/'alpha.bin',sub/'beta.bin'):acl(f)
-        if transfer_view:transfer_acl(root,'after')
+        if transfer_view:
+            transfer_acl(root,'after')
+            print('NX_LAB_NATIVE_AFTER_LEGACY\n'+run(str(exe),'--lab-parent-readback').stdout,flush=True)
+            p=run(str(exe),'--lab-parent-provision',check=False)
+            print('NX_LAB_NATIVE_EXACT_FIXTURE_PROVISION\n'+p.stdout,flush=True)
+            if p.returncode:raise RuntimeError(('raw fixture DACL',p.returncode,p.stderr))
         # No transfer or sparse file prerequisite for observer lifetime.
         # Read actual path DACL and file ID immediately before SCM start and
         # after its native result for correlation; no additional mutation.
@@ -123,9 +133,20 @@ def main():
                 print('NX_LAB_RUNNER_NATIVE before-service-start\n'+run(str(exe),'--lab-parent-readback').stdout,flush=True)
             start=run(SC,'start',SERVICE,check=False)
             result=root/'result.txt';end=time.monotonic()+15
-            while not result.exists() and time.monotonic()<end:time.sleep(.05)
-            if not result.exists():raise RuntimeError((start.stdout,start.stderr,run(SC,'queryex',SERVICE,check=False).stdout))
-            out=result.read_text(encoding='ascii');print(out,flush=True)
+            # Existence is NOT publication: native lab_write opens exclusively.
+            # Require actual STOPPED before reading result/trace; no timeout
+            # treated as success and no ACL workaround for evidence reads.
+            while time.monotonic()<end:
+                q=run(SC,'queryex',SERVICE,check=False)
+                if q.returncode==0 and 'STOPPED' in q.stdout:break
+                time.sleep(.05)
+            else:raise RuntimeError(('LAB STOPPED barrier',start.stdout,start.stderr,q.stdout))
+            if not result.exists():raise RuntimeError(('LAB result absent after STOPPED',start.stdout,start.stderr,q.stdout))
+            try:out=result.read_text(encoding='ascii')
+            except PermissionError as e:
+                print('NX_LAB_RESULT_READ_DENIED_AFTER_STOPPED',e.winerror,run(ICACLS,str(result),check=False).stdout,flush=True)
+                raise
+            print(out,flush=True)
             if transfer_view:
                 trace=root/'native-parent-trace.txt'
                 if trace.exists():print(trace.read_text(encoding='ascii'),flush=True)
@@ -145,6 +166,7 @@ def main():
                     q=run(SC,'query',SERVICE,check=False)
                     if q.returncode==1060 or 'STOPPED' in q.stdout:break
                     time.sleep(.1)
+                else:raise RuntimeError('LAB STOPPED cleanup barrier incomplete')
                 run(SC,'delete',SERVICE)
                 end=time.monotonic()+8
                 while time.monotonic()<end:

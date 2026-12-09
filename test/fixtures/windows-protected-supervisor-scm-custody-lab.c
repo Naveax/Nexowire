@@ -488,9 +488,78 @@ done:
   Sleep(200);
   report_status(SERVICE_STOPPED,!strncmp(out,"NX_SCM_CUSTODY ",15)?0:ERROR_INVALID_DATA);
 }
+/* Raw ACL comparisons in the disposable fixture only. No ancestor mutation.
+ * Use the same handle and native checker; managed Get-Acl can omit ACEs. */
+static BOOL lab_raw_dir(const wchar_t *path){
+  HANDLE h=CreateFileW(path,READ_CONTROL|FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+  if(h==INVALID_HANDLE_VALUE)return FALSE;
+  FILE_ID_INFO id={0};BOOL ok=nx_no_reparse(h)&&GetFileInformationByHandleEx(h,FileIdInfo,&id,sizeof(id));
+  if(ok)lab_parent_inspect(h,&id,&id,nx_supervisor_protected_file_acl(h));
+  CloseHandle(h);return ok;
+}
+/* Only repair the exact demonstrated disposable fixture defect. This is
+ * never compiled into a product. No changes to trusted SID/ACE policy.
+ * Refuse unexpected descriptors rather than erase arbitrary permissions. */
+static BOOL lab_fix_root_acl(const wchar_t *root){
+  HANDLE h=CreateFileW(root,READ_CONTROL|WRITE_DAC|FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+  if(h==INVALID_HANDLE_VALUE)return FALSE;
+  PSECURITY_DESCRIPTOR sd=NULL,replacement=NULL;PSID owner=NULL,ow=NULL;PACL dacl=NULL,new_acl=NULL;
+  SECURITY_DESCRIPTOR_CONTROL control=0;DWORD revision=0;FILE_ID_INFO id={0},after={0};
+  BOOL ok=FALSE,present=FALSE,defaulted=FALSE;
+  DWORD trusted=0,extra=0;
+  if(!nx_no_reparse(h)||!GetFileInformationByHandleEx(h,FileIdInfo,&id,sizeof(id))||
+     GetSecurityInfo(h,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,NULL,&dacl,NULL,&sd)!=ERROR_SUCCESS||
+     !sd||!IsValidSecurityDescriptor(sd)||!nx_supervisor_trusted_sid(owner)||!dacl||!IsValidAcl(dacl)||
+     !GetSecurityDescriptorControl(sd,&control,&revision)||!(control&SE_DACL_PROTECTED)||
+     !ConvertStringSidToSidW(L"S-1-3-4",&ow))goto done;
+  lab_parent_inspect(h,&id,&id,nx_supervisor_protected_file_acl(h));
+  for(DWORD n=0;n<dacl->AceCount;n++){
+    void *p=NULL;if(!GetAce(dacl,n,&p)||!p)goto done;
+    ACCESS_ALLOWED_ACE *ace=(ACCESS_ALLOWED_ACE*)p;PSID sid=(PSID)&ace->SidStart;
+    if(ace->Header.AceType!=ACCESS_ALLOWED_ACE_TYPE||ace->Header.AceSize<sizeof(*ace)||
+       !IsValidSid(sid)||GetLengthSid(sid)>(DWORD)ace->Header.AceSize-(DWORD)FIELD_OFFSET(ACCESS_ALLOWED_ACE,SidStart)||
+       ace->Mask!=FILE_ALL_ACCESS)goto done;
+    if(ace->Header.AceFlags==(OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE)&&IsWellKnownSid(sid,WinLocalSystemSid)){
+      if(trusted&1)goto done;trusted|=1;
+    }else if(ace->Header.AceFlags==(OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE)&&IsWellKnownSid(sid,WinBuiltinAdministratorsSid)){
+      if(trusted&2)goto done;trusted|=2;
+    }else if(ace->Header.AceFlags==INHERIT_ONLY_ACE&&EqualSid(sid,ow)){extra++;}
+    else goto done;
+  }
+  if(trusted!=3||extra>1)goto done;
+  if(extra){
+    if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+        SDDL_REVISION_1,&replacement,NULL)||
+       !GetSecurityDescriptorDacl(replacement,&present,&new_acl,&defaulted)||!present||!new_acl||
+       SetSecurityInfo(h,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION,
+         NULL,NULL,new_acl,NULL)!=ERROR_SUCCESS)goto done;
+  }
+  if(!GetFileInformationByHandleEx(h,FileIdInfo,&after,sizeof(after))||!nx_r6_archive_same_id(&id,&after))goto done;
+  lab_parent_inspect(h,&id,&after,nx_supervisor_protected_file_acl(h));
+  if(sd){LocalFree(sd);sd=NULL;}owner=NULL;dacl=NULL;
+  if(GetSecurityInfo(h,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,NULL,&dacl,NULL,&sd)!=ERROR_SUCCESS||
+     !sd||!dacl||!IsValidAcl(dacl)||dacl->AceCount!=2||!nx_supervisor_trusted_sid(owner))goto done;
+  trusted=0;
+  for(DWORD n=0;n<dacl->AceCount;n++){
+    void *p=NULL;if(!GetAce(dacl,n,&p)||!p)goto done;
+    ACCESS_ALLOWED_ACE *ace=(ACCESS_ALLOWED_ACE*)p;PSID sid=(PSID)&ace->SidStart;
+    if(ace->Header.AceType!=ACCESS_ALLOWED_ACE_TYPE||ace->Header.AceSize<sizeof(*ace)||
+       !IsValidSid(sid)||GetLengthSid(sid)>(DWORD)ace->Header.AceSize-(DWORD)FIELD_OFFSET(ACCESS_ALLOWED_ACE,SidStart)||
+       ace->Mask!=FILE_ALL_ACCESS||ace->Header.AceFlags!=(OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE))goto done;
+    if(IsWellKnownSid(sid,WinLocalSystemSid))trusted|=1;
+    else if(IsWellKnownSid(sid,WinBuiltinAdministratorsSid))trusted|=2;
+    else goto done;
+  }
+  ok=trusted==3&&nx_supervisor_protected_file_acl(h);
+  if(ok)printf("NX_LAB_RAW_ROOT_DACL PASS repaired=%lu\n",(unsigned long)extra);
+done:
+  if(ow)LocalFree(ow);if(sd)LocalFree(sd);if(replacement)LocalFree(replacement);CloseHandle(h);return ok;
+}
 /* Read-only diagnostic in the very same disposable executable and root.
  * Never a service/production mode; no path argument, no ACL mutation. */
-static BOOL lab_runner_parent_probe(void){
+static BOOL lab_runner_parent_probe(BOOL provision){
   wchar_t root[PATH_CAP],marker[PATH_CAP],stage[PATH_CAP],bad[PATH_CAP];
   DWORD n=GetModuleFileNameW(NULL,root,PATH_CAP);
   if(!n||n>=PATH_CAP)return FALSE;
@@ -499,11 +568,22 @@ static BOOL lab_runner_parent_probe(void){
      GetFileAttributesW(marker)==INVALID_FILE_ATTRIBUTES||
      swprintf_s(stage,PATH_CAP,L"%ls\\stage.part",root)<0||
      swprintf_s(bad,PATH_CAP,L"%ls\\negative-parent\\stage.part",root)<0)return FALSE;
+  wchar_t ancestor[PATH_CAP],mode700[PATH_CAP],mode777[PATH_CAP];
+  if(wcscpy_s(ancestor,PATH_CAP,root)||
+     swprintf_s(mode700,PATH_CAP,L"%ls\\mode700",root)<0||
+     swprintf_s(mode777,PATH_CAP,L"%ls\\mode777",root)<0)return FALSE;
+  wchar_t *end=wcsrchr(ancestor,L'\\');if(!end||end==ancestor+2)return FALSE;*end=0;
+  if(!lab_raw_dir(ancestor)||!lab_raw_dir(root)||!lab_raw_dir(mode700)||!lab_raw_dir(mode777))return FALSE;
+  if(provision){
+    BOOL ok=lab_fix_root_acl(root);
+    fputs(parent_trace,stdout);fflush(stdout);
+    return ok;
+  }
   const wchar_t *paths[]={bad,stage};
   for(DWORD k=0;k<2;k++){
     wchar_t parent[PATH_CAP];FILE_ID_INFO expected={0};NX_TRANSFER_TARGET_STAGE_READBACK t={0};
     if(wcscpy_s(parent,PATH_CAP,paths[k]))return FALSE;
-    wchar_t *end=wcsrchr(parent,L'\\');if(!end)return FALSE;*end=0;
+    wchar_t *parent_end=wcsrchr(parent,L'\\');if(!parent_end)return FALSE;*parent_end=0;
     HANDLE dir=CreateFileW(parent,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,
       OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
     if(dir==INVALID_HANDLE_VALUE)return FALSE;
@@ -517,7 +597,8 @@ static BOOL lab_runner_parent_probe(void){
   fputs(parent_trace,stdout);return fflush(stdout)==0;
 }
 int wmain(int argc,wchar_t **argv){
-  if(argc==2&&!wcscmp(argv[1],L"--lab-parent-readback"))return lab_runner_parent_probe()?0:66;
+  if(argc==2&&!wcscmp(argv[1],L"--lab-parent-readback"))return lab_runner_parent_probe(FALSE)?0:66;
+  if(argc==2&&!wcscmp(argv[1],L"--lab-parent-provision"))return lab_runner_parent_probe(TRUE)?0:67;
   if(argc!=1)return 64;
   SERVICE_TABLE_ENTRYW dispatch[]={{service_name,service_main},{NULL,NULL}};
   return StartServiceCtrlDispatcherW(dispatch)?0:65;
