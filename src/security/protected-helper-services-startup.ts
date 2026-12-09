@@ -48,7 +48,7 @@ export function composeHelperSelectionRevokeDrain(config:{
   const verify=createSignedHelperSelectionEvidenceVerifier(config.nativeEvidence);
   if(typeof config.pool?.connect!=='function'||typeof config.verifyExistingNativeDrain!=='function')throw Error('HELPER_DRAIN_CONFIG_INVALID');
   const pool=config.pool,existing=config.verifyExistingNativeDrain;
-  return async(input:DispatchRevokeRequest,signal?:AbortSignal):Promise<boolean>=>{
+  const observe=async(input:DispatchRevokeRequest,signal?:AbortSignal):Promise<boolean>=>{
     const req=Object.freeze({...input});
     if(signal?.aborted)return false;
     if(!uuid.safeParse(req?.deviceId).success||!uuid.safeParse(req?.ownerId).success||
@@ -104,8 +104,16 @@ export function composeHelperSelectionRevokeDrain(config:{
       if(db){
         if(opened&&!destroy)try{await db.query('ROLLBACK');}catch{destroy=true;}
         db.release(destroy);
+        if(destroy)throw Error('HELPER_DRAIN_CONNECTION_UNVERIFIED');
       }
     }
+  };
+  // A return inside observe is provisional until the read-only transaction
+  // has been closed and its connection released. Do not publish a positive
+  // drain after ambiguous cleanup, release failure or late cancellation.
+  return async(input:DispatchRevokeRequest,signal?:AbortSignal):Promise<boolean>=>{
+    try{return await observe(input,signal)===true&&!signal?.aborted;}
+    catch{return false;}
   };
 }
 /** Read-only exact selection preflight for the sole AI07 production
