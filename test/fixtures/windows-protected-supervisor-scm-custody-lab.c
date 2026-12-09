@@ -14,6 +14,9 @@ static void lab_parent_inspect(HANDLE,const FILE_ID_INFO *,const FILE_ID_INFO *,
 static wchar_t service_name[]=L"NexowireProtectedSupervisorLab";
 static SERVICE_STATUS_HANDLE status_handle;
 static SERVICE_STATUS service_status={0};
+static volatile LONG lab_quarantined=0;
+static BOOL lab_is_quarantined(void){return InterlockedCompareExchange(&lab_quarantined,0,0)!=0;}
+static void lab_quarantine(void){InterlockedExchange(&lab_quarantined,1);}
 static void report_status(DWORD state,DWORD error){
   service_status.dwServiceType=SERVICE_WIN32_OWN_PROCESS;
   service_status.dwCurrentState=state;service_status.dwWin32ExitCode=error;
@@ -24,7 +27,7 @@ static void report_status(DWORD state,DWORD error){
 }
 static DWORD WINAPI control_handler(DWORD ctl,DWORD event,LPVOID data,LPVOID context){
   (void)event;(void)data;(void)context;
-  if(ctl==SERVICE_CONTROL_STOP){InterlockedExchange(&cancelled,1);return NO_ERROR;}
+  if(ctl==SERVICE_CONTROL_STOP){if(lab_is_quarantined())return ERROR_SERVICE_CANNOT_ACCEPT_CTRL;InterlockedExchange(&cancelled,1);return NO_ERROR;}
   return ctl==SERVICE_CONTROL_INTERROGATE?NO_ERROR:ERROR_CALL_NOT_IMPLEMENTED;
 }
 static BOOL lab_pin(NX_SCM_FILE_PIN *p,const wchar_t *path,const char *expected){
@@ -135,11 +138,16 @@ done:
 }
 static BOOL lab_process_view(NX_SCM_IDENTITY *identity,const wchar_t *root,const wchar_t *parent,
     NX_SCM_FILE_PIN *pins,DWORD scenario){
-  NX_SCM_INVENTORY inv={0};NX_INSTALLER_RELEASE_CUSTODY artifacts={0};
-  NX_HELD_FILE *files=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,16*sizeof(NX_HELD_FILE));
-  NX_HELD_FILE *refs[13]={0};NX_WORKER_LAUNCH owner={0};
-  NX_INSTALLER_OBSERVER_HOLD hold={0};NX_OBSERVER_PROCESS_LEDGER view={0};
-  wchar_t file[PATH_CAP];BYTE digest[32];BOOL ok=FALSE;HANDLE remote=NULL,job=NULL;PROCESS_INFORMATION pi={0};STARTUPINFOEXW si={0};SIZE_T bytes=0;BOOL attrs=FALSE;
+  /* Address-stable owner only; old accepted scenarios are not rerun. */
+  static NX_SCM_INVENTORY inv;static NX_INSTALLER_RELEASE_CUSTODY artifacts;
+  static NX_HELD_FILE *files;
+  NX_HELD_FILE *refs[13]={0};static NX_WORKER_LAUNCH owner;
+  static NX_INSTALLER_OBSERVER_HOLD hold;static NX_OBSERVER_PROCESS_LEDGER view;
+  wchar_t file[PATH_CAP];BYTE digest[32];BOOL ok=FALSE;HANDLE remote=NULL;static HANDLE job;static PROCESS_INFORMATION pi;
+  STARTUPINFOEXW si={0};SIZE_T bytes=0;BOOL attrs=FALSE;
+  ZeroMemory(&inv,sizeof(inv));ZeroMemory(&artifacts,sizeof(artifacts));ZeroMemory(&owner,sizeof(owner));
+  ZeroMemory(&hold,sizeof(hold));ZeroMemory(&view,sizeof(view));ZeroMemory(&pi,sizeof(pi));job=NULL;
+  files=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,16*sizeof(NX_HELD_FILE));
   LPPROC_THREAD_ATTRIBUTE_LIST list=NULL;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
   if(!files||!nx_scm_inventory_hold(&inv,root,pins,2))goto done;
   for(DWORD n=0;n<16;n++){
@@ -202,15 +210,16 @@ static BOOL lab_process_view(NX_SCM_IDENTITY *identity,const wchar_t *root,const
     if(nx_observer_process_ledger_close(&view)||!owner.observer_cleanup_pending||!view.guard)goto done;
     if(scenario!=2){nx_worker_launch_close(&owner);if(!owner.observer_cleanup_pending||!view.guard)goto done;}
   }
-  if(!TerminateProcess(pi.hProcess,1)||WaitForSingleObject(pi.hProcess,1000)!=WAIT_OBJECT_0)goto done;
+  if(!nx_owned_receiver_retire_bounded(pi.hProcess,job,1000))goto done;
   if(scenario==4&&(nx_observer_process_ledger_live_files(&view)||!view.failed||!hold.failed||!owner.unknown))goto done;
   if(!nx_observer_process_ledger_close(&view)||view.guard||view.ancestor_count||owner.observer_cleanup_pending)goto done;
   if(!nx_v6_recheck_file(&files[13]))goto done;
   ok=TRUE;
 done:
-  if(pi.hProcess){TerminateProcess(pi.hProcess,1);WaitForSingleObject(pi.hProcess,1000);CloseHandle(pi.hProcess);}
+  if((pi.hProcess&&!nx_owned_receiver_retire_bounded(pi.hProcess,job,1000))||
+     !nx_observer_process_ledger_close(&view)){lab_quarantine();return FALSE;}
+  if(pi.hProcess)CloseHandle(pi.hProcess);
   if(pi.hThread)CloseHandle(pi.hThread);
-  nx_observer_process_ledger_close(&view);
   if(job)CloseHandle(job);
   if(attrs)DeleteProcThreadAttributeList(list);
   if(list)HeapFree(GetProcessHeap(),0,list);
@@ -267,9 +276,10 @@ static void lab_parent_inspect(HANDLE dir,const FILE_ID_INFO *expected,const FIL
   if(raw_sddl)LocalFree(raw_sddl);if(raw)LocalFree(raw);
 }
 static BOOL lab_transfer_process(NX_SCM_IDENTITY *identity,const wchar_t *parent){
-  NX_TRANSFER_SOURCE_READBACK source={0};NX_TRANSFER_TARGET_STAGE_READBACK target={0};
-  NX_TRANSFER_READ_OBJECT over={0};HANDLE job=NULL,target_job=NULL,remote=NULL,stage_remote=NULL,original=NULL;
-  PROCESS_INFORMATION pi={0},ti={0};STARTUPINFOEXW si={0};SIZE_T bytes=0;BOOL attrs=FALSE,ok=FALSE;
+  static NX_TRANSFER_SOURCE_READBACK source={0};static NX_TRANSFER_TARGET_STAGE_READBACK target={0};
+  static NX_TRANSFER_READ_OBJECT over={0};static HANDLE job=NULL,target_job=NULL;
+  HANDLE remote=NULL,stage_remote=NULL,original=NULL;
+  static PROCESS_INFORMATION pi={0},ti={0};STARTUPINFOEXW si={0};SIZE_T bytes=0;BOOL attrs=FALSE,ok=FALSE;
   LPPROC_THREAD_ATTRIBUTE_LIST list=NULL;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
   wchar_t path[PATH_CAP],stage[PATH_CAP];FILE_ID_INFO source_id={0},stage_id={0},parent_id={0};
   if(swprintf_s(path,PATH_CAP,L"%ls\\source.bin",parent)<0||
@@ -361,9 +371,11 @@ static BOOL lab_transfer_process(NX_SCM_IDENTITY *identity,const wchar_t *parent
   ok=TRUE;
 done:
   if(original)ti.hProcess=original;
-  if(pi.hProcess){TerminateProcess(pi.hProcess,1);WaitForSingleObject(pi.hProcess,2000);}
-  if(ti.hProcess){TerminateProcess(ti.hProcess,1);WaitForSingleObject(ti.hProcess,2000);}
-  nx_transfer_process_readback_close(&source.read);nx_transfer_target_stage_readback_close(&target);
+  if((pi.hProcess&&!nx_owned_receiver_retire_bounded(pi.hProcess,job,2000))||
+     (ti.hProcess&&!nx_owned_receiver_retire_bounded(ti.hProcess,target_job,2000))||
+     !nx_transfer_process_readback_close(&source.read)||!nx_transfer_target_stage_readback_close(&target)){
+    lab_quarantine();transfer_failure="TRANSFER_RETIRE_QUARANTINED";return FALSE;
+  }
   nx_v6_close_file(&over.file);
   if(pi.hProcess)CloseHandle(pi.hProcess);if(pi.hThread)CloseHandle(pi.hThread);
   if(ti.hProcess)CloseHandle(ti.hProcess);if(ti.hThread)CloseHandle(ti.hThread);
@@ -410,10 +422,12 @@ static BOOL lab_node_frame(NX_WORKER_LAUNCH *p,char *out,DWORD cap,ULONGLONG unt
   out[used]=0;lab_node_trace("PARTIAL_FRAME",out,used);return FALSE;
 }
 static BOOL lab_node_receiver(NX_SCM_IDENTITY *identity,const wchar_t *parent,BOOL target){
-  NX_TRANSFER_SOURCE_READBACK source={0};NX_TRANSFER_TARGET_STAGE_READBACK stage={0};
+  /* Static owner slots remain address-stable on quarantine. This fixture
+   * is one-shot per role; service will not start another role after failure. */
+  static NX_TRANSFER_SOURCE_READBACK source={0};static NX_TRANSFER_TARGET_STAGE_READBACK stage={0};
   NX_TRANSFER_PROCESS_READBACK *read=target?&stage.read:&source.read;
-  NX_WORKER_LAUNCH pipe_owner={0};HANDLE job=NULL,remote=NULL;
-  PROCESS_INFORMATION pi={0};STARTUPINFOEXW si={0};SIZE_T bytes=0;BOOL attrs=FALSE,ok=FALSE;
+  static NX_WORKER_LAUNCH pipe_owner={0};static HANDLE job=NULL;HANDLE remote=NULL;
+  static PROCESS_INFORMATION pi={0};STARTUPINFOEXW si={0};SIZE_T bytes=0;BOOL attrs=FALSE,ok=FALSE;
   LPPROC_THREAD_ATTRIBUTE_LIST list=NULL;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
   wchar_t node[PATH_CAP],script[PATH_CAP],data[PATH_CAP],path[PATH_CAP],command[PATH_CAP*3];
   FILE_ID_INFO id={0},parent_id={0};DWORD written=0,exit_code=~0U,budget=8192;char msg[128],reply[128];
@@ -499,10 +513,13 @@ done:
   if(pi.hProcess){
     DWORD before=~0U,after=~0U;
     GetExitCodeProcess(pi.hProcess,&before);
-    if(WaitForSingleObject(pi.hProcess,0)!=WAIT_OBJECT_0){
-      if(job)TerminateJobObject(job,1);
-      TerminateProcess(pi.hProcess,1);
-      WaitForSingleObject(pi.hProcess,INFINITE);
+    BOOL retired=read->identity.remote?nx_transfer_retire_bounded(read,2000):
+      nx_owned_receiver_retire_bounded(pi.hProcess,job,2000);
+    if(!retired){
+      lab_quarantine();node_failure="NODE_RECEIVER_RETIRE_QUARANTINED";
+      lab_node_drain(pipe_owner.output.read_end,"STDOUT_TAIL",&budget);
+      lab_node_drain(pipe_owner.errors.read_end,"STDERR_TAIL",&budget);
+      return FALSE; /* all original owner/pipe/guard slots retained */
     }
     GetExitCodeProcess(pi.hProcess,&after);
     char exit_text[128];int exit_len=sprintf_s(exit_text,sizeof(exit_text),"before=%lu after=%lu result=%s",
@@ -512,9 +529,11 @@ done:
   lab_node_drain(pipe_owner.output.read_end,"STDOUT_TAIL",&budget);
   lab_node_drain(pipe_owner.errors.read_end,"STDERR_TAIL",&budget);
   if(!budget)lab_node_trace("OUTPUT_LIMIT","8192",4);
-  if(target)nx_transfer_target_stage_readback_close(&stage);else nx_transfer_process_readback_close(&source.read);
+  if(!(target?nx_transfer_target_stage_readback_close(&stage):nx_transfer_process_readback_close(&source.read))){
+    lab_quarantine();node_failure="NODE_RECEIVER_CLOSE_QUARANTINED";return FALSE;
+  }
   if(pi.hProcess)CloseHandle(pi.hProcess);if(pi.hThread)CloseHandle(pi.hThread);
-  if(job)CloseHandle(job);
+  if(job)CloseHandle(job);job=NULL;ZeroMemory(&pi,sizeof(pi));
   nx_v6_close_channel(&pipe_owner.input);nx_v6_close_channel(&pipe_owner.output);nx_v6_close_channel(&pipe_owner.errors);
   if(attrs)DeleteProcThreadAttributeList(list);if(list)HeapFree(GetProcessHeap(),0,list);
   return ok;
@@ -524,9 +543,9 @@ done:
  * No signed runtime, mutation admission or settlement assertion. */
 static const char *receipt_failure="RECEIPT_CUSTODY_SETUP_DENIED";
 static BOOL lab_receipt_custody(NX_SCM_IDENTITY *identity,const wchar_t *parent){
-  NX_TRANSFER_TARGET_STAGE_READBACK t={0};
-  NX_TRANSFER_RECEIPT_READBACK r={0},alias={0},wrong={0},late={0};
-  HANDLE job=NULL,remote=NULL;PROCESS_INFORMATION pi={0};STARTUPINFOEXW si={0};
+  static NX_TRANSFER_TARGET_STAGE_READBACK t={0};
+  static NX_TRANSFER_RECEIPT_READBACK r={0},alias={0},wrong={0},late={0};
+  static HANDLE job=NULL,writer=NULL;HANDLE remote=NULL;static PROCESS_INFORMATION pi={0};STARTUPINFOEXW si={0};
   SIZE_T bytes=0;BOOL attrs=FALSE,ok=FALSE;LPPROC_THREAD_ATTRIBUTE_LIST list=NULL;
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
   wchar_t stage[PATH_CAP],dir[PATH_CAP],receipt_dir[PATH_CAP],receipt[PATH_CAP],same[PATH_CAP],late_path[PATH_CAP];
@@ -579,40 +598,59 @@ static BOOL lab_receipt_custody(NX_SCM_IDENTITY *identity,const wchar_t *parent)
   if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;FA;;;SY)(A;;FA;;;BA)",
     SDDL_REVISION_1,&receipt_sd,NULL))goto done;
   SECURITY_ATTRIBUTES sa={sizeof(sa),receipt_sd,FALSE};DWORD written=0;
-  file=CreateFileW(receipt,GENERIC_WRITE,0,&sa,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
+  writer=CreateFileW(receipt,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ,&sa,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
   LocalFree(receipt_sd);
-  if(file==INVALID_HANDLE_VALUE)goto done;
-  BOOL wrote=WriteFile(file,"receipt",7,&written,NULL)&&written==7&&FlushFileBuffers(file);
-  CloseHandle(file);if(!wrote)goto done;
-  file=CreateFileW(receipt,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
-  if(file==INVALID_HANDLE_VALUE)goto done;
-  got=GetFileInformationByHandleEx(file,FileIdInfo,&receipt_id,sizeof(receipt_id));CloseHandle(file);if(!got)goto done;
-  if(!nx_transfer_receipt_object_open(&r,&receipt_id,7)||!nx_transfer_receipt_object_live(&r)||
+  if(writer==INVALID_HANDLE_VALUE){writer=NULL;goto done;}
+  BOOL wrote=WriteFile(writer,"receipt",7,&written,NULL)&&written==7&&FlushFileBuffers(writer);
+  BYTE bytes_sha[32];HANDLE original_guard=NULL;
+  if(!wrote||!GetFileInformationByHandleEx(writer,FileIdInfo,&receipt_id,sizeof(receipt_id))||
+     !nx_installer_sha256((const BYTE*)"receipt",7,bytes_sha)||
+     !DuplicateHandle(GetCurrentProcess(),writer,GetCurrentProcess(),&original_guard,GENERIC_READ,FALSE,0))goto done;
+  /* No original close before handoff: compare the original kernel object,
+   * and move the CREATE_NEW writer slot into host custody. */
+  BOOL handed=nx_transfer_receipt_original_handoff(&r,&writer,&receipt_id,7,bytes_sha)&&!writer&&
+     nx_installer_same_kernel_file(original_guard,r.original_writer)&&
+     nx_installer_same_kernel_file(original_guard,r.receipt.file.file);
+  CloseHandle(original_guard);if(!handed||!nx_transfer_receipt_combined_retained(&r)||
      !lab_write_denied(receipt)||!lab_write_denied(stage))goto done;
   receipt_failure="RECEIPT_EARLY_RELEASE_ACCEPTED";
-  if(nx_transfer_receipt_readback_close(&r)||!r.receipt.file.file||!r.directory.file||
+  if(nx_transfer_receipt_readback_close(&r)||nx_transfer_target_stage_readback_close(&t)||
+     !r.receipt.file.file||!r.directory.file||!t.read.identity.guard||!t.parent_acl||
      !nx_transfer_process_readback_live(&t.read))goto done;
-  /* Deliberate local-only readback finish after actual recheck; not a
-   * forged signed runtime finish or provider settlement. */
-  if(!nx_transfer_target_stage_parent_live(&t)||!nx_transfer_process_readback_live(&t.read))goto done;
-  t.read.finished=TRUE;
-  if(nx_transfer_target_stage_readback_close(&t)||!t.read.identity.guard||!t.parent_acl||
-     !lab_write_denied(stage)||!nx_transfer_receipt_object_live(&r))goto done;
-  if(nx_transfer_target_stage_readback_close(&t)||!t.read.identity.remote)goto done;
-  receipt_failure="RECEIPT_RECEIVER_EXIT_OR_INDEPENDENT_HOLD_DENIED";
-  if(!TerminateProcess(pi.hProcess,1)||WaitForSingleObject(pi.hProcess,2000)!=WAIT_OBJECT_0||
-     !nx_transfer_target_stage_readback_close(&t)||t.parent_acl||t.read.identity.remote||
-     !nx_transfer_receipt_object_live(&r)||!lab_write_denied(receipt))goto done;
-  if(!nx_transfer_receipt_readback_close(&r)||r.receipt.file.file||r.directory.file)goto done;
+  /* Explicit failed retirement observation: actual suspended receiver has
+   * not exited. Sticky quarantine must preserve combined original custody. */
+  receipt_failure="RECEIPT_RETIRE_QUARANTINE_DENIED";
+  if(nx_transfer_retirement_observed(&t.read)||!t.read.quarantined||!t.read.failed||
+     !nx_transfer_receipt_combined_retained(&r)||!lab_write_denied(stage)||!lab_write_denied(receipt))goto done;
+  HANDLE foreign_job=CreateJobObjectW(NULL,NULL);
+  if(!foreign_job)goto done;
+  HANDLE saved_job=job;job=foreign_job;
+  BOOL wrong_denied=!nx_transfer_retire_bounded(&t.read,0);
+  job=saved_job;CloseHandle(foreign_job);
+  if(!wrong_denied||WaitForSingleObject(pi.hProcess,0)!=WAIT_TIMEOUT||
+     !nx_transfer_receipt_combined_retained(&r))goto done;
+  receipt_failure="RECEIPT_BOUNDED_RETIRE_OR_COMBINED_HOLD_DENIED";
+  if(!nx_transfer_retire_bounded(&t.read,2000)||!nx_transfer_retirement_observed(&t.read)||
+     !t.read.quarantined||nx_transfer_target_stage_readback_close(&t)||
+     !nx_transfer_receipt_combined_retained(&r)||!lab_write_denied(stage)||!lab_write_denied(receipt))goto done;
+  /* LAB explicit owner cleanup only, not a settlement or permanent fence.
+   * Release receipt dependents first; original stage and Job last. */
+  if(!nx_transfer_receipt_readback_close(&late)||!nx_transfer_receipt_readback_close(&r)||
+     r.receipt.file.file||r.directory.file||r.original_writer||
+     !nx_transfer_target_stage_readback_close(&t)||t.parent_acl||t.read.identity.remote)goto done;
   ok=TRUE;
 done:
-  if(pi.hProcess&&WaitForSingleObject(pi.hProcess,0)!=WAIT_OBJECT_0){
-    if(job)TerminateJobObject(job,1);
-    TerminateProcess(pi.hProcess,1);WaitForSingleObject(pi.hProcess,INFINITE);
+  if(pi.hProcess){
+    BOOL retired=t.read.identity.remote?nx_transfer_retire_bounded(&t.read,2000):
+      nx_owned_receiver_retire_bounded(pi.hProcess,job,2000);
+    if(!retired){lab_quarantine();receipt_failure="RECEIPT_RETIRE_QUARANTINED";return FALSE;}
   }
-  nx_transfer_receipt_readback_close(&r);nx_transfer_receipt_readback_close(&alias);
-  nx_transfer_receipt_readback_close(&wrong);nx_transfer_receipt_readback_close(&late);
-  nx_transfer_target_stage_readback_close(&t);
+  if(!nx_transfer_receipt_readback_close(&r)||!nx_transfer_receipt_readback_close(&alias)||
+     !nx_transfer_receipt_readback_close(&wrong)||!nx_transfer_receipt_readback_close(&late)||
+     !nx_transfer_target_stage_readback_close(&t)){
+    lab_quarantine();receipt_failure="RECEIPT_CLOSE_QUARANTINED";return FALSE;
+  }
+  if(writer){CloseHandle(writer);writer=NULL;}
   if(pi.hProcess)CloseHandle(pi.hProcess);if(pi.hThread)CloseHandle(pi.hThread);
   if(job)CloseHandle(job);if(attrs)DeleteProcThreadAttributeList(list);if(list)HeapFree(GetProcessHeap(),0,list);
   return ok;
@@ -631,7 +669,7 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
      swprintf_s(late,PATH_CAP,L"%ls\\sub\\late",root)<0||
      swprintf_s(result,PATH_CAP,L"%ls\\result.txt",parent)<0){report_status(SERVICE_STOPPED,ERROR_INVALID_DATA);return;}
   report_status(SERVICE_RUNNING,0);
-  NX_SCM_IDENTITY identity={0};NX_SCM_INVENTORY inventory={0},second={0},third={0};NX_SCM_FILE_PIN pins[2]={0};
+  static NX_SCM_IDENTITY identity={0};NX_SCM_INVENTORY inventory={0},second={0},third={0};NX_SCM_FILE_PIN pins[2]={0};
   const char *out="SCM_IDENTITY_DENIED";
   if(!nx_scm_identity_open(&identity,service_name,image)||!nx_scm_identity_live(&identity))goto done;
   out="INVENTORY_PIN_DENIED";
@@ -647,10 +685,10 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   wchar_t transfer_marker[PATH_CAP];
   if(swprintf_s(transfer_marker,PATH_CAP,L"%ls\\transfer-process-only",parent)<0)goto done;
   wchar_t receipt_marker[PATH_CAP];
-  if(swprintf_s(receipt_marker,PATH_CAP,L"%ls\\receipt-custody-only",parent)<0)goto done;
+  if(swprintf_s(receipt_marker,PATH_CAP,L"%ls\\original-receipt-handoff-only",parent)<0)goto done;
   if(GetFileAttributesW(receipt_marker)!=INVALID_FILE_ATTRIBUTES){
     if(!lab_receipt_custody(&identity,parent)){out=receipt_failure;goto done;}
-    out="NX_SCM_CUSTODY distinct_receipt_namespace_late_name_and_deferred_finished_cleanup PASS";
+    out="NX_SCM_CUSTODY original_receipt_kernel_handoff_combined_retirement_quarantine PASS";
     goto done;
   }
   wchar_t node_marker[PATH_CAP];
@@ -658,7 +696,7 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
   if(GetFileAttributesW(node_marker)!=INVALID_FILE_ATTRIBUTES){
     BOOL source_ok=lab_node_receiver(&identity,parent,FALSE);
     const char *source_failure=node_failure;
-    BOOL target_ok=lab_node_receiver(&identity,parent,TRUE);
+    BOOL target_ok=!lab_is_quarantined()&&lab_node_receiver(&identity,parent,TRUE);
     if(!source_ok||!target_ok){out=!source_ok?source_failure:node_failure;goto done;}
     out="NX_SCM_CUSTODY actual_node_receiver_borrowed_source_and_target_readback PASS";
     goto done;
@@ -740,8 +778,10 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv){
      nx_ordinary_nonzero(local.ledger_sha))goto done;
   out="NX_SCM_CUSTODY measurement_late_file_late_subdirectory_sticky_and_unprovisioned_observer_denial PASS";
 done:
-  nx_scm_inventory_close(&third);nx_scm_inventory_close(&second);nx_scm_inventory_close(&inventory);nx_scm_identity_close(&identity);
-  RemoveDirectoryW(late);DeleteFileW(extra);
+  if(!lab_is_quarantined()){
+    nx_scm_inventory_close(&third);nx_scm_inventory_close(&second);nx_scm_inventory_close(&inventory);nx_scm_identity_close(&identity);
+    RemoveDirectoryW(late);DeleteFileW(extra);
+  }
   if(parent_trace_len){
     wchar_t trace[PATH_CAP];
     if(swprintf_s(trace,PATH_CAP,L"%ls\\native-parent-trace.txt",parent)<0||!lab_write(trace,parent_trace))
@@ -753,6 +793,14 @@ done:
       out="NODE_TRACE_WRITE_DENIED";
   }
   lab_write(result,out);
+  /* Only the disposable hosted service: quarantine is a failed job,
+   * not normal STOPPED/cleanup. Keep static context until the disposable
+   * VM is destroyed; refuse new work/STOP-as-release. Retirement itself
+   * has already returned in bounded time. */
+  if(lab_is_quarantined()){
+    report_status(SERVICE_RUNNING,ERROR_INVALID_DATA);
+    for(;;)Sleep(250);
+  }
   Sleep(200);
   report_status(SERVICE_STOPPED,!strncmp(out,"NX_SCM_CUSTODY ",15)?0:ERROR_INVALID_DATA);
 }

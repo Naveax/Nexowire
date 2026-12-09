@@ -85,12 +85,12 @@ def main():
         transfer_view=observer and sys.argv[2]=='transfer-process-only'
         lifetime_view=observer and sys.argv[2]=='observer-lifetime-only'
         node_view=len(sys.argv)==3 and sys.argv[2]=='receiver-node-only'
-        receipt_view=len(sys.argv)==3 and sys.argv[2]=='receipt-custody-only'
+        receipt_view=len(sys.argv)==3 and sys.argv[2]=='original-receipt-handoff-only'
         if receipt_view:
             for name in ('new-stage','new-receipts'):
                 d=root/name;d.mkdir(mode=0o777);acl(d,True)
             stage=root/'new-stage'/'stage.part';stage.touch();acl(stage)
-            (root/'receipt-custody-only').touch();acl(root/'receipt-custody-only')
+            (root/'original-receipt-handoff-only').touch();acl(root/'original-receipt-handoff-only')
         if node_view:
             assets=Path(os.environ['NX_LAB_NODE_ASSETS'])
             shutil.copyfile(shutil.which('node'),root/'node.exe')
@@ -179,7 +179,7 @@ def main():
             if transfer_view:expected='NX_SCM_CUSTODY transfer_4gib_source_empty_stage_remote_identity_original_owner_denial PASS'
             if lifetime_view:expected='NX_SCM_CUSTODY observer_wrong_slot_early_close_explicit_finish_premature_finish_exit_5of5 PASS'
             if node_view:expected='NX_SCM_CUSTODY actual_node_receiver_borrowed_source_and_target_readback PASS'
-            if receipt_view:expected='NX_SCM_CUSTODY distinct_receipt_namespace_late_name_and_deferred_finished_cleanup PASS'
+            if receipt_view:expected='NX_SCM_CUSTODY original_receipt_kernel_handoff_combined_retirement_quarantine PASS'
             assert out==expected
         finally:
             if created:

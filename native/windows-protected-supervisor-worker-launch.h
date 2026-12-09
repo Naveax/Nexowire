@@ -634,7 +634,7 @@ typedef struct NX_TRANSFER_PROCESS_READBACK {
   HANDLE *original_process,*original_job;
   NX_TRANSFER_READ_OBJECT object;
   ULONGLONG until;
-  BOOL attached,failed,finished;
+  BOOL attached,failed,finished,quarantined;
 } NX_TRANSFER_PROCESS_READBACK;
 static BOOL nx_transfer_process_readback_fail(NX_TRANSFER_PROCESS_READBACK *v){
   if(v)v->failed=TRUE;return FALSE;
@@ -646,7 +646,7 @@ static BOOL nx_transfer_original_process_live(NX_TRANSFER_PROCESS_READBACK *v){
     nx_installer_same_kernel_file(*v->original_job,v->identity.job)&&nx_observer_process_identity_live(&v->identity);
 }
 static BOOL nx_transfer_process_readback_live(NX_TRANSFER_PROCESS_READBACK *v){
-  if(!v||!v->attached||v->failed||v->finished||GetTickCount64()>=v->until||
+  if(!v||!v->attached||v->failed||v->finished||v->quarantined||GetTickCount64()>=v->until||
      !nx_scm_identity_live(v->service)||!nx_transfer_original_process_live(v)||
      !nx_transfer_read_object_live(&v->object)||
      !nx_installer_same_kernel_file(v->identity.guard,v->object.file.file))return nx_transfer_process_readback_fail(v);
@@ -657,13 +657,65 @@ static BOOL nx_transfer_process_readback_live(NX_TRANSFER_PROCESS_READBACK *v){
   if(back)CloseHandle(back);
   return ok&&nx_transfer_original_process_live(v)&&GetTickCount64()<v->until?TRUE:nx_transfer_process_readback_fail(v);
 }
+/* Local bounded retirement only, for an already-owned exact Job. Never
+ * use PID lookup or caller-provided process selection. No permanent fence.
+ * A failed wait/termination is not permission to destroy the owner. */
+static BOOL nx_owned_receiver_drained(HANDLE process,HANDLE job){
+  JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info={0};
+  return process&&job&&nx_noninheritable(process)&&nx_noninheritable(job)&&
+    WaitForSingleObject(process,0)==WAIT_OBJECT_0&&
+    QueryInformationJobObject(job,JobObjectBasicAccountingInformation,&info,sizeof(info),NULL)&&
+    info.ActiveProcesses==0;
+}
+static BOOL nx_owned_receiver_retire_bounded(HANDLE process,HANDLE job,DWORD wait_ms){
+  if(!process||!job||wait_ms>2000||!nx_noninheritable(process)||!nx_noninheritable(job))return FALSE;
+  if(nx_owned_receiver_drained(process,job))return TRUE;
+  DWORD state=WaitForSingleObject(process,0);BOOL inside=FALSE;
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
+  if(state!=WAIT_TIMEOUT||!IsProcessInJob(process,job,&inside)||!inside||
+     !QueryInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits),NULL))return FALSE;
+  DWORD flags=limits.BasicLimitInformation.LimitFlags;
+  ULONGLONG until=GetTickCount64()+wait_ms;
+  if(!(flags&JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)||(flags&(JOB_OBJECT_LIMIT_BREAKAWAY_OK|JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK))||
+     !TerminateJobObject(job,1))return FALSE;
+  ULONGLONG now=GetTickCount64();
+  DWORD remain=now<until?(DWORD)(until-now):0;
+  if(WaitForSingleObject(process,remain)!=WAIT_OBJECT_0)return FALSE;
+  do{
+    if(nx_owned_receiver_drained(process,job))return TRUE;
+    if(GetTickCount64()>=until)break;
+    Sleep(1);
+  }while(GetTickCount64()<until);
+  return FALSE;
+}
+static BOOL nx_transfer_retained_owner(NX_TRANSFER_PROCESS_READBACK *v){
+  return v&&v->original_process&&v->original_job&&*v->original_process&&*v->original_job&&
+    nx_noninheritable(*v->original_process)&&nx_noninheritable(*v->original_job)&&
+    nx_installer_same_kernel_file(*v->original_process,v->identity.process)&&
+    nx_installer_same_kernel_file(*v->original_job,v->identity.job)&&
+    v->identity.thread==GetCurrentThreadId();
+}
+static BOOL nx_transfer_quarantine(NX_TRANSFER_PROCESS_READBACK *v){
+  if(v){v->quarantined=TRUE;v->failed=TRUE;}return FALSE;
+}
+/* A status-only exit poll is also bounded. A live or wrong owner is
+ * uncertainty; keep all guards and prevent reattach/reuse. */
+static BOOL nx_transfer_retirement_observed(NX_TRANSFER_PROCESS_READBACK *v){
+  return nx_transfer_retained_owner(v)&&nx_owned_receiver_drained(v->identity.process,v->identity.job)?
+    TRUE:nx_transfer_quarantine(v);
+}
+static BOOL nx_transfer_retire_bounded(NX_TRANSFER_PROCESS_READBACK *v,DWORD wait_ms){
+  return nx_transfer_retained_owner(v)&&
+    nx_owned_receiver_retire_bounded(v->identity.process,v->identity.job,wait_ms)?
+    TRUE:nx_transfer_quarantine(v);
+}
 /* A local finish is not receiver closure or durable settlement. Keep the
  * original file/ancestor/process/job exclusion even after explicit finish.
  * Caller must retain the containing owner and handle FALSE as deferred. */
 static BOOL nx_transfer_process_readback_close(NX_TRANSFER_PROCESS_READBACK *v){
   if(!v)return FALSE;
   if(!v->finished)v->failed=TRUE;
-  if(v->identity.remote&&(!v->identity.process||WaitForSingleObject(v->identity.process,0)!=WAIT_OBJECT_0))return FALSE;
+  if(v->identity.remote&&(!nx_transfer_retained_owner(v)||!nx_owned_receiver_drained(v->identity.process,v->identity.job)))return nx_transfer_quarantine(v);
   if(v->identity.guard)CloseHandle(v->identity.guard);
   if(v->identity.process)CloseHandle(v->identity.process);
   if(v->identity.job)CloseHandle(v->identity.job);
@@ -715,7 +767,7 @@ typedef enum NX_TRANSFER_PARENT_CHECK {
 } NX_TRANSFER_PARENT_CHECK;
 typedef struct NX_TRANSFER_TARGET_STAGE_READBACK {
   NX_TRANSFER_PROCESS_READBACK read; FILE_ID_INFO parent; HANDLE parent_acl;
-  NX_TRANSFER_PARENT_CHECK parent_check; DWORD parent_error;
+  NX_TRANSFER_PARENT_CHECK parent_check; DWORD parent_error,receipt_dependents;
 } NX_TRANSFER_TARGET_STAGE_READBACK;
 /* SOURCE only. No target claim or target write access. */
 static BOOL nx_transfer_source_readback_open(NX_TRANSFER_SOURCE_READBACK *s,NX_SCM_RUNTIME_OWNER *o,
@@ -783,7 +835,7 @@ fail:
   CloseHandle(dir);return FALSE;
 }
 static BOOL nx_transfer_target_stage_readback_close(NX_TRANSFER_TARGET_STAGE_READBACK *t){
-  if(!t||!nx_transfer_process_readback_close(&t->read))return FALSE;
+  if(!t||t->receipt_dependents||!nx_transfer_process_readback_close(&t->read))return FALSE;
   if(t->parent_acl){CloseHandle(t->parent_acl);t->parent_acl=NULL;}
   return TRUE;
 }
@@ -829,7 +881,9 @@ typedef struct NX_TRANSFER_RECEIPT_READBACK {
   NX_TRANSFER_READ_OBJECT receipt;
   wchar_t path[PATH_CAP],parent[PATH_CAP];
   FILE_ID_INFO parent_id,target_parent_id;
-  BOOL attached,receipt_held,failed;
+  HANDLE original_writer;
+  BYTE original_bytes_sha[32];
+  BOOL attached,receipt_held,failed,original_handoff;
 } NX_TRANSFER_RECEIPT_READBACK;
 static BOOL nx_transfer_receipt_readback_fail(NX_TRANSFER_RECEIPT_READBACK *r){
   if(r)r->failed=TRUE;return FALSE;
@@ -861,9 +915,13 @@ static BOOL nx_transfer_receipt_readback_close(NX_TRANSFER_RECEIPT_READBACK *r){
    * The host may invoke this only after the original continuation is
    * resolved or its existing recovery authority allows local release. */
   if(r->target&&r->target->read.identity.remote&&
-     (!r->target->read.identity.process||WaitForSingleObject(r->target->read.identity.process,0)!=WAIT_OBJECT_0))
-    return FALSE;
-  nx_v6_close_file(&r->receipt.file);nx_v6_close_file(&r->directory);
+     (!nx_transfer_retained_owner(&r->target->read)||
+      !nx_owned_receiver_drained(r->target->read.identity.process,r->target->read.identity.job)))return FALSE;
+  if(r->attached&&(!r->target||!r->target->receipt_dependents))return FALSE;
+  nx_v6_close_file(&r->receipt.file);
+  if(r->original_writer){CloseHandle(r->original_writer);r->original_writer=NULL;}
+  nx_v6_close_file(&r->directory);
+  if(r->attached)r->target->receipt_dependents--;
   r->target=NULL;r->attached=FALSE;r->receipt_held=FALSE;r->failed=TRUE;return TRUE;
 }
 static BOOL nx_transfer_receipt_directory_open(NX_TRANSFER_RECEIPT_READBACK *r,
@@ -871,7 +929,7 @@ static BOOL nx_transfer_receipt_directory_open(NX_TRANSFER_RECEIPT_READBACK *r,
   wchar_t target_parent[PATH_CAP],copy[PATH_CAP];NX_SCM_DIRECTORY pinned={0};
   NX_SCM_INVENTORY one={0};one.dirs=&pinned;
   if(!r||r->attached||r->failed||r->directory.file||r->directory.ancestor_count||!t||!expected||
-     !nx_transfer_process_readback_live(&t->read)||!nx_transfer_target_stage_parent_live(t)||
+     t->receipt_dependents==MAXDWORD||!nx_transfer_process_readback_live(&t->read)||!nx_transfer_target_stage_parent_live(t)||
      !nx_canonical_path(path)||wcscpy_s(r->path,PATH_CAP,path)||wcscpy_s(r->parent,PATH_CAP,path)||
      wcscpy_s(target_parent,PATH_CAP,t->read.object.path))return nx_transfer_receipt_readback_fail(r);
   wchar_t *slash=wcsrchr(r->parent,L'\\'),*target_slash=wcsrchr(target_parent,L'\\');
@@ -890,7 +948,7 @@ static BOOL nx_transfer_receipt_directory_open(NX_TRANSFER_RECEIPT_READBACK *r,
   if(!nx_r6_archive_same_id(&pinned.id,expected))goto fail;
   r->parent_id=*expected;r->target_parent_id=t->parent;r->target=t;r->attached=TRUE;
   if(nx_transfer_receipt_directory_live(r)&&nx_transfer_target_stage_parent_live(t)&&
-     nx_transfer_process_readback_live(&t->read))return TRUE;
+     nx_transfer_process_readback_live(&t->read)){t->receipt_dependents++;return TRUE;}
 fail:
   /* No remote receipt delivery has occurred. Only our local, incomplete
    * receipt directory attachment is released; original stage is untouched. */
@@ -915,9 +973,9 @@ static BOOL nx_transfer_receipt_object_live(NX_TRANSFER_RECEIPT_READBACK *r){
      !nx_supervisor_protected_file_acl(r->receipt.file.file))return nx_transfer_receipt_readback_fail(r);
   return TRUE;
 }
-/* Attach the existing persisted receipt without reopening for content or
- * writing it. Signature/bytes/durable receipt verification remains AI07's
- * original operation; this preserves the native object after that readback. */
+/* Historical status-only reopen for recovery/readback; NEVER original
+ * descriptor handoff or continuous custody. Original operation must use
+ * the separate handoff below while the CREATE_NEW writer is still held. */
 static BOOL nx_transfer_receipt_object_open(NX_TRANSFER_RECEIPT_READBACK *r,
     const FILE_ID_INFO *expected,ULONGLONG extent){
   if(!r||r->receipt_held||!expected||!extent||extent>NX_TRANSFER_RECEIPT_MAX||
@@ -928,6 +986,67 @@ static BOOL nx_transfer_receipt_object_open(NX_TRANSFER_RECEIPT_READBACK *r,
   r->receipt_held=TRUE;
   return nx_transfer_receipt_object_live(r)&&nx_transfer_process_readback_live(&r->target->read)?
     TRUE:nx_transfer_receipt_readback_fail(r);
+}
+/* Original writer handoff: existing authenticated owner serializes all
+ * writes, flushes and verifies original signed bytes before this call.
+ * Move the actual original writer HANDLE into private host custody AND
+ * retain a read-only same-object duplicate. No receipt path reopen.
+ * Source share mode (no WRITE/DELETE) and absence of other writer
+ * duplicates are owner/creation prerequisites, not inferred from ID.
+ * On failure the original slot remains owned by caller. */
+static BOOL nx_transfer_receipt_bytes_live(NX_TRANSFER_RECEIPT_READBACK *r){
+  LARGE_INTEGER zero={0},pos={0};BYTE digest[32];
+  if(!r||!r->receipt_held||!r->original_handoff||!r->original_writer||
+     !nx_installer_same_kernel_file(r->original_writer,r->receipt.file.file)||
+     !nx_transfer_receipt_object_live(r)||
+     !SetFilePointerEx(r->receipt.file.file,zero,&pos,FILE_CURRENT))return nx_transfer_receipt_readback_fail(r);
+  BOOL hashed=nx_hash_file(r->receipt.file.file,digest);
+  BOOL restored=SetFilePointerEx(r->receipt.file.file,pos,NULL,FILE_BEGIN);
+  return hashed&&restored&&!memcmp(digest,r->original_bytes_sha,32)&&
+    nx_transfer_receipt_object_live(r)?TRUE:nx_transfer_receipt_readback_fail(r);
+}
+static BOOL nx_transfer_receipt_original_handoff(NX_TRANSFER_RECEIPT_READBACK *r,HANDLE *writer,
+    const FILE_ID_INFO *expected,ULONGLONG extent,const BYTE bytes_sha[32]){
+  if(!r||r->receipt_held||r->original_writer||!writer||!*writer||!expected||!bytes_sha||
+     !nx_ordinary_nonzero(bytes_sha)||!extent||extent>NX_TRANSFER_RECEIPT_MAX||
+     !nx_noninheritable(*writer)||!nx_transfer_receipt_directory_live(r)||
+     !nx_transfer_process_readback_live(&r->target->read)||!nx_transfer_target_stage_parent_live(r->target))
+    return nx_transfer_receipt_readback_fail(r);
+  NX_TRANSFER_READ_OBJECT *f=&r->receipt;HANDLE self=GetCurrentProcess();
+  if(f->file.file||f->file.ancestor_count||r->directory.ancestor_count>=NX_MAX_ANCESTORS||
+     wcscpy_s(f->path,PATH_CAP,r->path))return nx_transfer_receipt_readback_fail(r);
+  for(DWORD n=0;n<r->directory.ancestor_count;n++){
+    if(!DuplicateHandle(self,r->directory.ancestors[n],self,&f->file.ancestors[n],0,FALSE,DUPLICATE_SAME_ACCESS))goto fail;
+    f->file.ancestor_count++;
+  }
+  if(!DuplicateHandle(self,r->directory.file,self,&f->file.ancestors[f->file.ancestor_count],0,FALSE,DUPLICATE_SAME_ACCESS))goto fail;
+  f->file.ancestor_count++;
+  if(!DuplicateHandle(self,*writer,self,&f->file.file,GENERIC_READ,FALSE,0)||
+     !nx_installer_same_kernel_file(*writer,f->file.file)||
+     !GetFileInformationByHandleEx(f->file.file,FileIdInfo,&f->file.id,sizeof(f->file.id))||
+     !nx_r6_archive_same_id(&f->file.id,expected)||
+     !GetFileInformationByHandleEx(f->file.file,FileBasicInfo,&f->basic,sizeof(f->basic)))goto fail;
+  f->parent_id=r->parent_id;f->size=extent;
+  r->receipt_held=TRUE;r->original_handoff=TRUE;r->original_writer=*writer;
+  memcpy(r->original_bytes_sha,bytes_sha,32);
+  if(!nx_transfer_receipt_bytes_live(r)||!nx_transfer_process_readback_live(&r->target->read)||
+     !nx_transfer_target_stage_parent_live(r->target))goto fail;
+  *writer=NULL;return TRUE;
+fail:
+  /* Never close the caller's original writer on failed handoff. */
+  r->original_writer=NULL;r->original_handoff=FALSE;r->receipt_held=FALSE;
+  nx_v6_close_file(&f->file);return nx_transfer_receipt_readback_fail(r);
+}
+/* Local combined retained-object check, including after receiver exit.
+ * Not a signed finish, external settlement result or permission to release.
+ * Live authenticated operations must also use the existing live checks
+ * and original deadline; this only demonstrates retained custody. */
+static BOOL nx_transfer_receipt_combined_retained(NX_TRANSFER_RECEIPT_READBACK *r){
+  return r&&r->target&&r->target->receipt_dependents&&
+    nx_transfer_retained_owner(&r->target->read)&&
+    nx_installer_same_kernel_file(r->target->read.identity.guard,r->target->read.object.file.file)&&
+    nx_transfer_read_object_live(&r->target->read.object)&&nx_transfer_target_stage_parent_live(r->target)&&
+    nx_transfer_receipt_bytes_live(r)?TRUE:nx_transfer_receipt_readback_fail(r);
 }
 /* Only a fresh installer owner may attach rollback custody. Forward
  * archive and current ledger are held independently and cannot alias any

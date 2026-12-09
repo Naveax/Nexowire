@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scope: [receipt-custody-only] # prior ACL, observer and Node scopes not repeated
+        scope: [original-receipt-handoff-only] # prior scopes not repeated
     name: Windows ${{ matrix.scope }}
     runs-on: windows-2022
     timeout-minutes: 10
