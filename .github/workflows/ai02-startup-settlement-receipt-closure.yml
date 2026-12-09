@@ -1,0 +1,60 @@
+name: AI02 startup settlement receipt closure and previously blocked CORE Helper delta
+on:
+  push:
+    branches: [agent/nx-02-r9-rollback-status-20261206]
+    paths:
+      - '.github/workflows/ai02-startup-settlement-receipt-closure.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-startup-settlement-receipt-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact latest owner and unchanged runtime/publisher pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD:src/mcp/durable-large-transfer.ts)" = f4a64f573d636a35ab525376310769f0753cdeee
+          test "$(git rev-parse HEAD:src/agent/native-transfer-io.ts)" = faaadab99afa205ccdff2791e0001fd1df7b0aa8
+          test "$(git rev-parse HEAD:src/agent/native-transfer-publisher.ts)" = 78356fc96902ada0587298ca13e3eae7f6d1c6b5
+          test "$(git rev-parse HEAD:src/security/postgres-protected-transfer-authority.ts)" = 2c16bca29e3ff18ac33cfc688f3296a711e7fd71
+          test "$(git rev-parse HEAD:src/security/recovery-provider-runtime-admission.ts)" = f9ae948336ba49916e166f3c44ebf9a943538b23
+          test "$(git rev-parse HEAD:src/security/protected-transfer-authority.ts)" = 27fd416e802ccef33011598f51c6736870fb89e8
+          test "$(git rev-parse HEAD:src/agent/postgres-broker-dispatch-authority.ts)" = d43662681491fc9ebe28934dbd97fb2506485ccf
+          test "$(git rev-parse HEAD:src/security/postgres-helper-selection-authority.ts)" = 1a0b11e881868e6e034dee8e1548b436fbdacf26
+          test "$(git rev-parse HEAD:src/agent/protected-transfer-startup.ts)" = 13c48a7d3894ffb4acde76e196a70c89756b7b78
+          test "$(git rev-parse HEAD:src/agent/windows-protected-transfer-publisher.ts)" = 993c27f21da46cdf5949657b33c79b85b7d55961
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: New recovery and settlement lifetime cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          node --import tsx --test test/ai02/startup-settlement-receipt-closure.test.cjs | tee "$RUNNER_TEMP/nx02-settlement.tap"
+          grep -Fx '# pass 6' "$RUNNER_TEMP/nx02-settlement.tap"
+          for case in LOSS_HOLD MISSING_HOLD LATE_HOLD EARLY_HOLD RPC_BEFORE_HOLD RPC_AFTER_UNKNOWN FINISH_UNKNOWN DUPLICATE_UNKNOWN APPLIED_NO_EFFECT_NEW_OFFSET; do
+            grep -Fx "# NX02_SETTLEMENT_${case} PASS" "$RUNNER_TEMP/nx02-settlement.tap"
+          done
+          grep -Fx '# NX02_STARTUP_DETACHED_SETTLEMENT_DRAIN PASS' "$RUNNER_TEMP/nx02-settlement.tap"
+          grep -Fx '# NX02_PG_PUBLICATION_INGRESS_SNAPSHOT PASS' "$RUNNER_TEMP/nx02-settlement.tap"
+          grep -Fx '# NX02_PG_NATIVE_RECEIPT_ACQUISITION_SNAPSHOT PASS' "$RUNNER_TEMP/nx02-settlement.tap"
+      - name: New CORE credential and Helper original row recheck only
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          node --import tsx --test test/ai02/core-helper-original-row-review.test.mjs | tee "$RUNNER_TEMP/nx02-role-row.tap"
+          grep -Fx '# pass 2' "$RUNNER_TEMP/nx02-role-row.tap"
+          grep -Fx '# NX02_CORE_ORIGINAL_CREDENTIAL_FENCE PASS' "$RUNNER_TEMP/nx02-role-row.tap"
+          grep -Fx '# NX02_HELPER_COMMITTED_ROW_RECHECK PASS' "$RUNNER_TEMP/nx02-role-row.tap"
