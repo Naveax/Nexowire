@@ -9,6 +9,8 @@ export function assertReleaseReviewPaths(paths: Iterable<string>): void {
     const parts = value.replace(/\\/g, '/').split('/').map(p => p.replace(/[. ]+$/, '').toLowerCase());
     if (parts.some(p => /^recovery-anchored-authority-review(?:\.|$)/.test(p) ||
         /^helper-selection-lifecycle-review(?:\.|$)/.test(p) ||
+        /^windows-prelogin-native-drain-review(?:\.|$)/.test(p) ||
+        /^windows-scheduled-v6-provider-review(?:\.|$)/.test(p) ||
         /^(?:legacy-terminal-cas-review|legacy-terminal-cas-orchestration(?:-review)?|run-legacy-terminal-cas-review)(?:\.|$)/.test(p))) {
       throw Error('RELEASE_REVIEW_OUTPUT_FORBIDDEN: ' + value);
     }

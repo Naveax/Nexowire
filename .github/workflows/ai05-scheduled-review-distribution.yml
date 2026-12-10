@@ -1,0 +1,94 @@
+name: AI05 scheduled review distribution classification
+on:
+  push:
+    branches: ['agent/nx-05-native-installer-20261202']
+    paths:
+      - '.github/workflows/ai05-scheduled-review-distribution.yml'
+      - 'test/ai05/scheduled-review-distribution.test.mjs'
+permissions:
+  contents: read
+concurrency:
+  group: ai05-scheduled-distribution-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  packaging:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: owner
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 7188ab1eeddb70dc6b3974e5382348d0a55b9d31
+          path: assembled
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact inbound source and production import inventory before overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C owner rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C owner rev-parse HEAD^)" = "a466159a25110463b8902a0393e3ddb02eeca3f4"
+          test "$(git -C assembled rev-parse HEAD)" = "7188ab1eeddb70dc6b3974e5382348d0a55b9d31"
+          test "$(git -C assembled rev-parse 'HEAD^{tree}')" = "2bf407c9cb9ffe781c17aec3820a3feeea640972"
+          for dir in owner assembled; do
+            ref=HEAD
+            if [ "$dir" = owner ]; then ref=HEAD^; fi
+            test "$(git -C "$dir" rev-parse "$ref:src/agent/windows-scheduled-v6-provider-review.ts")" = c4face81329298b75f77ea6213dccd54ddaa8154
+            echo "NX_AI05_SOURCE_REFERENCE_INVENTORY $dir $ref"
+            git -C "$dir" grep -n -I -E 'windows-scheduled-v6-provider-review|bindRegisteredScheduledProviderReview' "$ref" -- || test "$?" = 1
+            set +e
+            git -C "$dir" grep -n -I -E 'windows-scheduled-v6-provider-review|bindRegisteredScheduledProviderReview' "$ref" -- src scripts ':!src/agent/windows-scheduled-v6-provider-review.ts' > "$RUNNER_TEMP/$dir-imports"
+            status=$?
+            set -e
+            cat "$RUNNER_TEMP/$dir-imports"
+            test "$status" = 1
+            echo "NX_AI05_NO_INBOUND_PRODUCTION_SOURCE_REFERENCE $dir PASS"
+          done
+          test "$(git -C assembled rev-parse HEAD:package-lock.json)" = 9e19abadac9830ce1f0ab62258be6c42b9c021b1
+          test -z "$(git -C assembled ls-files '*windows-prelogin-native-drain-review*')"
+      - name: Apply only exact four-file release isolation overlay to disposable assembled tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C assembled rev-parse HEAD:package.json)" = c63eb0fcdf4898a6953f29b97217872159054ede
+          test "$(git -C owner rev-parse HEAD:package.json)" = 9773d8ffaf6f1b5598598b005d5db59657abbf1a
+          cp "owner/package.json" "assembled/package.json"
+          test "$(git -C assembled hash-object --path=package.json package.json)" = 9773d8ffaf6f1b5598598b005d5db59657abbf1a
+          test "$(git -C assembled rev-parse HEAD:tsconfig.release.json)" = 59c42b02f8dde25cc637c8669c7676b3021797b2
+          test "$(git -C owner rev-parse HEAD:tsconfig.release.json)" = 8d5199e379fc2f695d4b088e20012da69af3d9db
+          cp "owner/tsconfig.release.json" "assembled/tsconfig.release.json"
+          test "$(git -C assembled hash-object --path=tsconfig.release.json tsconfig.release.json)" = 8d5199e379fc2f695d4b088e20012da69af3d9db
+          test "$(git -C assembled rev-parse HEAD:scripts/release-review-isolation.ts)" = 9ba606507ece6ab471847d6666cd533e7941284f
+          test "$(git -C owner rev-parse HEAD:scripts/release-review-isolation.ts)" = 08234c9abe191e274cdab49b1b574ab8eb712e62
+          cp "owner/scripts/release-review-isolation.ts" "assembled/scripts/release-review-isolation.ts"
+          test "$(git -C assembled hash-object --path=scripts/release-review-isolation.ts scripts/release-review-isolation.ts)" = 08234c9abe191e274cdab49b1b574ab8eb712e62
+          test "$(git -C assembled rev-parse HEAD:scripts/check-release-package.ts)" = 6b9d9eea815abea3901802e73c267fcb66fe708b
+          test "$(git -C owner rev-parse HEAD:scripts/check-release-package.ts)" = b88d7003ad637b322ee891e7f57410e848fd1fc7
+          cp "owner/scripts/check-release-package.ts" "assembled/scripts/check-release-package.ts"
+          test "$(git -C assembled hash-object --path=scripts/check-release-package.ts scripts/check-release-package.ts)" = b88d7003ad637b322ee891e7f57410e848fd1fc7
+          test "$(git -C owner rev-parse HEAD:test/ai05/scheduled-review-distribution.test.mjs)" = 879bf2997fbdfa91c87a3a4de58e06746ed8cbc0
+          mkdir -p assembled/test/ai05
+          cp "owner/test/ai05/scheduled-review-distribution.test.mjs" "assembled/test/ai05/scheduled-review-distribution.test.mjs"
+          test "$(git -C assembled hash-object --path=test/ai05/scheduled-review-distribution.test.mjs test/ai05/scheduled-review-distribution.test.mjs)" = 879bf2997fbdfa91c87a3a4de58e06746ed8cbc0
+          test "$(git -C assembled hash-object package-lock.json)" = 9e19abadac9830ce1f0ab62258be6c42b9c021b1
+      - name: Install exact assembled lock and check only new packaging boundary
+        working-directory: assembled
+        env:
+          NX_AI05_SCHEDULED_DISTRIBUTION_LAB: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          node --import tsx --test test/ai05/scheduled-review-distribution.test.mjs | tee "$RUNNER_TEMP/nx05-review-distribution.tap"
+          grep -Fx '# pass 1' "$RUNNER_TEMP/nx05-review-distribution.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx05-review-distribution.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx05-review-distribution.tap"
+          test "$(git hash-object package-lock.json)" = 9e19abadac9830ce1f0ab62258be6c42b9c021b1
+          git diff --exit-code -- src native
