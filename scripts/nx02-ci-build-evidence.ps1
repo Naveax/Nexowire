@@ -3,7 +3,13 @@
 function Assert-NxCiPlainDirectory([string]$Path) {
   $item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
   while($null -ne $item){
-    if(!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+    # DirectoryInfo.Parent is a raw .NET object without the provider PSIsContainer note property.
+    # Check the actual filesystem type and freshly queried attributes at every ancestor.
+    if($item -isnot [IO.DirectoryInfo]){throw 'NX_CI_EVIDENCE_REPARSE_OR_DIRECTORY'}
+    $item.Refresh()
+    $attributes=$item.Attributes
+    if(!$item.Exists -or -not ($attributes -band [IO.FileAttributes]::Directory) -or
+       ($attributes -band [IO.FileAttributes]::ReparsePoint)){
       throw 'NX_CI_EVIDENCE_REPARSE_OR_DIRECTORY'
     }
     $item=$item.Parent

@@ -122,10 +122,10 @@ AI00 authorization 7586716238. Baseline source 0e2c19f25b618d9da158614dc1b645dfe
 
 AI04 7588118345 and AI08 7588180406. Prior accepted source 41902f2ef0ffdf86116cc3bc329e98dc05e62260, owner 6adaad7c0776543deda1cfb15cc445c5187815db. -MsvcOnly selects MSVC for helper and all fixtures, no Zig probing or fallback; rejects compiler option override environment. -CiBuildEvidence requires explicit MSVC for job owner and a fixed GitHub-hosted disposable external root, protected ACL, plain ancestors, known file names, exclusive file creation, atomic directory rename, fail-closed cleanup. No caller-supplied export path; not a boundary against malicious same-runner identity. Release caller uses -MsvcOnly ONLY. No new CI or native execution; previous two artifacts unchanged, scanner local regression on their actual bytes 15/16/15/30, 76 total references, not product coverage. Windows negative tests prepared NOT_RUN. Source donor-only; workflow pins/union updated separately after AI05 delivery. No C/TS/package/lock/authority changes. Production NO-GO.
 
-| scripts/nx02-ci-build-evidence.ps1 | AI02 CI-only source/test | 9a0706362751bda7ce06323cd8ec7ecdd8b9dea9 |
+| scripts/nx02-ci-build-evidence.ps1 | AI02 CI-only source/test | 6ec0f048e78a74db41e5a1329a56aa9d0c1e95a2 |
 | test/ai02/cfg_dispatch_scan.py | AI02 CI-only source/test | da0848d6fe56b593244d59d19c2cb16ad0b90906 |
 | test/ai02/test_cfg_dispatch_scan.py | AI02 CI-only source/test | 2b45ece086de8a0a7e4c9ef72c7c167cd98c684d |
-| test/ai02/nx02-ci-build-evidence-negative.ps1 | AI02 CI-only source/test | 1da6dc0f5fb83c291766582744ee31b454b9dc22 |
+| test/ai02/nx02-ci-build-evidence-negative.ps1 | AI02 CI-only source/test | eeed4f7336298496dc5a679f61aea0b3a8f5d91c |
 
 ## 2026-12-10 AI00 hardened source union (source only)
 
@@ -138,3 +138,7 @@ Selected exact AI02 donor 0fa4002955deb66d50f444b829854c1d1a4bb7f0 and eight pat
 | scripts/windows-release-archive.ts | AI05 hardened release donor | 438a66f7f65c352c15a4ab2b527d0149e5e73ed2 |
 | test/ai05/hardened-release-enforcement.test.ts | AI05 hardened release donor | b7eeafec9038d26e84d33944c2eb0935f0806983 |
 | docs/coord/NX_AI05_HARDENED_RELEASE_ENFORCEMENT_20261210.md | AI05 hardened release donor | 0316037b03bfb3330c73897e223619e6fdf6e917 |
+
+## AI00 hosted directory ancestor type correction
+
+Run 48572741962/job149244917769 proved all observed checkout and runner-temp ancestors were DirectoryInfo with reparse=False; raw Parent objects lacked PSIsContainer. Retain reparse denial, require DirectoryInfo, refresh attributes, require Exists and Directory at every ancestor. Added plain nested directory positive and file/junction descendant negatives. AI05 unchanged six targeted Windows tests passed on prior exact; new CI-only helper and test require new hosted acceptance. Package/lock and all runtime/native product inputs unchanged; previous npm provenance historical, no automatic source rebind. No execution authorization.
