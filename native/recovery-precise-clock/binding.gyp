@@ -12,7 +12,12 @@
       "msvs_settings": {
         "VCCLCompilerTool": {
           "WarningLevel": 4,
-          "WarnAsError": "true"
+          "WarnAsError": "true",
+          "BufferSecurityCheck": "true",
+          "AdditionalOptions": ["/guard:cf"]
+        },
+        "VCLinkerTool": {
+          "AdditionalOptions": ["/GUARD:CF", "/DYNAMICBASE", "/NXCOMPAT", "/HIGHENTROPYVA"]
         }
       }
     }

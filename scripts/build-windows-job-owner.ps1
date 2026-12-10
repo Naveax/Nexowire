@@ -1,5 +1,5 @@
 # Build Windows Job owner from reviewed source. No binary is committed.
-param([string]$OutputPath = '')
+param([string]$OutputPath = '',[string]$BuildEvidenceDirectory = '')
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows build only.' }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -33,7 +33,7 @@ if ($zig) {
       '@echo off'
       ('call "' + $vcvars + '" >nul')
       'if errorlevel 1 exit /b 11'
-      ('cl.exe /nologo /O2 /W4 /WX /utf-8 /Fo:"' + $obj + '" /Fe:"' + $OutputPath + '" "' + $source + '" shell32.lib kernel32.lib advapi32.lib')
+      ('cl.exe /nologo /O2 /W4 /WX /utf-8 /GS /guard:cf /Fo:"' + $obj + '" /Fe:"' + $OutputPath + '" "' + $source + '" shell32.lib kernel32.lib advapi32.lib /link /GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA')
       'exit /b %errorlevel%'
     )
     try {
@@ -42,6 +42,14 @@ if ($zig) {
       $result = $LASTEXITCODE
       if ($result -eq 0 -and (Test-Path -LiteralPath $OutputPath -PathType Leaf)) {
         Write-Output "MSVC helper built using: $install"
+        if($BuildEvidenceDirectory){
+          $evidence=(Resolve-Path -LiteralPath $BuildEvidenceDirectory).Path
+          foreach($name in @('job-owner-build.cmd','job-owner.obj')){
+            if(Test-Path -LiteralPath (Join-Path $evidence $name)){throw 'BUILD_EVIDENCE_EXISTS'}
+          }
+          Copy-Item -LiteralPath $batchPath -Destination (Join-Path $evidence 'job-owner-build.cmd')
+          Copy-Item -LiteralPath $obj -Destination (Join-Path $evidence 'job-owner.obj')
+        }
         $compiled = $true
         break
       }

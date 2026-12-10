@@ -1,7 +1,7 @@
 # Unsigned candidate stage only; no installer, service registration, or release.
 [CmdletBinding()]
 param([Parameter(Mandatory=$true)][string]$OutputDirectory,
- [Parameter(Mandatory=$true)][string]$InstallerSourceRoot,[Parameter(Mandatory=$true)][string]$ClockSourceRoot)
+ [Parameter(Mandatory=$true)][string]$InstallerSourceRoot,[Parameter(Mandatory=$true)][string]$ClockSourceRoot,[string]$BuildEvidenceDirectory='')
 $ErrorActionPreference='Stop'
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $installer=(Resolve-Path $InstallerSourceRoot).Path
@@ -40,13 +40,21 @@ try{
  ),[Text.Encoding]::ASCII)
  $batch=Join-Path $work 'build.cmd'
  $commands=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
- ('cl.exe /nologo /W4 /WX /wd4505 /MT /O2 /utf-8 /Fo:"'+(Join-Path $work 'worker.obj')+'" /Fe:"'+$worker+'" "'+(Join-Path $repo 'native/windows-protected-supervisor-worker.c')+'" bcrypt.lib advapi32.lib'),
+ ('cl.exe /nologo /W4 /WX /wd4505 /MT /O2 /utf-8 /GS /guard:cf /Fo:"'+(Join-Path $work 'worker.obj')+'" /Fe:"'+$worker+'" "'+(Join-Path $repo 'native/windows-protected-supervisor-worker.c')+'" bcrypt.lib advapi32.lib /link /GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA'),
  'if errorlevel 1 exit /b 1',
- ('cl.exe /nologo /c /W4 /WX /wd4505 /MT /O2 /utf-8 /I"'+(Join-Path $installer 'native')+'" /I"'+(Join-Path $clock 'native')+'" /I"'+(Join-Path $repo 'native')+'" /Fo:"'+(Join-Path $work 'protected-loader.obj')+'" "'+$bridge+'"'),
+ ('cl.exe /nologo /c /W4 /WX /wd4505 /MT /O2 /utf-8 /GS /guard:cf /I"'+(Join-Path $installer 'native')+'" /I"'+(Join-Path $clock 'native')+'" /I"'+(Join-Path $repo 'native')+'" /Fo:"'+(Join-Path $work 'protected-loader.obj')+'" "'+$bridge+'"'),
  'exit /b %errorlevel%')
  [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
  & cmd.exe /d /c $batch
  if($LASTEXITCODE -ne 0){throw 'SUPERVISOR_NATIVE_BUILD_FAILED'}
+ if($BuildEvidenceDirectory){
+  $evidence=(Resolve-Path -LiteralPath $BuildEvidenceDirectory).Path
+  foreach($name in @('worker.obj','protected-loader.obj','build.cmd')){
+   $destination=Join-Path $evidence ('supervisor-'+$name)
+   if(Test-Path -LiteralPath $destination){throw 'BUILD_EVIDENCE_EXISTS'}
+   Copy-Item -LiteralPath (Join-Path $work $name) -Destination $destination
+  }
+ }
  Copy-Item -LiteralPath (Join-Path $repo 'src/security/protected-supervisor-transport.py') -Destination $payload
  Copy-Item -LiteralPath (Join-Path $repo 'native/windows-protected-supervisor-worker-launch.h') -Destination $payload
  Copy-Item -LiteralPath (Join-Path $repo 'native/windows-protected-supervisor-service-custody.h') -Destination $payload

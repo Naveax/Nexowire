@@ -26,7 +26,7 @@ The selected AI01 full launcher replaces AI02 historical 0ee20494 and the select
 | native/windows-protected-supervisor.h | AI01 | d4cc46358cbddb991c1cb9f88f3671d1d403938b |
 | native/windows-protected-supervisor-worker.c | AI01 | ffcbf9d3abe509c27dd61b7d42e2c8cf16249f9b |
 | src/security/protected-supervisor-transport.py | AI01 existing relay only | 8507df6133094238128641ca94261459ebe3b65c |
-| scripts/build-windows-protected-supervisor.ps1 | AI01 / AI05 | c9c03932dee14b3a5aa3b973d7113d4ea59432a3 |
+| scripts/build-windows-protected-supervisor.ps1 | AI01 / AI05 | d455051b74cc41915ff4eb5fe9298bc2847b8e7a |
 | native/windows-native-installer.c | AI05 installer source root | 198dec88934eb265f1827ae7d49c46b4e27f3e43 |
 | native/windows-recovery-precise-clock-load-custody.h | AI02 clock source root | 907dd155901d9edb63891714d17d1df8a410a8ab |
 | native/windows-job-owner.c | AI05 | ce22026dbf327bf69871a8ef74f8b2b2dbdd300a |
@@ -38,10 +38,10 @@ The selected AI01 full launcher replaces AI02 historical 0ee20494 and the select
 | native/windows-ordinary-writer-r6-history.h | Shared or existing exact | d32e0a4ccfef2523b7d18373ca0432bba89a500b |
 | native/windows-scheduled-v6-writer-fence.h | Shared or existing exact | fdd21c1e40fd646be38f0a82b928291701e9d883 |
 | native/windows-scheduled-v6-custody.c | Shared or existing exact | a4941f6b4b0c9dfdb331230a6c8b03c2323e00a9 |
-| native/recovery-precise-clock/binding.gyp | Shared or existing exact | 78415506e9c819d737f1495e38493e5b4bfc957a |
+| native/recovery-precise-clock/binding.gyp | Shared or existing exact | 17d76ca763efd11e9dc75d1e178da2596382839b |
 | native/recovery-precise-clock/clock.c | Shared or existing exact | 2d0bdef56fa3a798616de016eb6c81f426a86378 |
 | scripts/build-windows-native-installer.ps1 | AI05 | c8d45adfa4b0b85093b099ad0fe538b4eb28048d |
-| scripts/build-windows-job-owner.ps1 | Shared or existing exact | ac0ebfcc1760f6ee84fb1cc5f67b816c2a9c7aa4 |
+| scripts/build-windows-job-owner.ps1 | Shared or existing exact | 6f1d6b52c2cc334d696ece19d3f5e9312b710e5a |
 
 The stage script compiles the worker and a loader translation unit, then stages four unsigned files; it does not build or provision the missing authenticated host. Source pins are not a complete signed dependency inventory.
 
@@ -113,3 +113,7 @@ Keep the AI02 Windows factory: the AI07 donor factory drops contentBase64. No wh
 ## 2026-12-10 secure assembly delta (supersedes historical dependency/build status above)
 
 AI00 acceptance https://github.com/Naveax/Nexowire/pull/1388#issuecomment-7584919814. Exactly five product/package paths selected from the accepted donors, no donor tree merge. AI04 lock 5693196a6f10e94980ed41ba577d59a5ac999bf3 SHA256 d8a4ecb9a0ff2edce7d590259342fe451654cb3358f6ea2e680883b9c2458fa3, only cross-spawn version/resolved/integrity changed. Donor 48536933394 5/5 SUCCESS, 140 scoped executions and full/prod audit zero; combined exact audit pending AI04. AI05 48537363278/job149120131334 1/1 PASS on old lock overlay, four paths selected exactly. The scheduled provider review remains source-only and excluded from release outputs; drain-review remains absent. Historical Windows build 48325035638 succeeded for old source 7188ab1, no downloadable binary artifact. New exact build and package archive evidence pending; no installed CLI/payload execution, no signing, no service or device changes. Historical AI02 TAP 13 unchanged. Canonical frozen, runtimeAuthorized=false, effectAuthorized=false, productionReady=false, CORE=false, production NO-GO.
+
+## 2026-12-10 isolated MSVC CFG build delta
+
+AI00 authorization 7586716238. Baseline source 0e2c19f25b618d9da158614dc1b645dfec07cd23 tree d68f1271cc001e80e537757598294e84e4269775, artifact16403915313 and npm16403860109 remain baseline only. Parent owner c9c62b89ec020081dc078ea79ef1af76954b3328. Three build paths changed only: explicit CFG compiler/linker, GS and existing ASLR/NX/HIGHENTROPYVA; optional CI-only copies of transient supervisor/loader and job-owner COFF objects and exact command batches, default behavior unchanged. Gyp compiler/linker options explicit; NAPI8 and CRT unchanged. Installer unchanged. Zig excluded from acceptance. New build-only static acceptance pending. No runtime smoke, signing, device, install or release; runtimeAuthorized=false effectAuthorized=false productionReady=false. Package and lock inputs unchanged; no new npm archive claim.
