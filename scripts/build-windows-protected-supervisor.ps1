@@ -1,7 +1,7 @@
 # Unsigned candidate stage only; no installer, service registration, or release.
 [CmdletBinding()]
 param([Parameter(Mandatory=$true)][string]$OutputDirectory,
- [Parameter(Mandatory=$true)][string]$InstallerSourceRoot,[Parameter(Mandatory=$true)][string]$ClockSourceRoot,[string]$BuildEvidenceDirectory='')
+ [Parameter(Mandatory=$true)][string]$InstallerSourceRoot,[Parameter(Mandatory=$true)][string]$ClockSourceRoot,[switch]$CiBuildEvidence)
 $ErrorActionPreference='Stop'
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $installer=(Resolve-Path $InstallerSourceRoot).Path
@@ -19,6 +19,13 @@ foreach($p in @('native/windows-protected-supervisor-worker.c','native/windows-p
 }
 $out=[IO.Path]::GetFullPath($OutputDirectory)
 if(Test-Path -LiteralPath $out){throw 'OUTPUT_MUST_BE_NEW'}
+$evidenceSession=$null
+$evidenceComplete=$false
+if($CiBuildEvidence){
+ . (Join-Path $PSScriptRoot 'nx02-ci-build-evidence.ps1')
+ $evidenceRoot=Assert-NxCiEvidenceOutput $repo 'supervisor' $out
+ if($installer -ine $repo -or $clock -ine $repo){throw 'NX_CI_EVIDENCE_SOURCE_ROOT'}
+}
 $parent=Split-Path -Parent $out
 if(-not (Test-Path -LiteralPath $parent -PathType Container)){throw 'OUTPUT_PARENT_MISSING'}
 $work=Join-Path $parent ('.nx-supervisor-'+[guid]::NewGuid().ToString('N'))
@@ -47,14 +54,6 @@ try{
  [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
  & cmd.exe /d /c $batch
  if($LASTEXITCODE -ne 0){throw 'SUPERVISOR_NATIVE_BUILD_FAILED'}
- if($BuildEvidenceDirectory){
-  $evidence=(Resolve-Path -LiteralPath $BuildEvidenceDirectory).Path
-  foreach($name in @('worker.obj','protected-loader.obj','build.cmd')){
-   $destination=Join-Path $evidence ('supervisor-'+$name)
-   if(Test-Path -LiteralPath $destination){throw 'BUILD_EVIDENCE_EXISTS'}
-   Copy-Item -LiteralPath (Join-Path $work $name) -Destination $destination
-  }
- }
  Copy-Item -LiteralPath (Join-Path $repo 'src/security/protected-supervisor-transport.py') -Destination $payload
  Copy-Item -LiteralPath (Join-Path $repo 'native/windows-protected-supervisor-worker-launch.h') -Destination $payload
  Copy-Item -LiteralPath (Join-Path $repo 'native/windows-protected-supervisor-service-custody.h') -Destination $payload
@@ -69,4 +68,23 @@ try{
  foreach($f in $files){if((Get-FileHash -LiteralPath (Join-Path $out $f.name) -Algorithm SHA256).Hash.ToLowerInvariant() -cne $f.sha256){throw 'PACKAGE_COPY_MISMATCH'}}
  Write-Host "NX_SUPERVISOR_PACKAGE_STAGE_PASS $head"
  foreach($f in $files){Write-Host "NX_SUPERVISOR_PACKAGE_FILE $($f.name) $($f.length) $($f.sha256)"}
-}finally{Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop}
+ if($CiBuildEvidence){
+  $evidenceSession=New-NxCiEvidenceSession $evidenceRoot 'supervisor'
+  foreach($name in @('worker.obj','protected-loader.obj','build.cmd')){
+   Copy-NxCiEvidenceFile $evidenceSession (Join-Path $work $name) ('supervisor-'+$name)
+  }
+  $evidenceComplete=$true
+ }
+}finally{
+ try{Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop}
+ catch{
+  if($CiBuildEvidence){Remove-NxCiEvidenceSession $evidenceSession}
+  throw
+ }
+ if($CiBuildEvidence -and $null -ne $evidenceSession){
+  try{
+   # Only a complete copy set may publish; failure stays unpublished and is removed.
+   if($evidenceComplete){Publish-NxCiEvidence $evidenceSession}
+  }finally{Remove-NxCiEvidenceSession $evidenceSession}
+ }
+}

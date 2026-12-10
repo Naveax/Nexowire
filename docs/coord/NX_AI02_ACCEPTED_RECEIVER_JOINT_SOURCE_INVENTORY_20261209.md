@@ -26,7 +26,7 @@ The selected AI01 full launcher replaces AI02 historical 0ee20494 and the select
 | native/windows-protected-supervisor.h | AI01 | d4cc46358cbddb991c1cb9f88f3671d1d403938b |
 | native/windows-protected-supervisor-worker.c | AI01 | ffcbf9d3abe509c27dd61b7d42e2c8cf16249f9b |
 | src/security/protected-supervisor-transport.py | AI01 existing relay only | 8507df6133094238128641ca94261459ebe3b65c |
-| scripts/build-windows-protected-supervisor.ps1 | AI01 / AI05 | d455051b74cc41915ff4eb5fe9298bc2847b8e7a |
+| scripts/build-windows-protected-supervisor.ps1 | AI01 / AI05 | 1148acd239a777a9d420199c982587afd6febbd4 |
 | native/windows-native-installer.c | AI05 installer source root | 198dec88934eb265f1827ae7d49c46b4e27f3e43 |
 | native/windows-recovery-precise-clock-load-custody.h | AI02 clock source root | 907dd155901d9edb63891714d17d1df8a410a8ab |
 | native/windows-job-owner.c | AI05 | ce22026dbf327bf69871a8ef74f8b2b2dbdd300a |
@@ -41,7 +41,7 @@ The selected AI01 full launcher replaces AI02 historical 0ee20494 and the select
 | native/recovery-precise-clock/binding.gyp | Shared or existing exact | 17d76ca763efd11e9dc75d1e178da2596382839b |
 | native/recovery-precise-clock/clock.c | Shared or existing exact | 2d0bdef56fa3a798616de016eb6c81f426a86378 |
 | scripts/build-windows-native-installer.ps1 | AI05 | c8d45adfa4b0b85093b099ad0fe538b4eb28048d |
-| scripts/build-windows-job-owner.ps1 | Shared or existing exact | 6f1d6b52c2cc334d696ece19d3f5e9312b710e5a |
+| scripts/build-windows-job-owner.ps1 | Shared or existing exact | 6f4e36a7941c384e8e7c57868fc398ef4e14bf6e |
 
 The stage script compiles the worker and a loader translation unit, then stages four unsigned files; it does not build or provision the missing authenticated host. Source pins are not a complete signed dependency inventory.
 
@@ -117,3 +117,12 @@ AI00 acceptance https://github.com/Naveax/Nexowire/pull/1388#issuecomment-758491
 ## 2026-12-10 isolated MSVC CFG build delta
 
 AI00 authorization 7586716238. Baseline source 0e2c19f25b618d9da158614dc1b645dfec07cd23 tree d68f1271cc001e80e537757598294e84e4269775, artifact16403915313 and npm16403860109 remain baseline only. Parent owner c9c62b89ec020081dc078ea79ef1af76954b3328. Three build paths changed only: explicit CFG compiler/linker, GS and existing ASLR/NX/HIGHENTROPYVA; optional CI-only copies of transient supervisor/loader and job-owner COFF objects and exact command batches, default behavior unchanged. Gyp compiler/linker options explicit; NAPI8 and CRT unchanged. Installer unchanged. Zig excluded from acceptance. New build-only static acceptance pending. No runtime smoke, signing, device, install or release; runtimeAuthorized=false effectAuthorized=false productionReady=false. Package and lock inputs unchanged; no new npm archive claim.
+
+## 2026-12-10 MSVC enforcement and isolated evidence donor (source only)
+
+AI04 7588118345 and AI08 7588180406. Prior accepted source 41902f2ef0ffdf86116cc3bc329e98dc05e62260, owner 6adaad7c0776543deda1cfb15cc445c5187815db. -MsvcOnly selects MSVC for helper and all fixtures, no Zig probing or fallback; rejects compiler option override environment. -CiBuildEvidence requires explicit MSVC for job owner and a fixed GitHub-hosted disposable external root, protected ACL, plain ancestors, known file names, exclusive file creation, atomic directory rename, fail-closed cleanup. No caller-supplied export path; not a boundary against malicious same-runner identity. Release caller uses -MsvcOnly ONLY. No new CI or native execution; previous two artifacts unchanged, scanner local regression on their actual bytes 15/16/15/30, 76 total references, not product coverage. Windows negative tests prepared NOT_RUN. Source donor-only; workflow pins/union updated separately after AI05 delivery. No C/TS/package/lock/authority changes. Production NO-GO.
+
+| scripts/nx02-ci-build-evidence.ps1 | AI02 CI-only source/test | 9a0706362751bda7ce06323cd8ec7ecdd8b9dea9 |
+| test/ai02/cfg_dispatch_scan.py | AI02 CI-only source/test | da0848d6fe56b593244d59d19c2cb16ad0b90906 |
+| test/ai02/test_cfg_dispatch_scan.py | AI02 CI-only source/test | 2b45ece086de8a0a7e4c9ef72c7c167cd98c684d |
+| test/ai02/nx02-ci-build-evidence-negative.ps1 | AI02 CI-only source/test | 1da6dc0f5fb83c291766582744ee31b454b9dc22 |

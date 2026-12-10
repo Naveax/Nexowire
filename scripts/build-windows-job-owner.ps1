@@ -1,22 +1,39 @@
 # Build Windows Job owner from reviewed source. No binary is committed.
-param([string]$OutputPath = '',[string]$BuildEvidenceDirectory = '')
+[CmdletBinding()]
+param([string]$OutputPath = '',[switch]$MsvcOnly,[switch]$CiBuildEvidence)
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows build only.' }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $source = Join-Path $root 'native\windows-job-owner.c'
 if (!$OutputPath) { $OutputPath = Join-Path $root 'native\windows-job-owner.exe' }
 $OutputPath = [IO.Path]::GetFullPath($OutputPath)
-$zig = Get-Command 'zig.exe' -ErrorAction SilentlyContinue
+# Explicit MSVC selection applies to the helper and every test fixture.
+$zig = $null
+if(!$MsvcOnly){$zig=Get-Command 'zig.exe' -ErrorAction SilentlyContinue}
+if($MsvcOnly){
+  foreach($key in @('CL','_CL_','LINK','_LINK_')){
+    if(![string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($key))){throw "MSVC_OPTION_OVERRIDE $key"}
+  }
+}
+$evidenceSession=$null
+if($CiBuildEvidence){
+  if(!$MsvcOnly){throw 'NX_CI_EVIDENCE_MSVC_REQUIRED'}
+  . (Join-Path $PSScriptRoot 'nx02-ci-build-evidence.ps1')
+  $evidenceRoot=Assert-NxCiEvidenceOutput $root 'job-owner' $OutputPath
+  $evidenceSession=New-NxCiEvidenceSession $evidenceRoot 'job-owner'
+}
+try {
 if ($zig) {
   & $zig.Source cc -O2 -target x86_64-windows-gnu -o $OutputPath $source -lshell32 -lkernel32 -ladvapi32
   if ($LASTEXITCODE -ne 0) { throw "Zig helper build failed: $LASTEXITCODE" }
 } else {
   $x86 = (Get-Item 'Env:ProgramFiles(x86)').Value
   $vswhere = Join-Path $x86 'Microsoft Visual Studio\Installer\vswhere.exe'
-  if (!(Test-Path $vswhere)) { throw 'Neither Zig nor Microsoft Visual C++ is available.' }
+  if (!(Test-Path $vswhere)) { if($MsvcOnly){throw 'MSVC_ONLY_TOOLCHAIN_MISSING'}; throw 'Neither Zig nor Microsoft Visual C++ is available.' }
   $installs = @(& $vswhere -all -products '*' -requires 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' -property installationPath)
   if ($installs.Count -eq 0) { throw 'MSVC C++ tools not installed.' }
   $obj = Join-Path $root 'native\windows-job-owner.obj'
+  if($CiBuildEvidence){$obj=Join-Path $evidenceSession.Stage 'job-owner.obj'}
   # A batch file avoids nested cmd.exe quoting rewritten by Windows PowerShell 5.1.
   # Reject batch metacharacters in paths; do not reinterpret user paths as commands.
   foreach ($item in @($source, $obj, $OutputPath, $root)) {
@@ -28,6 +45,10 @@ if ($zig) {
     $vcvars = Join-Path $install 'VC\Auxiliary\Build\vcvars64.bat'
     if (!(Test-Path -LiteralPath $vcvars -PathType Leaf)) { $failedInstalls += 'Missing vcvars: ' + $install; continue }
     if ($vcvars -match '[%"!^\r\n]') { $failedInstalls += 'Unsafe vcvars path: ' + $install; continue }
+    if($CiBuildEvidence -and (Test-Path -LiteralPath $obj)){
+      Assert-NxCiEvidenceFile $obj
+      [IO.File]::Delete($obj)
+    }
     $batchPath = Join-Path $root ('native\job-build-' + [guid]::NewGuid().ToString('N') + '.cmd')
     $batch = @(
       '@echo off'
@@ -42,13 +63,9 @@ if ($zig) {
       $result = $LASTEXITCODE
       if ($result -eq 0 -and (Test-Path -LiteralPath $OutputPath -PathType Leaf)) {
         Write-Output "MSVC helper built using: $install"
-        if($BuildEvidenceDirectory){
-          $evidence=(Resolve-Path -LiteralPath $BuildEvidenceDirectory).Path
-          foreach($name in @('job-owner-build.cmd','job-owner.obj')){
-            if(Test-Path -LiteralPath (Join-Path $evidence $name)){throw 'BUILD_EVIDENCE_EXISTS'}
-          }
-          Copy-Item -LiteralPath $batchPath -Destination (Join-Path $evidence 'job-owner-build.cmd')
-          Copy-Item -LiteralPath $obj -Destination (Join-Path $evidence 'job-owner.obj')
+        if($CiBuildEvidence){
+          Assert-NxCiEvidenceFile $obj
+          Copy-NxCiEvidenceFile $evidenceSession $batchPath 'job-owner-build.cmd'
         }
         $compiled = $true
         break
@@ -118,3 +135,7 @@ if ($zig) {
 if (!(Test-Path -LiteralPath $mediumExe)) { throw 'Missing medium-vs-high fixture' }
 
 Write-Output "Windows Job helper built: $OutputPath"
+if($CiBuildEvidence){Publish-NxCiEvidence $evidenceSession}
+}finally{
+  if($CiBuildEvidence){Remove-NxCiEvidenceSession $evidenceSession}
+}
