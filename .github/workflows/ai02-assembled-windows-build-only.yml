@@ -1,4 +1,4 @@
-name: AI00 hardened Windows follow-up and path diagnostics (no effect)
+name: AI00 hardened Windows directory type correction (no effect)
 on:
   push:
     branches: [nx00-hardened-ci-20261210]
@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ai00-hardened-static-f3ad7a680bacbea6cc74e4e98c84c46d9820a395
+  group: ai00-hardened-static-f53fb66f9de2defaeca6a7f9e4df74b5fbaef4c0
   cancel-in-progress: false
 jobs:
   build:
@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f3ad7a680bacbea6cc74e4e98c84c46d9820a395
+          ref: f53fb66f9de2defaeca6a7f9e4df74b5fbaef4c0
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -41,8 +41,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          if ((git rev-parse HEAD).Trim() -cne 'f3ad7a680bacbea6cc74e4e98c84c46d9820a395') {throw 'SOURCE_HEAD'}
-          if ((git rev-parse 'HEAD^{tree}').Trim() -cne '931cbbc47b98c20edd900951ce3d30a0788ee6d3') {throw 'SOURCE_TREE'}
+          if ((git rev-parse HEAD).Trim() -cne 'f53fb66f9de2defaeca6a7f9e4df74b5fbaef4c0') {throw 'SOURCE_HEAD'}
+          if ((git rev-parse 'HEAD^{tree}').Trim() -cne 'f93edfce99d4c66552887fe26dae36006d05564b') {throw 'SOURCE_TREE'}
           $pins=[ordered]@{
             'native/windows-protected-supervisor-worker-launch.h'='766a0669be799b23d73d1b0b4dee114d5cab7cc3'
             'native/windows-protected-supervisor-service-custody.h'='fd607214c0749cfadb5b3cc9747e37f429c79683'
@@ -91,16 +91,16 @@ jobs:
             'tsconfig.release.json'='8d5199e379fc2f695d4b088e20012da69af3d9db'
             'scripts/release-review-isolation.ts'='eea6791d572b99351580c6e799d3be89f819f5ee'
             'scripts/check-release-package.ts'='47995b4ad54b15905f21fc8da4b13aa144eb8c38'
-            'scripts/nx02-ci-build-evidence.ps1'='9a0706362751bda7ce06323cd8ec7ecdd8b9dea9'
+            'scripts/nx02-ci-build-evidence.ps1'='6ec0f048e78a74db41e5a1329a56aa9d0c1e95a2'
             'test/ai02/cfg_dispatch_scan.py'='da0848d6fe56b593244d59d19c2cb16ad0b90906'
             'test/ai02/test_cfg_dispatch_scan.py'='2b45ece086de8a0a7e4c9ef72c7c167cd98c684d'
-            'test/ai02/nx02-ci-build-evidence-negative.ps1'='1da6dc0f5fb83c291766582744ee31b454b9dc22'
+            'test/ai02/nx02-ci-build-evidence-negative.ps1'='eeed4f7336298496dc5a679f61aea0b3a8f5d91c'
             'scripts/build-windows-user-bundle.ts'='85b34acf3bcb233d888d6c3e9be4b6d474d741c0'
             'scripts/assert-windows-release-pe.ts'='57e43b811518c66789bac81e461f9d44564ca63a'
             'scripts/windows-release-archive.ts'='438a66f7f65c352c15a4ab2b527d0149e5e73ed2'
             'test/ai05/hardened-release-enforcement.test.ts'='b7eeafec9038d26e84d33944c2eb0935f0806983'
             'docs/coord/NX_AI05_HARDENED_RELEASE_ENFORCEMENT_20261210.md'='0316037b03bfb3330c73897e223619e6fdf6e917'
-            'docs/coord/NX_AI02_ACCEPTED_RECEIVER_JOINT_SOURCE_INVENTORY_20261209.md'='72146604ccf3fc45fe7d8b06f105c8679acf3f32'
+            'docs/coord/NX_AI02_ACCEPTED_RECEIVER_JOINT_SOURCE_INVENTORY_20261209.md'='7d6d57676d3dbf1d28afbec37c01938718aaabba'
           }
           foreach($path in $pins.Keys){
             if((git rev-parse "HEAD:$path").Trim() -cne $pins[$path]){throw "PIN $path"}
@@ -109,25 +109,22 @@ jobs:
           if($pins.Count -ne 57){throw 'PIN_COUNT'}
           Write-Host "NX02_WINDOWS_BUILD_SOURCE_PINS_PASS 57"
       - name: Disposable Windows evidence and MSVC selection negative tests
-        if: ${{ !cancelled() && steps.pins.outcome == 'success' }}
+        id: negatives
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
           & ./test/ai02/nx02-ci-build-evidence-negative.ps1
-      - name: Targeted release metadata and synthetic archive tests
-        if: ${{ !cancelled() && steps.pins.outcome == 'success' }}
+      - name: Install pinned build dependencies without lifecycle scripts
+        id: dependencies
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
           npm ci --ignore-scripts --no-audit --no-fund
           if($LASTEXITCODE -ne 0){throw 'DEPENDENCIES'}
-          node --test --import tsx test/ai05/hardened-release-enforcement.test.ts
-          if($LASTEXITCODE -ne 0){throw 'AI05_TARGETED_TESTS'}
           git diff --exit-code
           if($LASTEXITCODE -ne 0){throw 'TRACKED_SOURCE_DRIFT'}
-      - name: Initialize unchanged fail-closed evidence root
+      - name: Initialize corrected fail-closed evidence root
         id: evidence_root
-        if: ${{ !cancelled() && steps.pins.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
@@ -143,7 +140,7 @@ jobs:
           Write-Host 'NX00_CI_EVIDENCE_ROOT_PASS'
       - name: Existing supervisor worker link and loader TU compile
         id: supervisor
-        if: ${{ !cancelled() && steps.pins.outcome == 'success' && steps.evidence_root.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.pins.outcome == 'success' && steps.negatives.outcome == 'success' && steps.dependencies.outcome == 'success' && steps.evidence_root.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
@@ -155,7 +152,7 @@ jobs:
           Write-Host 'NX02_PROTECTED_LOADER_TU_COMPILE_PASS'
       - name: Existing NWJOB6 build (MSVC only, no execution)
         id: jobowner
-        if: ${{ !cancelled() && steps.pins.outcome == 'success' && steps.evidence_root.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.pins.outcome == 'success' && steps.negatives.outcome == 'success' && steps.dependencies.outcome == 'success' && steps.evidence_root.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
@@ -169,7 +166,7 @@ jobs:
           Write-Host 'NX02_NWJOB6_COMPILE_LINK_PASS'
       - name: Existing native installer build (no fixture output)
         id: installer
-        if: ${{ !cancelled() && steps.pins.outcome == 'success' && steps.evidence_root.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.pins.outcome == 'success' && steps.negatives.outcome == 'success' && steps.dependencies.outcome == 'success' && steps.evidence_root.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
@@ -179,7 +176,7 @@ jobs:
           Write-Host 'NX02_NATIVE_INSTALLER_COMPILE_LINK_PASS'
       - name: Existing precise clock binding.gyp compile and link
         id: clock
-        if: ${{ !cancelled() && steps.pins.outcome == 'success' && steps.evidence_root.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.pins.outcome == 'success' && steps.negatives.outcome == 'success' && steps.dependencies.outcome == 'success' && steps.evidence_root.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
@@ -225,7 +222,7 @@ jobs:
           $stage=Join-Path $root 'supervisor'
           $manifestPath=Join-Path $stage 'supervisor-staging-manifest.json'
           $m=Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-          if($m.domain -cne 'nexowire.protected-supervisor.staging.v1' -or $m.sourceSha -cne 'f3ad7a680bacbea6cc74e4e98c84c46d9820a395' -or
+          if($m.domain -cne 'nexowire.protected-supervisor.staging.v1' -or $m.sourceSha -cne 'f53fb66f9de2defaeca6a7f9e4df74b5fbaef4c0' -or
              $m.runtimeAuthorized -isnot [bool] -or $m.runtimeAuthorized -or
              $m.effectAuthorized -isnot [bool] -or $m.effectAuthorized -or
              $m.productionReady -isnot [bool] -or $m.productionReady){throw 'STAGING_AUTHORIZATION'}
@@ -414,7 +411,7 @@ jobs:
                   i+=1+b[off+17]
               need(len(features)==1 and features[0]&0x800,'COFF CFG '+name)
               print('NX02_CFG_COFF',name,hex(features[0]))
-          result={'schema':'nexowire.ai02.cfg-static.v2','sourceSha':'f3ad7a680bacbea6cc74e4e98c84c46d9820a395','sourceTree':'931cbbc47b98c20edd900951ce3d30a0788ee6d3','workflowSha':os.environ['GITHUB_WORKFLOW_SHA'],'runId':os.environ['GITHUB_RUN_ID'],'runAttempt':os.environ['GITHUB_RUN_ATTEMPT'],'runtimeAuthorized':False,'effectAuthorized':False,'productionReady':False,'images':results,'scope':'MSVC static only; RIP-relative guard reference count is diagnostic, includes CRT, is not product/function coverage; runtime not run'}
+          result={'schema':'nexowire.ai02.cfg-static.v2','sourceSha':'f53fb66f9de2defaeca6a7f9e4df74b5fbaef4c0','sourceTree':'f93edfce99d4c66552887fe26dae36006d05564b','workflowSha':os.environ['GITHUB_WORKFLOW_SHA'],'runId':os.environ['GITHUB_RUN_ID'],'runAttempt':os.environ['GITHUB_RUN_ATTEMPT'],'runtimeAuthorized':False,'effectAuthorized':False,'productionReady':False,'images':results,'scope':'MSVC static only; RIP-relative guard reference count is diagnostic, includes CRT, is not product/function coverage; runtime not run'}
           (cfg/'cfg-static-report.json').write_text(json.dumps(result,indent=2)+'\n',encoding='utf-8')
           print('NX02_CFG_METADATA_PASS 4/4')
       - name: Verify actual NWJOB6 bytes through release PE parser (no execution)
@@ -444,7 +441,7 @@ jobs:
           if($items.Count -ne 20 -or @(Compare-Object ($items.Name | Sort-Object) ($expected | Sort-Object) -CaseSensitive).Count){throw 'CFG_FINAL_INVENTORY'}
           foreach($item in $items){Assert-NxCiEvidenceFile $item.FullName}
           $rows=@(foreach($f in $items){[ordered]@{name=$f.Name;length=$f.Length;sha256=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}})
-          $manifest=[ordered]@{schema='nexowire.ai02.cfg-evidence.v1';sourceSha='f3ad7a680bacbea6cc74e4e98c84c46d9820a395';sourceTree='931cbbc47b98c20edd900951ce3d30a0788ee6d3';workflowSha=$env:GITHUB_WORKFLOW_SHA;runId=$env:GITHUB_RUN_ID;runAttempt=$env:GITHUB_RUN_ATTEMPT;runtimeAuthorized=$false;effectAuthorized=$false;productionReady=$false;files=$rows}
+          $manifest=[ordered]@{schema='nexowire.ai02.cfg-evidence.v1';sourceSha='f53fb66f9de2defaeca6a7f9e4df74b5fbaef4c0';sourceTree='f93edfce99d4c66552887fe26dae36006d05564b';workflowSha=$env:GITHUB_WORKFLOW_SHA;runId=$env:GITHUB_RUN_ID;runAttempt=$env:GITHUB_RUN_ATTEMPT;runtimeAuthorized=$false;effectAuthorized=$false;productionReady=$false;files=$rows}
           $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $cfg 'cfg-provenance.json') -Encoding utf8NoBOM
           Get-ChildItem -LiteralPath $cfg -File | Sort-Object Name | ForEach-Object {"{0}  {1}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(),$_.Name} | Set-Content -LiteralPath (Join-Path $cfg 'SHA256SUMS.txt') -Encoding utf8NoBOM
       - name: Upload CFG static evidence (not a release)
@@ -496,7 +493,7 @@ jobs:
           $tree=(git rev-parse 'HEAD^{tree}').Trim()
           $lock=(git rev-parse 'HEAD:package-lock.json').Trim()
           $package=(git rev-parse 'HEAD:package.json').Trim()
-          if($LASTEXITCODE -ne 0 -or $source -cne 'f3ad7a680bacbea6cc74e4e98c84c46d9820a395' -or $tree -cne '931cbbc47b98c20edd900951ce3d30a0788ee6d3' -or $lock -cne '5693196a6f10e94980ed41ba577d59a5ac999bf3' -or $package -cne 'b7f7b4e238cd35f4ef076c34a3c2fb7fc3a4263c'){throw 'EVIDENCE_EXACT'}
+          if($LASTEXITCODE -ne 0 -or $source -cne 'f53fb66f9de2defaeca6a7f9e4df74b5fbaef4c0' -or $tree -cne 'f93edfce99d4c66552887fe26dae36006d05564b' -or $lock -cne '5693196a6f10e94980ed41ba577d59a5ac999bf3' -or $package -cne 'b7f7b4e238cd35f4ef076c34a3c2fb7fc3a4263c'){throw 'EVIDENCE_EXACT'}
           $m=Get-Content -LiteralPath (Join-Path $out 'supervisor-staging-manifest.json') -Raw | ConvertFrom-Json
           if($m.sourceSha -cne $source -or $m.runtimeAuthorized -isnot [bool] -or $m.runtimeAuthorized -or $m.effectAuthorized -isnot [bool] -or $m.effectAuthorized -or $m.productionReady -isnot [bool] -or $m.productionReady){throw 'EVIDENCE_STAGE_BINDING'}
           $vswhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'

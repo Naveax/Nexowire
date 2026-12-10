@@ -55,8 +55,18 @@ try{
   Denied 'relative traversal denied' {Get-NxCiLocalPath 'C:\x\..\y'} 'UNSAFE_PATH'
   $target=Join-Path $base 'target';$junction=Join-Path $base 'junction'
   New-Item -ItemType Directory -Path $target | Out-Null
+  $child=Join-Path $target 'plain-child'
+  New-Item -ItemType Directory -Path $child | Out-Null
+  Assert-NxCiPlainDirectory $child
+  Write-Output 'PASS plain directory and raw DirectoryInfo parent chain'
+  $ordinaryFile=Join-Path $child 'plain-file.txt'
+  [IO.File]::WriteAllText($ordinaryFile,'synthetic')
+  Denied 'ordinary file denied as directory' {Assert-NxCiPlainDirectory $ordinaryFile} 'REPARSE_OR_DIRECTORY'
   New-Item -ItemType Junction -Path $junction -Target $target | Out-Null
-  try{Denied 'reparse ancestor denied' {Assert-NxCiPlainDirectory $junction} 'REPARSE_OR_DIRECTORY'}
+  try{
+    Denied 'reparse ancestor denied' {Assert-NxCiPlainDirectory $junction} 'REPARSE_OR_DIRECTORY'
+    Denied 'plain child through reparse ancestor denied' {Assert-NxCiPlainDirectory (Join-Path $junction 'plain-child')} 'REPARSE_OR_DIRECTORY'
+  }
   finally{[IO.Directory]::Delete($junction,$false)}
   $root=Initialize-NxCiBuildRoot $repo
   Denied 'root reuse denied' {Initialize-NxCiBuildRoot $repo} 'ROOT_EXISTS'
