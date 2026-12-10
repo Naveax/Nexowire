@@ -1,4 +1,4 @@
-name: AI02 assembled Windows build only (no effect)
+name: AI02 isolated Windows MSVC CFG build only (no effect)
 on:
   push:
     branches: [agent/nx-02-r9-rollback-status-20261206]
@@ -7,16 +7,16 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ai02-windows-build-only-0e2c19f25b618d9da158614dc1b645dfec07cd23
+  group: ai02-windows-build-only-41902f2ef0ffdf86116cc3bc329e98dc05e62260
   cancel-in-progress: false
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 0e2c19f25b618d9da158614dc1b645dfec07cd23
+          ref: 41902f2ef0ffdf86116cc3bc329e98dc05e62260
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -27,15 +27,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          if ((git rev-parse HEAD).Trim() -cne '0e2c19f25b618d9da158614dc1b645dfec07cd23') {throw 'SOURCE_HEAD'}
-          if ((git rev-parse 'HEAD^{tree}').Trim() -cne 'd68f1271cc001e80e537757598294e84e4269775') {throw 'SOURCE_TREE'}
+          if ((git rev-parse HEAD).Trim() -cne '41902f2ef0ffdf86116cc3bc329e98dc05e62260') {throw 'SOURCE_HEAD'}
+          if ((git rev-parse 'HEAD^{tree}').Trim() -cne '6aee8fab154d70c28a69b6189ee7c49b97f64830') {throw 'SOURCE_TREE'}
           $pins=[ordered]@{
             'native/windows-protected-supervisor-worker-launch.h'='766a0669be799b23d73d1b0b4dee114d5cab7cc3'
             'native/windows-protected-supervisor-service-custody.h'='fd607214c0749cfadb5b3cc9747e37f429c79683'
             'native/windows-protected-supervisor.h'='d4cc46358cbddb991c1cb9f88f3671d1d403938b'
             'native/windows-protected-supervisor-worker.c'='ffcbf9d3abe509c27dd61b7d42e2c8cf16249f9b'
             'src/security/protected-supervisor-transport.py'='8507df6133094238128641ca94261459ebe3b65c'
-            'scripts/build-windows-protected-supervisor.ps1'='c9c03932dee14b3a5aa3b973d7113d4ea59432a3'
+            'scripts/build-windows-protected-supervisor.ps1'='d455051b74cc41915ff4eb5fe9298bc2847b8e7a'
             'native/windows-native-installer.c'='198dec88934eb265f1827ae7d49c46b4e27f3e43'
             'native/windows-recovery-precise-clock-load-custody.h'='907dd155901d9edb63891714d17d1df8a410a8ab'
             'native/windows-job-owner.c'='ce22026dbf327bf69871a8ef74f8b2b2dbdd300a'
@@ -47,10 +47,10 @@ jobs:
             'native/windows-ordinary-writer-r6-history.h'='d32e0a4ccfef2523b7d18373ca0432bba89a500b'
             'native/windows-scheduled-v6-writer-fence.h'='fdd21c1e40fd646be38f0a82b928291701e9d883'
             'native/windows-scheduled-v6-custody.c'='a4941f6b4b0c9dfdb331230a6c8b03c2323e00a9'
-            'native/recovery-precise-clock/binding.gyp'='78415506e9c819d737f1495e38493e5b4bfc957a'
+            'native/recovery-precise-clock/binding.gyp'='17d76ca763efd11e9dc75d1e178da2596382839b'
             'native/recovery-precise-clock/clock.c'='2d0bdef56fa3a798616de016eb6c81f426a86378'
             'scripts/build-windows-native-installer.ps1'='c8d45adfa4b0b85093b099ad0fe538b4eb28048d'
-            'scripts/build-windows-job-owner.ps1'='ac0ebfcc1760f6ee84fb1cc5f67b816c2a9c7aa4'
+            'scripts/build-windows-job-owner.ps1'='6f1d6b52c2cc334d696ece19d3f5e9312b710e5a'
             'src/agent/protected-transfer-startup.ts'='a1c611e87ef2642722dc5c8367bae1ddeaf462d3'
             'src/agent/windows-protected-transfer-publisher.ts'='993c27f21da46cdf5949657b33c79b85b7d55961'
             'src/agent/native-transfer-publisher.ts'='aa18070b05665bf6bdf92287310b581e57583f83'
@@ -74,7 +74,7 @@ jobs:
             'src/security/recovery-runtime-clock.ts'='ebc7a534ecda96428d0b2f726cc1df70e06d674b'
             'package.json'='9773d8ffaf6f1b5598598b005d5db59657abbf1a'
             'package-lock.json'='5693196a6f10e94980ed41ba577d59a5ac999bf3'
-            'docs/coord/NX_AI02_ACCEPTED_RECEIVER_JOINT_SOURCE_INVENTORY_20261209.md'='1f72947ecd68b90de6aba67cdc835c516efadc91'
+            'docs/coord/NX_AI02_ACCEPTED_RECEIVER_JOINT_SOURCE_INVENTORY_20261209.md'='a6ccfcf33b32e8cee5fbe58507afd871911cc1d6'
             'tsconfig.release.json'='8d5199e379fc2f695d4b088e20012da69af3d9db'
             'scripts/release-review-isolation.ts'='08234c9abe191e274cdab49b1b574ab8eb712e62'
             'scripts/check-release-package.ts'='b88d7003ad637b322ee891e7f57410e848fd1fc7'
@@ -88,6 +88,12 @@ jobs:
           if(Test-Path -LiteralPath $root){throw 'NEW_ROOT_REQUIRED'}
           New-Item -ItemType Directory -Path $root | Out-Null
           "NX02_BUILD_ROOT=$root" >> $env:GITHUB_ENV
+          $cfg=Join-Path $root 'cfg-evidence'
+          New-Item -ItemType Directory -Path $cfg | Out-Null
+          "NX02_CFG_DIR=$cfg" >> $env:GITHUB_ENV
+          foreach($key in @('CL','_CL_','LINK','_LINK_')){
+            "$key=" >> $env:GITHUB_ENV
+          }
           Write-Host "NX02_WINDOWS_BUILD_SOURCE_PINS_PASS 48"
       - name: Existing supervisor worker link and loader TU compile
         id: supervisor
@@ -97,7 +103,7 @@ jobs:
           $ErrorActionPreference='Stop'
           $repo=(Resolve-Path .).Path
           $out=Join-Path $env:NX02_BUILD_ROOT 'supervisor'
-          & ./scripts/build-windows-protected-supervisor.ps1 -OutputDirectory $out -InstallerSourceRoot $repo -ClockSourceRoot $repo
+          & ./scripts/build-windows-protected-supervisor.ps1 -OutputDirectory $out -InstallerSourceRoot $repo -ClockSourceRoot $repo -BuildEvidenceDirectory $env:NX02_CFG_DIR
           if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $out 'windows-protected-supervisor-worker.exe') -PathType Leaf)){throw 'SUPERVISOR_BUILD_FAILED'}
           Write-Host 'NX02_SUPERVISOR_WORKER_COMPILE_LINK_PASS'
           Write-Host 'NX02_PROTECTED_LOADER_TU_COMPILE_PASS'
@@ -111,7 +117,7 @@ jobs:
           $env:PATH=($env:PATH -split ';' | Where-Object {$_ -and !(Test-Path -LiteralPath (Join-Path $_ 'zig.exe') -PathType Leaf)}) -join ';'
           if(Get-Command zig.exe -ErrorAction SilentlyContinue){throw 'MSVC_ONLY'}
           $out=Join-Path $env:NX02_BUILD_ROOT 'windows-job-owner.exe'
-          & ./scripts/build-windows-job-owner.ps1 -OutputPath $out
+          & ./scripts/build-windows-job-owner.ps1 -OutputPath $out -BuildEvidenceDirectory $env:NX02_CFG_DIR
           if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $out -PathType Leaf)){throw 'NWJOB6_BUILD_FAILED'}
           $digest=(Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
           if((Get-Content -LiteralPath ([IO.Path]::ChangeExtension($out,'.sha256')) -Raw).Trim() -cne $digest){throw 'NWJOB6_HASH'}
@@ -141,11 +147,28 @@ jobs:
           if($LASTEXITCODE -ne 0){throw 'CLOCK_CONFIGURE_FAILED'}
           $project=Get-Content -LiteralPath (Join-Path $dir 'build/nx_recovery_clock.vcxproj') -Raw
           if($project -notmatch '<WarningLevel>Level4</WarningLevel>' -or $project -notmatch '<TreatWarningAsError>true</TreatWarningAsError>'){throw 'CLOCK_WARNING_POLICY'}
-          & node $gyp build --directory $dir --arch=x64 --msvs_version=2022
+          foreach($flag in @('/guard:cf','/GUARD:CF','/DYNAMICBASE','/NXCOMPAT','/HIGHENTROPYVA')){
+            if(!$project.Contains($flag)){throw "CLOCK_PROJECT_OPTION $flag"}
+          }
+          if($project -notmatch '<BufferSecurityCheck>true</BufferSecurityCheck>'){throw 'CLOCK_GS'}
+          Copy-Item -LiteralPath (Join-Path $dir 'build/nx_recovery_clock.vcxproj') -Destination $env:NX02_CFG_DIR
+          & node $gyp build --directory $dir --arch=x64 --msvs_version=2022 --verbose
           if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
           $built=Join-Path $dir 'build/Release/nx_recovery_clock.node'
           if(!(Test-Path -LiteralPath $built -PathType Leaf)){throw 'CLOCK_BINARY_MISSING'}
           Copy-Item -LiteralPath $built -Destination (Join-Path $env:NX02_BUILD_ROOT 'nx_recovery_clock.node')
+          foreach($tool in @('CL','link')){
+            $logs=@(Get-ChildItem -LiteralPath (Join-Path $dir 'build') -Recurse -File -Filter "$tool.command.1.tlog")
+            if($logs.Count -ne 1){throw "CLOCK_COMMAND_LOG_COUNT $tool $($logs.Count)"}
+            $cmd=Get-Content -LiteralPath $logs[0].FullName -Raw
+            if($cmd -notmatch '(?i)/guard:cf(?:\s|$)' -or $cmd -match '(?i)/guard:cf-|/GS-|/DYNAMICBASE:NO|/NXCOMPAT:NO|/HIGHENTROPYVA:NO'){throw "CLOCK_EFFECTIVE_CFG $tool"}
+            if($tool -eq 'CL' -and ($cmd -notmatch '(?i)/W4(?:\s|$)' -or $cmd -notmatch '(?i)/WX(?:\s|$)')){throw 'CLOCK_EFFECTIVE_WARNING'}
+            if($tool -eq 'link'){
+              foreach($flag in @('/DYNAMICBASE','/NXCOMPAT','/HIGHENTROPYVA')){if($cmd -notmatch ([regex]::Escape($flag))){throw "CLOCK_EFFECTIVE_LINK $flag"}}
+            }
+            Copy-Item -LiteralPath $logs[0].FullName -Destination (Join-Path $env:NX02_CFG_DIR "$tool.command.1.tlog")
+            Write-Host "NX02_CLOCK_EFFECTIVE_COMMAND $tool $cmd"
+          }
           Write-Host 'NX02_PRECISE_CLOCK_COMPILE_LINK_PASS'
       - name: Independent unsigned inventory and SHA256 verification
         id: verified
@@ -157,7 +180,7 @@ jobs:
           $stage=Join-Path $root 'supervisor'
           $manifestPath=Join-Path $stage 'supervisor-staging-manifest.json'
           $m=Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-          if($m.domain -cne 'nexowire.protected-supervisor.staging.v1' -or $m.sourceSha -cne '0e2c19f25b618d9da158614dc1b645dfec07cd23' -or
+          if($m.domain -cne 'nexowire.protected-supervisor.staging.v1' -or $m.sourceSha -cne '41902f2ef0ffdf86116cc3bc329e98dc05e62260' -or
              $m.runtimeAuthorized -isnot [bool] -or $m.runtimeAuthorized -or
              $m.effectAuthorized -isnot [bool] -or $m.effectAuthorized -or
              $m.productionReady -isnot [bool] -or $m.productionReady){throw 'STAGING_AUTHORIZATION'}
@@ -206,6 +229,214 @@ jobs:
           Write-Host 'NX02_UNSIGNED_X64_PE_PASS 4'
           Write-Host 'NX02_BUILD_ONLY_FLAGS_FALSE PASS'
 
+      - name: CFG static evidence and compiler command custody
+        id: cfg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $cfg=$env:NX02_CFG_DIR
+          $root=$env:NX02_BUILD_ROOT
+          foreach($name in @('supervisor-build.cmd','job-owner-build.cmd')){
+            $cmd=Get-Content -LiteralPath (Join-Path $cfg $name) -Raw
+            foreach($line in ($cmd -split '\r?\n' | Where-Object {$_ -match '^cl.exe '})){
+              if($line -notmatch '(?i)/guard:cf\s' -or $line -notmatch '/GS\s' -or $line -notmatch '/W4\s' -or $line -notmatch '/WX\s'){throw "CFG_COMPILER_COMMAND $name"}
+              if($line -notmatch ' /c '){
+                foreach($flag in @('/GUARD:CF','/DYNAMICBASE','/NXCOMPAT','/HIGHENTROPYVA')){
+                  if(!$line.Contains($flag)){throw "CFG_LINK_COMMAND $name $flag"}
+                }
+              }
+              Write-Host "NX02_CFG_EXECUTED_BATCH_COMMAND $line"
+            }
+          }
+          $vswhere=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          $version=(Get-Content -LiteralPath (Join-Path $vs 'VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt') -Raw).Trim()
+          $dump=Join-Path $vs "VC/Tools/MSVC/$version/bin/Hostx64/x64/dumpbin.exe"
+          if(!(Test-Path -LiteralPath $dump)){throw 'DUMPBIN_MISSING'}
+          $images=[ordered]@{
+            'windows-protected-supervisor-worker.exe'=(Join-Path $root 'supervisor/windows-protected-supervisor-worker.exe')
+            'windows-job-owner.exe'=(Join-Path $root 'windows-job-owner.exe')
+            'windows-native-installer.exe'=(Join-Path $root 'windows-native-installer.exe')
+            'nx_recovery_clock.node'=(Join-Path $root 'nx_recovery_clock.node')
+          }
+          foreach($name in $images.Keys){
+            & $dump /headers /loadconfig $images[$name] | Set-Content -LiteralPath (Join-Path $cfg "$name.headers.txt") -Encoding utf8
+            if($LASTEXITCODE -ne 0){throw "DUMPBIN_HEADERS $name"}
+            & $dump /disasm $images[$name] | Set-Content -LiteralPath (Join-Path $cfg "$name.disasm.txt") -Encoding utf8
+            if($LASTEXITCODE -ne 0){throw "DUMPBIN_DISASM $name"}
+          }
+          foreach($name in @('supervisor-worker.obj','supervisor-protected-loader.obj','job-owner.obj')){
+            & $dump /headers /symbols /relocations /directives (Join-Path $cfg $name) | Set-Content -LiteralPath (Join-Path $cfg "$name.coff.txt") -Encoding utf8
+            if($LASTEXITCODE -ne 0){throw "DUMPBIN_COFF $name"}
+          }
+          Write-Host "NX02_CFG_COMMAND_AND_COFF_CAPTURE_PASS"
+      - name: Parse real PE load configuration and disassembled CFG calls
+        id: pe_cfg
+        shell: python
+        run: |
+          import hashlib,json,os,pathlib,re,struct
+          root=pathlib.Path(os.environ['NX02_BUILD_ROOT'])
+          cfg=pathlib.Path(os.environ['NX02_CFG_DIR'])
+          def need(x,msg):
+              if not x: raise ValueError(msg)
+          def read_pe(path):
+              b=path.read_bytes()
+              def u(off,n):
+                  need(0<=off<=len(b)-n,'PE bounds')
+                  return int.from_bytes(b[off:off+n],'little')
+              p=u(60,4); o=p+24
+              need(b[:2]==b'MZ' and u(p,4)==0x4550 and u(p+4,2)==0x8664 and u(o,2)==0x20b,'PE kind')
+              opt=u(p+20,2); need(opt>=240 and u(o+108,4)>=16,'optional size')
+              base=u(o+24,8); size=u(o+56,4); chars=u(o+70,2)
+              need(chars&0x4160==0x4160,'ASLR NX HEVA CFG '+path.name)
+              need(u(o+144,4)==0 and u(o+148,4)==0,'unsigned')
+              sections=[]
+              for i in range(u(p+6,2)):
+                  q=o+opt+40*i
+                  sections.append((u(q+12,4),u(q+8,4),u(q+20,4),u(q+16,4),u(q+36,4)))
+              def offset(r,n):
+                  need(0<=r<size and n>0 and r+n<=size,'RVA image')
+                  hits=[raw+r-va for va,vs,raw,rs,fl in sections if va<=r and r+n<=va+min(vs,rs) and raw+r-va+n<=len(b)]
+                  need(len(hits)==1,'RVA raw mapping')
+                  return hits[0]
+              def executable(r):
+                  return any(va<=r<va+min(vs,rs) and fl&0x20000000 for va,vs,raw,rs,fl in sections)
+              lc=u(o+112+10*8,4); lsize=u(o+116+10*8,4)
+              q=offset(lc,lsize); need(lsize>=148 and 148<=u(q,4)<=lsize,'LC size')
+              cookie=u(q+88,8); check=u(q+112,8); dispatch=u(q+120,8)
+              table=u(q+128,8); count=u(q+136,8); guard=u(q+144,4); stride=4+(guard>>28)
+              need(guard&0x500==0x500 and 0<count<=100000 and table>=base,'GFID metadata')
+              for v in (cookie,check,dispatch):
+                  need(v>=base,'LC pointer'); offset(v-base,8)
+              tr=offset(table-base,count*stride); ids=[u(tr+i*stride,4) for i in range(count)]
+              need(ids==sorted(set(ids)) and all(executable(r) for r in ids),'GFID target RVAs')
+              reloc=u(o+112+5*8,4); rsize=u(o+116+5*8,4)
+              need(reloc and rsize and not u(p+22,2)&1,'reloc'); offset(reloc,rsize)
+              # Match disassembled RIP-relative indirect calls/jumps to the actual load-config dispatch/check pointer VAs.
+              lines=(cfg/(path.name+'.disasm.txt')).read_text(encoding='utf-8-sig',errors='strict').splitlines()
+              hits=[]
+              for line in lines:
+                  m=re.match(r'^\s*([0-9A-Fa-f]{8,16}):\s+((?:[0-9A-Fa-f]{2}\s+)+)(.*)
+        id: evidence
+        if: ${{ success() && steps.verified.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=$env:NX02_BUILD_ROOT
+          $stage=Join-Path $root 'supervisor'
+          $out=Join-Path $env:RUNNER_TEMP 'nx02-unsigned-evidence'
+          if(Test-Path -LiteralPath $out){throw 'EVIDENCE_ROOT_EXISTS'}
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $files=[ordered]@{
+            'windows-protected-supervisor-worker.exe'=(Join-Path $stage 'windows-protected-supervisor-worker.exe')
+            'protected-supervisor-transport.py'=(Join-Path $stage 'protected-supervisor-transport.py')
+            'windows-protected-supervisor-worker-launch.h'=(Join-Path $stage 'windows-protected-supervisor-worker-launch.h')
+            'windows-protected-supervisor-service-custody.h'=(Join-Path $stage 'windows-protected-supervisor-service-custody.h')
+            'supervisor-staging-manifest.json'=(Join-Path $stage 'supervisor-staging-manifest.json')
+            'windows-job-owner.exe'=(Join-Path $root 'windows-job-owner.exe')
+            'windows-job-owner.sha256'=(Join-Path $root 'windows-job-owner.sha256')
+            'windows-native-installer.exe'=(Join-Path $root 'windows-native-installer.exe')
+            'nx_recovery_clock.node'=(Join-Path $root 'nx_recovery_clock.node')
+          }
+          $records=@(foreach($name in $files.Keys){
+            $src=Get-Item -LiteralPath $files[$name] -Force
+            if($src.PSIsContainer -or ($src.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $src.Length -le 0){throw "EVIDENCE_INPUT $name"}
+            $hash=(Get-FileHash -LiteralPath $src.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $dst=Join-Path $out $name
+            Copy-Item -LiteralPath $src.FullName -Destination $dst
+            $copy=Get-Item -LiteralPath $dst -Force
+            if($copy.PSIsContainer -or ($copy.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $copy.Length -ne $src.Length -or (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash){throw "EVIDENCE_COPY $name"}
+            [ordered]@{name=$name;length=$copy.Length;sha256=$hash}
+          })
+          if($records.Count -ne 9){throw 'EVIDENCE_COUNT'}
+          $source=(git rev-parse HEAD).Trim()
+          $tree=(git rev-parse 'HEAD^{tree}').Trim()
+          $lock=(git rev-parse 'HEAD:package-lock.json').Trim()
+          $package=(git rev-parse 'HEAD:package.json').Trim()
+          if($LASTEXITCODE -ne 0 -or $source -cne '41902f2ef0ffdf86116cc3bc329e98dc05e62260' -or $tree -cne '6aee8fab154d70c28a69b6189ee7c49b97f64830' -or $lock -cne '5693196a6f10e94980ed41ba577d59a5ac999bf3' -or $package -cne '9773d8ffaf6f1b5598598b005d5db59657abbf1a'){throw 'EVIDENCE_EXACT'}
+          $m=Get-Content -LiteralPath (Join-Path $out 'supervisor-staging-manifest.json') -Raw | ConvertFrom-Json
+          if($m.sourceSha -cne $source -or $m.runtimeAuthorized -isnot [bool] -or $m.runtimeAuthorized -or $m.effectAuthorized -isnot [bool] -or $m.effectAuthorized -or $m.productionReady -isnot [bool] -or $m.productionReady){throw 'EVIDENCE_STAGE_BINDING'}
+          $vswhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vsVersion=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion | Select-Object -First 1)
+          if($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($vsVersion)){throw 'EVIDENCE_VS_VERSION'}
+          $nodeVersion=(& node --version).Trim()
+          if($LASTEXITCODE -ne 0){throw 'EVIDENCE_NODE_VERSION'}
+          $nodeArch=(& node -p 'process.arch').Trim()
+          if($LASTEXITCODE -ne 0 -or $nodeArch -cne 'x64'){throw 'EVIDENCE_NODE_ARCH'}
+          $p=[ordered]@{
+            schema='nexowire.ai02.unsigned-build-evidence.v1'
+            sourceSha=$source;sourceTree=$tree;packageBlob=$package;lockBlob=$lock
+            workflowSha=$env:GITHUB_WORKFLOW_SHA;triggerSha=$env:GITHUB_SHA;workflowRef=$env:GITHUB_WORKFLOW_REF
+            repository=$env:GITHUB_REPOSITORY;runId=$env:GITHUB_RUN_ID;runAttempt=$env:GITHUB_RUN_ATTEMPT
+            runnerOS=$env:RUNNER_OS;runnerArch=$env:RUNNER_ARCH;imageOS=$env:ImageOS;imageVersion=$env:ImageVersion
+            visualStudioInstallationVersion=$vsVersion;nodeVersion=$nodeVersion;nodeArch=$nodeArch
+            runtimeAuthorized=$false;effectAuthorized=$false;productionReady=$false
+            files=$records
+          }
+          $p | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $out 'build-provenance.json') -Encoding utf8NoBOM
+          $all=@($files.Keys)+@('build-provenance.json')
+          $checksums=foreach($name in ($all | Sort-Object -CaseSensitive)){
+            "{0}  {1}" -f (Get-FileHash -LiteralPath (Join-Path $out $name) -Algorithm SHA256).Hash.ToLowerInvariant(),$name
+          }
+          $checksums | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding utf8NoBOM
+          if(@(Get-ChildItem -LiteralPath $out -Force).Count -ne 11){throw 'EVIDENCE_FINAL_COUNT'}
+          "NX02_EVIDENCE_DIR=$out" >> $env:GITHUB_ENV
+          Write-Host "NX02_UNSIGNED_EVIDENCE_READY $source $tree 11"
+      - name: Upload unsigned build evidence (not a release)
+        if: ${{ success() && steps.evidence.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nx02-cfg-unsigned-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.NX02_EVIDENCE_DIR }}
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14,line)
+                  if not m: continue
+                  addr=int(m[1],16); ins=bytes.fromhex(m[2])
+                  if len(ins)==6 and ins[:2] in (b'\xff\x15',b'\xff\x25') and addr+6+int.from_bytes(ins[2:], 'little',signed=True) in (check,dispatch):
+                      need(executable(addr-base),'instruction RVA')
+                      off=offset(addr-base,len(ins)); need(b[off:off+len(ins)]==ins,'instruction bytes')
+                      hits.append(line.strip())
+              result={'name':path.name,'sha256':hashlib.sha256(b).hexdigest(),'length':len(b),'dllCharacteristics':hex(chars),'guardFlags':hex(guard),'loadConfigSize':lsize,'gfidCount':count,'gfidStride':stride,'gfidRVAs':ids,'securityCookieVA':hex(cookie),'guardCheckVA':hex(check),'guardDispatchVA':hex(dispatch),'guardCallSites':hits,'guardCallCount':len(hits)}
+              print('NX02_CFG_PE',path.name,hex(chars),hex(guard),count,'guardCalls',len(hits))
+              return result
+          paths=[root/'supervisor/windows-protected-supervisor-worker.exe',root/'windows-job-owner.exe',root/'windows-native-installer.exe',root/'nx_recovery_clock.node']
+          results=[read_pe(p) for p in paths]
+          need(results[1]['guardCallCount']>0,'NWJOB6 indirect dispatch not evidenced')
+          for name in ('supervisor-worker.obj','supervisor-protected-loader.obj','job-owner.obj'):
+              b=(cfg/name).read_bytes()
+              machine,sections,timestamp,ptr,n,opts,flags=struct.unpack_from('<HHIIIHH',b)
+              need(machine==0x8664 and opts==0 and ptr+18*n<=len(b),'COFF')
+              features=[]
+              i=0
+              while i<n:
+                  off=ptr+i*18
+                  if b[off:off+8].rstrip(b'\0')==b'@feat.00':
+                      features.append(struct.unpack_from('<I',b,off+8)[0])
+                  i+=1+b[off+17]
+              need(len(features)==1 and features[0]&0x800,'COFF CFG '+name)
+              print('NX02_CFG_COFF',name,hex(features[0]))
+          result={'schema':'nexowire.ai02.cfg-static.v1','sourceSha':'41902f2ef0ffdf86116cc3bc329e98dc05e62260','sourceTree':'6aee8fab154d70c28a69b6189ee7c49b97f64830','workflowSha':os.environ['GITHUB_WORKFLOW_SHA'],'runId':os.environ['GITHUB_RUN_ID'],'runAttempt':os.environ['GITHUB_RUN_ATTEMPT'],'runtimeAuthorized':False,'effectAuthorized':False,'productionReady':False,'images':results,'scope':'MSVC static only; guard calls may be absent where no eligible indirect calls; runtime not run'}
+          (cfg/'cfg-static-report.json').write_text(json.dumps(result,indent=2)+'\n',encoding='utf-8')
+          print('NX02_CFG_METADATA_PASS 4/4')
+      - name: Bind CFG evidence to exact native artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $cfg=$env:NX02_CFG_DIR
+          $items=@(Get-ChildItem -LiteralPath $cfg -File | Sort-Object Name)
+          $rows=@(foreach($f in $items){[ordered]@{name=$f.Name;length=$f.Length;sha256=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}})
+          $manifest=[ordered]@{schema='nexowire.ai02.cfg-evidence.v1';sourceSha='41902f2ef0ffdf86116cc3bc329e98dc05e62260';sourceTree='6aee8fab154d70c28a69b6189ee7c49b97f64830';workflowSha=$env:GITHUB_WORKFLOW_SHA;runId=$env:GITHUB_RUN_ID;runAttempt=$env:GITHUB_RUN_ATTEMPT;runtimeAuthorized=$false;effectAuthorized=$false;productionReady=$false;files=$rows}
+          $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $cfg 'cfg-provenance.json') -Encoding utf8NoBOM
+          Get-ChildItem -LiteralPath $cfg -File | Sort-Object Name | ForEach-Object {"{0}  {1}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(),$_.Name} | Set-Content -LiteralPath (Join-Path $cfg 'SHA256SUMS.txt') -Encoding utf8NoBOM
+      - name: Upload CFG static evidence (not a release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: nx02-cfg-static-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.NX02_CFG_DIR }}
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
       - name: Collect exact unsigned build evidence
         id: evidence
         if: ${{ success() && steps.verified.outcome == 'success' }}
@@ -243,7 +474,7 @@ jobs:
           $tree=(git rev-parse 'HEAD^{tree}').Trim()
           $lock=(git rev-parse 'HEAD:package-lock.json').Trim()
           $package=(git rev-parse 'HEAD:package.json').Trim()
-          if($LASTEXITCODE -ne 0 -or $source -cne '0e2c19f25b618d9da158614dc1b645dfec07cd23' -or $tree -cne 'd68f1271cc001e80e537757598294e84e4269775' -or $lock -cne '5693196a6f10e94980ed41ba577d59a5ac999bf3' -or $package -cne '9773d8ffaf6f1b5598598b005d5db59657abbf1a'){throw 'EVIDENCE_EXACT'}
+          if($LASTEXITCODE -ne 0 -or $source -cne '41902f2ef0ffdf86116cc3bc329e98dc05e62260' -or $tree -cne '6aee8fab154d70c28a69b6189ee7c49b97f64830' -or $lock -cne '5693196a6f10e94980ed41ba577d59a5ac999bf3' -or $package -cne '9773d8ffaf6f1b5598598b005d5db59657abbf1a'){throw 'EVIDENCE_EXACT'}
           $m=Get-Content -LiteralPath (Join-Path $out 'supervisor-staging-manifest.json') -Raw | ConvertFrom-Json
           if($m.sourceSha -cne $source -or $m.runtimeAuthorized -isnot [bool] -or $m.runtimeAuthorized -or $m.effectAuthorized -isnot [bool] -or $m.effectAuthorized -or $m.productionReady -isnot [bool] -or $m.productionReady){throw 'EVIDENCE_STAGE_BINDING'}
           $vswhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
@@ -278,106 +509,6 @@ jobs:
         with:
           name: nx02-unsigned-build-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.NX02_EVIDENCE_DIR }}
-          if-no-files-found: error
-          overwrite: false
-          retention-days: 14
-  package:
-    name: Unsigned npm archive and static inventory (no payload execution)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 0e2c19f25b618d9da158614dc1b645dfec07cd23
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Exact package source and dependency pins
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = 0e2c19f25b618d9da158614dc1b645dfec07cd23
-          test "$(git rev-parse 'HEAD^{tree}')" = d68f1271cc001e80e537757598294e84e4269775
-          test "$(git rev-parse HEAD:package.json)" = 9773d8ffaf6f1b5598598b005d5db59657abbf1a
-          test "$(git rev-parse HEAD:package-lock.json)" = 5693196a6f10e94980ed41ba577d59a5ac999bf3
-          test "$(git rev-parse HEAD:tsconfig.release.json)" = 8d5199e379fc2f695d4b088e20012da69af3d9db
-          test "$(git rev-parse HEAD:scripts/release-review-isolation.ts)" = 08234c9abe191e274cdab49b1b574ab8eb712e62
-          test "$(git rev-parse HEAD:scripts/check-release-package.ts)" = b88d7003ad637b322ee891e7f57410e848fd1fc7
-          echo 'd8a4ecb9a0ff2edce7d590259342fe451654cb3358f6ea2e680883b9c2458fa3  package-lock.json' | sha256sum -c -
-          echo NX02_PACKAGE_EXACT_PINS_PASS
-      - name: Clean dependency installation and isolated release build
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm run typecheck
-          npm run build
-          git diff --exit-code
-          echo NX02_RELEASE_BUILD_PASS
-      - name: Real npm tarball and independent member byte inventory
-        shell: bash
-        run: |
-          set -euo pipefail
-          out="$RUNNER_TEMP/nx02-package-evidence"
-          test ! -e "$out"
-          mkdir "$out"
-          npm pack --json --pack-destination "$out" > "$out/npm-pack.json"
-          python3 - "$out" <<'PY'
-          import hashlib,json,os,pathlib,re,sys,tarfile
-          out=pathlib.Path(sys.argv[1])
-          def need(ok,why):
-              if not ok: raise ValueError(why)
-          def sha(b): return hashlib.sha256(b).hexdigest()
-          pack=json.loads((out/'npm-pack.json').read_text())
-          need(len(pack)==1,'PACK_COUNT')
-          p=pack[0]; name=p['filename']
-          need(name=='nexowire-1.0.9-exp.0.tgz','PACK_FILENAME')
-          archive=out/name
-          expected={f['path']:f['size'] for f in p['files']}
-          need(len(expected)==len(p['files'])==p['entryCount']<=5000,'PACK_DUP_OR_COUNT')
-          denied=re.compile(r'^(?:recovery-anchored-authority-review|helper-selection-lifecycle-review|windows-prelogin-native-drain-review|windows-scheduled-v6-provider-review|legacy-terminal-cas-review|legacy-terminal-cas-orchestration(?:-review)?|run-legacy-terminal-cas-review)(?:\.|$)',re.I)
-          maintenance={'scripts/Resolve-Nexowire-LegacySystemHubTask.ps1','scripts/ai03-system-dpapi-acceptance.ps1'}
-          allowed_scripts={'dist/scripts/'+n+'.js' for n in ('ai04-controlled-system-hub-cutover','ai04-prepare-system-hub-state-copy','ai04-issue-system-state-receipt','ai04-offline-migration-integrity','ai04-state-snapshot-proof','ai04-system-state-inventory')}
-          actual={}; folded=set(); total=0
-          with tarfile.open(archive,'r:gz') as tar:
-              for m in tar:
-                  need(m.isfile() and m.name.startswith('package/'),'TAR_MEMBER_TYPE')
-                  n=m.name[len('package/'):]
-                  parts=n.split('/')
-                  need(all(x and x not in ('.','..') and x==x.rstrip('. ') and '\\' not in x and ':' not in x for x in parts),'TAR_PATH')
-                  need(n not in actual and n.casefold() not in folded,'TAR_DUPLICATE')
-                  need(not any(denied.match(x) for x in parts),'TAR_REVIEW_OUTPUT')
-                  need(n in {'package.json','README.md','LICENSE','LICENSE.md','LICENSE.txt'} or n in maintenance or n in allowed_scripts or n.startswith(('dist/src/','skills/')),'TAR_NOT_ALLOWLISTED: '+n)
-                  need(not any(x.lower() in ('.env','.env.example','.nexowire','node_modules') for x in parts),'TAR_FORBIDDEN')
-                  need(n in expected and m.size==expected[n],'TAR_SIZE')
-                  total+=m.size; need(total<=16*1024*1024,'TAR_BUDGET')
-                  b=tar.extractfile(m).read()
-                  need(len(b)==m.size,'TAR_TRUNCATED')
-                  if n=='package.json':
-                      pkg=json.loads(b); need(pkg['private'] is True and pkg['version']=='1.0.9-exp.0','TAR_PACKAGE')
-                  actual[n]={'path':n,'length':len(b),'sha256':sha(b)}
-                  folded.add(n.casefold())
-          need(set(actual)==set(expected),'TAR_INVENTORY_MISMATCH')
-          need({'package.json','README.md','dist/src/cli.js',*maintenance}<=set(actual),'TAR_REQUIRED')
-          need(any(n.startswith('skills/') and n.endswith('/SKILL.md') for n in actual),'TAR_SKILLS')
-          need(total==p['unpackedSize'],'TAR_TOTAL')
-          raw=archive.read_bytes()
-          need(len(raw)==p['size'],'TAR_PACKED_SIZE')
-          inventory={'schema':'nexowire.ai02.unsigned-package-evidence.v1','sourceSha':'0e2c19f25b618d9da158614dc1b645dfec07cd23','sourceTree':'d68f1271cc001e80e537757598294e84e4269775','packageBlob':'9773d8ffaf6f1b5598598b005d5db59657abbf1a','lockBlob':'5693196a6f10e94980ed41ba577d59a5ac999bf3','workflowSha':os.environ['GITHUB_WORKFLOW_SHA'],'runId':os.environ['GITHUB_RUN_ID'],'runAttempt':os.environ['GITHUB_RUN_ATTEMPT'],'runtimeAuthorized':False,'effectAuthorized':False,'productionReady':False,'archive':{'name':name,'length':len(raw),'sha256':sha(raw)},'entryCount':len(actual),'unpackedSize':total,'files':[actual[k] for k in sorted(actual)]}
-          (out/'package-inventory.json').write_text(json.dumps(inventory,indent=2)+'\n')
-          files=[archive,out/'npm-pack.json',out/'package-inventory.json']
-          (out/'SHA256SUMS.txt').write_text(''.join(sha(f.read_bytes())+'  '+f.name+'\n' for f in files))
-          need(len(list(out.iterdir()))==4,'PACKAGE_EVIDENCE_COUNT')
-          print('NX02_UNSIGNED_PACKAGE_INVENTORY_PASS',len(actual),total,sha(raw))
-          PY
-          git diff --exit-code
-          echo "NX02_PACKAGE_EVIDENCE_DIR=$out" >> "$GITHUB_ENV"
-      - name: Upload unsigned npm archive evidence (not a release)
-        uses: actions/upload-artifact@v4
-        with:
-          name: nx02-unsigned-package-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.NX02_PACKAGE_EVIDENCE_DIR }}
           if-no-files-found: error
           overwrite: false
           retention-days: 14
