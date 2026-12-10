@@ -1,6 +1,8 @@
 {
   "extends": "./tsconfig.json",
   "exclude": [
-    "src/security/recovery-anchored-authority-review.ts"
+    "src/security/recovery-anchored-authority-review.ts",
+    "src/security/windows-prelogin-native-drain-review.ts",
+    "src/agent/windows-scheduled-v6-provider-review.ts"
   ]
 }

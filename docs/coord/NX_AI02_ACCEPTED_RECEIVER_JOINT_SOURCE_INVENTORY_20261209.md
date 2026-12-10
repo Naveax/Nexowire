@@ -1,6 +1,6 @@
-# AI02 final joint source inventory — 2026-12-09
+# AI02 final joint source inventory — 2026-12-10
 
-Status: ASSEMBLED_SOURCE_ONLY / NOT_COMPILED_NATIVE / AUTHENTICATED_HOST_BLOCKED / PRODUCTION_NO_GO.
+Status: SECURE_ASSEMBLED_SOURCE / NEW_EXACT_BUILD_PENDING / AUTHENTICATED_HOST_BLOCKED / PRODUCTION_NO_GO.
 This document records actual selected blobs assembled on the AI02 owner branch. It is not a compiled build, grant, dispatcher, test adapter, or approval.
 
 ## Exact owner heads
@@ -11,7 +11,8 @@ This document records actual selected blobs assembled on the AI02 owner branch. 
 | AI01 | `a6d09a325cb7cd888b4601e13ab4c98e89de2988` | Latest original receipt handoff and worker retirement LAB delta |
 | AI05 | `a466159a25110463b8902a0393e3ddb02eeca3f4` | Native readback/Helper union and retained thread/final STOP LAB |
 | AI07 | `68b7647d354b7d062937f5817bfa2ec99b9b39a9` | Worker, held IO, publisher, immutable receipt ingress and single-parse wire |
-| AI04 | `a84cd3cdd1f02036cfd8b81c2789401c9e7c3ffa` | Exact accepted dependency remediation, 9e19abad lock |
+| AI04 | `e2cc7ee83a0fc4963f865b024bc88f3650abc667` | Scoped cross-spawn 7.1.2 remediation; full/prod audit zero on donor |
+| AI05 release isolation | `27984084bf2316976cb78b65e632af81e6342d86` | Four accepted package/isolation paths only |
 | Canonical | `5d03f105b5a67960f3a7d3468cf03a1fe061c7c2` | FROZEN draft/unmerged, AI00 fan-in only |
 
 ## Native candidate root (assembled source-only)
@@ -69,8 +70,11 @@ The stage script compiles the worker and a loader translation unit, then stages 
 | sql/scheduled-agent-v6-use-ledger.sql | AI02 = AI05 | 89c5bbb576a12c945c2413ea78fe36c54d2170dc |
 | src/hub/system-hub-state-cutover.ts | AI05 | 8dd68e4f9b6a5c08e50343d9518d969e68a28e4a |
 | src/security/recovery-runtime-clock.ts | AI02 | ebc7a534ecda96428d0b2f726cc1df70e06d674b |
-| package.json | AI02 = AI04 = AI05 | c63eb0fcdf4898a6953f29b97217872159054ede |
-| package-lock.json | AI04 | 9e19abadac9830ce1f0ab62258be6c42b9c021b1 |
+| package.json | AI05 isolation | 9773d8ffaf6f1b5598598b005d5db59657abbf1a |
+| package-lock.json | AI04 | 5693196a6f10e94980ed41ba577d59a5ac999bf3 |
+| tsconfig.release.json | AI05 isolation | 8d5199e379fc2f695d4b088e20012da69af3d9db |
+| scripts/release-review-isolation.ts | AI05 isolation | 08234c9abe191e274cdab49b1b574ab8eb712e62 |
+| scripts/check-release-package.ts | AI05 isolation | b88d7003ad637b322ee891e7f57410e848fd1fc7 |
 
 Keep the AI02 Windows factory: the AI07 donor factory drops contentBase64. No wholesale owner-tree import. Preserve payload, immutable signed receipt/commit, original claim, pending recovery, Helper scope and runtime drain. New wire freezes parsed binding/lease/intent and uses captured contentBase64/first through existing publisher call; new store snapshots direct ingress and retains same-descriptor barrier. No new capability, signature schema or activation.
 
@@ -105,3 +109,7 @@ Keep the AI02 Windows factory: the AI07 donor factory drops contentBase64. No wh
 3. Scheduler: existing registered provider review binds distinct FORWARD/RELEASE roles and current registration; nativeCustodyVerified/activation/release flags remain false. Actual independent registration, unique boot epoch (not bootId inference), exact signed task identity, original retained task/process/thread/job and assignment, authenticated suspend-count and fresh release authority, durable consumption and restore-independent checkpoint must precede existing resume. Legacy verified.ok marker, local NWJOB6 and post-call ResumeThread result are not independent release proof. No new resume call.
 4. Build root: actual original signed host dispatcher/entrypoint, full verified Node/Python/native/module/dependency manifest and signature/anchor, original producer/codec/key/enrollment linkage, actual role-specific CORE/Helper/Transfer authority and three listeners, independent permanent fence/restore continuity remain missing. AI01/AI03 actual host owner delivery and AI05 scheduled owner delivery required. Existing generic operation-specific consume denial and anchored three-listener hard denial remain.
 5. Joint gate: only AI02 initiates new affected exact joint after actual authenticated host and scoped independent owner acceptance; check current refs/diffs/active run first, use one exact candidate root, typecheck and only newly affected cases. Verify current build pins and actual independent settlement/finish or fail closed. No Windows joint or activation now. Canonical frozen, CORE=false, product0/6 installer0/4, production NO-GO.
+
+## 2026-12-10 secure assembly delta (supersedes historical dependency/build status above)
+
+AI00 acceptance https://github.com/Naveax/Nexowire/pull/1388#issuecomment-7584919814. Exactly five product/package paths selected from the accepted donors, no donor tree merge. AI04 lock 5693196a6f10e94980ed41ba577d59a5ac999bf3 SHA256 d8a4ecb9a0ff2edce7d590259342fe451654cb3358f6ea2e680883b9c2458fa3, only cross-spawn version/resolved/integrity changed. Donor 48536933394 5/5 SUCCESS, 140 scoped executions and full/prod audit zero; combined exact audit pending AI04. AI05 48537363278/job149120131334 1/1 PASS on old lock overlay, four paths selected exactly. The scheduled provider review remains source-only and excluded from release outputs; drain-review remains absent. Historical Windows build 48325035638 succeeded for old source 7188ab1, no downloadable binary artifact. New exact build and package archive evidence pending; no installed CLI/payload execution, no signing, no service or device changes. Historical AI02 TAP 13 unchanged. Canonical frozen, runtimeAuthorized=false, effectAuthorized=false, productionReady=false, CORE=false, production NO-GO.
