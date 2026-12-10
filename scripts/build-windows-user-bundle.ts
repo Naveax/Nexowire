@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { promises as fs, readFileSync } from 'node:fs';
+import { constants, promises as fs, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { windowsShortcutInterop } from './windows-shortcut-interop.js';
 import { assertNoReviewOutputs } from './release-review-isolation.js';
+import { assertWindowsReleasePe } from './assert-windows-release-pe.js';
+import { assertWindowsReleaseArchiveReceipt, windowsReleaseArchiveReadbackPowerShell } from './windows-release-archive.js';
 
 interface BundleOptions {
   outputDir: string;
@@ -32,10 +34,11 @@ function fail(message: string): never {
 function run(
   command: string,
   args: readonly string[],
-  options: { cwd?: string } = {},
+  options: { cwd?: string; maxBuffer?: number } = {},
 ): string {
   const result = spawnSync(command, [...args], {
     cwd: options.cwd ?? process.cwd(),
+    maxBuffer: options.maxBuffer ?? 1024 * 1024,
     encoding: 'utf8',
     windowsHide: true,
   });
@@ -54,7 +57,7 @@ function run(
   return result.stdout ?? '';
 }
 
-function runPowerShell(script: string): string {
+function runPowerShell(script: string, maxBuffer?: number): string {
   return run(
     process.env.SystemRoot
       ? path.join(
@@ -74,6 +77,7 @@ function runPowerShell(script: string): string {
       '-Command',
       script,
     ],
+    {maxBuffer},
   );
 }
 
@@ -398,8 +402,19 @@ export function assertWindowsJobPostSigningDigest(
   }
 }
 
+/** Bind the PE policy to the exact bytes checked against the existing digest gate. */
+export function assertWindowsReleaseJobBytes(
+  bytes: Buffer, manifest: string, approved?: string,
+): string {
+  const digest=createHash('sha256').update(bytes).digest('hex');
+  assertWindowsJobPostSigningDigest(digest,manifest,approved);
+  assertWindowsReleasePe(bytes);
+  return digest;
+}
+
 export function assertTrustedWindowsJobPublisher(
   root: string, env: NodeJS.ProcessEnv = process.env,
+  staged?: {helperSource:string;manifestPath:string},
 ): string | undefined {
   // PR bundles are unsigned staging artifacts, never release authorization.
   if (env.GITHUB_REF_TYPE !== 'tag') return undefined;
@@ -419,8 +434,8 @@ export function assertTrustedWindowsJobPublisher(
       path.win32.basename(signTool).toLowerCase() !== 'signtool.exe') {
     fail('WINDOWS_JOB_SIGNED_RELEASE_POLICY_NOT_CONFIGURED');
   }
-  const helperSource = path.join(root, 'native', 'windows-job-owner.exe');
-  const manifestPath = path.join(root, 'native', 'windows-job-owner.sha256');
+  const helperSource = staged?.helperSource ?? path.join(root, 'native', 'windows-job-owner.exe');
+  const manifestPath = staged?.manifestPath ?? path.join(root, 'native', 'windows-job-owner.sha256');
   const verifyBytes = () => assertWindowsJobPostSigningDigest(
     createHash('sha256').update(readFileSync(helperSource)).digest('hex'),
     readFileSync(manifestPath, 'utf8'),
@@ -470,8 +485,11 @@ export async function buildWindowsUserBundle(
   const approvedJobDigest = assertTrustedWindowsJobPublisher(root);
   const jobSource = path.join(root, 'native', 'windows-job-owner.exe');
   const jobManifest = await fs.readFile(path.join(root, 'native', 'windows-job-owner.sha256'), 'utf8');
-  const jobDigest = await sha256File(jobSource);
-  assertWindowsJobPostSigningDigest(jobDigest, jobManifest, approvedJobDigest);
+  // One byte snapshot feeds both the hash/PE gate and the private staging copy.
+  // The tagged publisher gate above remains mandatory and is repeated on
+  // the actual staged helper; neither CFG nor a local checksum is authorization.
+  const jobBytes = await fs.readFile(jobSource);
+  const jobDigest = assertWindowsReleaseJobBytes(jobBytes,jobManifest,approvedJobDigest);
 
   const cli = path.join(root, 'dist', 'src', 'cli.js');
   await fs.access(cli);
@@ -502,16 +520,14 @@ export async function buildWindowsUserBundle(
     // Fail the release rather than shipping a silently unmanaged shell.
     const bundledJobOwner=path.join(appRoot,'dist','native','windows-job-owner.exe');
     await fs.mkdir(path.dirname(bundledJobOwner),{recursive:true});
-    await fs.copyFile(jobSource,bundledJobOwner);
-    // Bind the staged bytes to the verified post-signing digest, not a stale
-    // pre-signing build checksum or a mutable adjacent manifest.
-    const bundledJobDigest = await sha256File(bundledJobOwner);
-    assertWindowsJobPostSigningDigest(bundledJobDigest, jobManifest, jobDigest);
-    await fs.writeFile(
-      path.join(appRoot, 'dist', 'native', 'windows-job-owner.sha256'),
-      bundledJobDigest + '\n',
-      'utf8',
-    );
+    assertWindowsReleaseJobBytes(await fs.readFile(jobSource),jobManifest,jobDigest);
+    await fs.writeFile(bundledJobOwner,jobBytes,{flag:'wx'});
+    const bundledJobDigest=assertWindowsReleaseJobBytes(await fs.readFile(bundledJobOwner),jobManifest,jobDigest);
+    const bundledJobManifest=path.join(appRoot,'dist','native','windows-job-owner.sha256');
+    await fs.writeFile(bundledJobManifest,bundledJobDigest+'\n',{encoding:'utf8',flag:'wx'});
+    assert.equal(assertTrustedWindowsJobPublisher(root,process.env,{
+      helperSource:bundledJobOwner,manifestPath:bundledJobManifest,
+    }),approvedJobDigest,'WINDOWS_JOB_PUBLISHER_POLICY_DRIFT');
     await copyTree(
       path.join(root, 'skills'),
       path.join(appRoot, 'skills'),
@@ -594,19 +610,37 @@ export async function buildWindowsUserBundle(
     );
 
     await assertNoReviewOutputs(appRoot);
-    const payloadZip = path.join(
-      options.outputDir,
-      'Nexowire-Windows-x64.zip',
-    );
+    // Recheck the original and staged bytes immediately before archiving.
+    // The archive reader then verifies the actual compressed member bytes,
+    // not just the staging pathname or a dry-run inventory.
+    const verifyCorrespondence=async()=>{
+      assert.equal(await fs.readFile(path.join(root,'native','windows-job-owner.sha256'),'utf8'),jobManifest,'WINDOWS_JOB_SOURCE_MANIFEST_DRIFT');
+      assertWindowsReleaseJobBytes(await fs.readFile(jobSource),jobManifest,jobDigest);
+      assert.equal(await fs.readFile(bundledJobManifest,'utf8'),jobDigest+'\n','WINDOWS_JOB_STAGE_MANIFEST_DRIFT');
+      assertWindowsReleaseJobBytes(await fs.readFile(bundledJobOwner),jobManifest,jobDigest);
+    };
+    await verifyCorrespondence();
+    const payloadZip = path.join(options.outputDir,'Nexowire-Windows-x64.zip');
+    const privateZip=path.join(tempRoot,'verified-payload.zip');
     runPowerShell(
       'Compress-Archive -LiteralPath ' +
         psLiteral(payloadRoot) +
         ' -DestinationPath ' +
-        psLiteral(payloadZip) +
-        ' -CompressionLevel Optimal -Force',
+        psLiteral(privateZip) +
+        ' -CompressionLevel Optimal',
     );
-    const payloadSha256 =
-      await sha256File(payloadZip);
+    const receipt:unknown=JSON.parse(runPowerShell(windowsReleaseArchiveReadbackPowerShell(privateZip),32*1024*1024));
+    const payloadSha256=assertWindowsReleaseArchiveReceipt(receipt,jobDigest);
+    await verifyCorrespondence();
+    assert.equal(await sha256File(privateZip),payloadSha256,'WINDOWS_RELEASE_ARCHIVE_DRIFT');
+    // No public payload or installer script until the real archive passes.
+    await fs.copyFile(privateZip,payloadZip,constants.COPYFILE_EXCL);
+    try {
+      assert.equal(await sha256File(payloadZip),payloadSha256,'WINDOWS_RELEASE_ARCHIVE_COPY_DRIFT');
+    } catch(error) {
+      await fs.rm(payloadZip,{force:true});
+      throw error;
+    }
 
     const setupScript = path.join(
       options.outputDir,

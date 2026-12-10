@@ -14,6 +14,17 @@ export function assertReleaseReviewPaths(paths: Iterable<string>): void {
         /^(?:legacy-terminal-cas-review|legacy-terminal-cas-orchestration(?:-review)?|run-legacy-terminal-cas-review)(?:\.|$)/.test(p))) {
       throw Error('RELEASE_REVIEW_OUTPUT_FORBIDDEN: ' + value);
     }
+    // The only CMD exception is a dependency-generated npm .bin shim in
+    // a Windows payload, never a build command in our distributed sources.
+    const npmShim = parts[0] === 'nexowire' && parts[1] === 'app' &&
+      parts[2] === 'node_modules' && parts[3] === '.bin' && parts.length === 5 &&
+      parts[4] === 'node-which.cmd'; // sole production dependency bin in the accepted lock
+    if (parts.some(p => /\.(?:obj|tlog|vcxproj|coff\.txt|disasm\.txt|headers\.txt)$/.test(p) ||
+        /^(?:cfg-static-report\.json|cfg-provenance\.json|build-provenance\.json|supervisor-staging-manifest\.json|sha256sums\.txt|cfg-evidence|nx02-unsigned-evidence|nx02-ci-build-evidence)$/.test(p)) ||
+        (!npmShim && parts.some(p => /\.cmd$/.test(p))) ||
+        parts.some(p => /^(?:job-owner-build|supervisor-build|job-build-[a-f0-9]+)\.cmd$/.test(p))) {
+      throw Error('RELEASE_DIAGNOSTIC_OUTPUT_FORBIDDEN: ' + value);
+    }
   }
 }
 
@@ -52,6 +63,8 @@ export async function assertNoReviewOutputs(root: string): Promise<void> {
     }
   }
   await walk(runtime);
+  const skills=path.join(root,'skills');
+  if(await directoryOrMissing(skills))await walk(skills);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

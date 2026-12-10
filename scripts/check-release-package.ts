@@ -87,6 +87,24 @@ assert.deepEqual(packageJson.files, [
   'scripts/ai03-system-dpapi-acceptance.ps1',
   'skills',
   'README.md',
+  '!**/*.[oO][bB][jJ]',
+  '!**/*.[cC][mM][dD]',
+  '!**/*.[tT][lL][oO][gG]',
+  '!**/*.[vV][cC][xX][pP][rR][oO][jJ]',
+  '!**/*.[cC][oO][fF][fF].[tT][xX][tT]',
+  '!**/*.[dD][iI][sS][aA][sS][mM].[tT][xX][tT]',
+  '!**/*.[hH][eE][aA][dD][eE][rR][sS].[tT][xX][tT]',
+  '!**/[cC][fF][gG]-[sS][tT][aA][tT][iI][cC]-[rR][eE][pP][oO][rR][tT].[jJ][sS][oO][nN]',
+  '!**/[cC][fF][gG]-[pP][rR][oO][vV][eE][nN][aA][nN][cC][eE].[jJ][sS][oO][nN]',
+  '!**/[bB][uU][iI][lL][dD]-[pP][rR][oO][vV][eE][nN][aA][nN][cC][eE].[jJ][sS][oO][nN]',
+  '!**/[sS][uU][pP][eE][rR][vV][iI][sS][oO][rR]-[sS][tT][aA][gG][iI][nN][gG]-[mM][aA][nN][iI][fF][eE][sS][tT].[jJ][sS][oO][nN]',
+  '!**/[sS][hH][aA]256[sS][uU][mM][sS].[tT][xX][tT]',
+  '!**/[cC][fF][gG]-[eE][vV][iI][dD][eE][nN][cC][eE]',
+  '!**/[cC][fF][gG]-[eE][vV][iI][dD][eE][nN][cC][eE]/**',
+  '!**/[nN][xX]02-[uU][nN][sS][iI][gG][nN][eE][dD]-[eE][vV][iI][dD][eE][nN][cC][eE]',
+  '!**/[nN][xX]02-[uU][nN][sS][iI][gG][nN][eE][dD]-[eE][vV][iI][dD][eE][nN][cC][eE]/**',
+  '!**/[nN][xX]02-[cC][iI]-[bB][uU][iI][lL][dD]-[eE][vV][iI][dD][eE][nN][cC][eE]',
+  '!**/[nN][xX]02-[cC][iI]-[bB][uU][iI][lL][dD]-[eE][vV][iI][dD][eE][nN][cC][eE]/**',
 ]);
 
 await assertNoReviewOutputs(root);
@@ -235,7 +253,16 @@ try {
   ) as PackResult[];
   assert.equal(actualPack.length, 1);
   assertReleaseReviewPaths(actualPack[0]!.files.map(file => file.path));
-  const tarball = path.join(packDir, actualPack[0]!.filename);
+  const archiveName=actualPack[0]!.filename;
+  assert.equal(path.basename(archiveName),archiveName,'RELEASE_ARCHIVE_NAME_UNSAFE');
+  const tarball = path.join(packDir, archiveName);
+  // npm's JSON inventory is not the archive itself. Reject an actual
+  // diagnostic/review entry or inventory discrepancy before consumer install.
+  const members=run('tar',['-tzf',tarball]).split(/\r?\n/).filter(Boolean);
+  assertReleaseReviewPaths(members);
+  const declared=actualPack[0]!.files.map(file=>'package/'+file.path);
+  assert.equal(new Set(members).size,members.length,'RELEASE_ARCHIVE_DUPLICATE_MEMBER');
+  assert.deepEqual([...members].sort(),[...declared].sort(),'RELEASE_ARCHIVE_INVENTORY_MISMATCH');
 
   const installArgs = [
     'install',

@@ -70,11 +70,11 @@ The stage script compiles the worker and a loader translation unit, then stages 
 | sql/scheduled-agent-v6-use-ledger.sql | AI02 = AI05 | 89c5bbb576a12c945c2413ea78fe36c54d2170dc |
 | src/hub/system-hub-state-cutover.ts | AI05 | 8dd68e4f9b6a5c08e50343d9518d969e68a28e4a |
 | src/security/recovery-runtime-clock.ts | AI02 | ebc7a534ecda96428d0b2f726cc1df70e06d674b |
-| package.json | AI05 isolation | 9773d8ffaf6f1b5598598b005d5db59657abbf1a |
+| package.json | AI05 hardened release donor | b7f7b4e238cd35f4ef076c34a3c2fb7fc3a4263c |
 | package-lock.json | AI04 | 5693196a6f10e94980ed41ba577d59a5ac999bf3 |
 | tsconfig.release.json | AI05 isolation | 8d5199e379fc2f695d4b088e20012da69af3d9db |
-| scripts/release-review-isolation.ts | AI05 isolation | 08234c9abe191e274cdab49b1b574ab8eb712e62 |
-| scripts/check-release-package.ts | AI05 isolation | b88d7003ad637b322ee891e7f57410e848fd1fc7 |
+| scripts/release-review-isolation.ts | AI05 hardened release donor | eea6791d572b99351580c6e799d3be89f819f5ee |
+| scripts/check-release-package.ts | AI05 hardened release donor | 47995b4ad54b15905f21fc8da4b13aa144eb8c38 |
 
 Keep the AI02 Windows factory: the AI07 donor factory drops contentBase64. No wholesale owner-tree import. Preserve payload, immutable signed receipt/commit, original claim, pending recovery, Helper scope and runtime drain. New wire freezes parsed binding/lease/intent and uses captured contentBase64/first through existing publisher call; new store snapshots direct ingress and retains same-descriptor barrier. No new capability, signature schema or activation.
 
@@ -126,3 +126,15 @@ AI04 7588118345 and AI08 7588180406. Prior accepted source 41902f2ef0ffdf86116cc
 | test/ai02/cfg_dispatch_scan.py | AI02 CI-only source/test | da0848d6fe56b593244d59d19c2cb16ad0b90906 |
 | test/ai02/test_cfg_dispatch_scan.py | AI02 CI-only source/test | 2b45ece086de8a0a7e4c9ef72c7c167cd98c684d |
 | test/ai02/nx02-ci-build-evidence-negative.ps1 | AI02 CI-only source/test | 1da6dc0f5fb83c291766582744ee31b454b9dc22 |
+
+## 2026-12-10 AI00 hardened source union (source only)
+
+Selected exact AI02 donor 0fa4002955deb66d50f444b829854c1d1a4bb7f0 and eight paths of AI05 donor eed9cfb68b86e26bad49ab15d7f84feeb14d9646, official records 7588664440 and 7589112221. No overlap in changed paths relative to 41902f2ef0ffdf86116cc3bc329e98dc05e62260. The three package/isolation rows above are superseded by the hardened donor values. Existing historical acceptance remains bound to its old exact. Package script and files allowlist changed; dependency declarations and lock unchanged. Prepared negative tests not yet executed. Windows hosted build-only and unsigned npm packaging only; no product/consumer runtime, install, signing, release or live host. Canonical frozen, CORE=false, runtimeAuthorized=false, effectAuthorized=false, productionReady=false.
+
+| Path | Select from | Exact Git blob |
+|---|---|---|
+| scripts/build-windows-user-bundle.ts | AI05 hardened release donor | 85b34acf3bcb233d888d6c3e9be4b6d474d741c0 |
+| scripts/assert-windows-release-pe.ts | AI05 hardened release donor | 57e43b811518c66789bac81e461f9d44564ca63a |
+| scripts/windows-release-archive.ts | AI05 hardened release donor | 438a66f7f65c352c15a4ab2b527d0149e5e73ed2 |
+| test/ai05/hardened-release-enforcement.test.ts | AI05 hardened release donor | b7eeafec9038d26e84d33944c2eb0935f0806983 |
+| docs/coord/NX_AI05_HARDENED_RELEASE_ENFORCEMENT_20261210.md | AI05 hardened release donor | 0316037b03bfb3330c73897e223619e6fdf6e917 |
