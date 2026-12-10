@@ -316,81 +316,7 @@ jobs:
               lines=(cfg/(path.name+'.disasm.txt')).read_text(encoding='utf-8-sig',errors='strict').splitlines()
               hits=[]
               for line in lines:
-                  m=re.match(r'^\s*([0-9A-Fa-f]{8,16}):\s+((?:[0-9A-Fa-f]{2}\s+)+)(.*)
-        id: evidence
-        if: ${{ success() && steps.verified.outcome == 'success' }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference='Stop'
-          $root=$env:NX02_BUILD_ROOT
-          $stage=Join-Path $root 'supervisor'
-          $out=Join-Path $env:RUNNER_TEMP 'nx02-unsigned-evidence'
-          if(Test-Path -LiteralPath $out){throw 'EVIDENCE_ROOT_EXISTS'}
-          New-Item -ItemType Directory -Path $out | Out-Null
-          $files=[ordered]@{
-            'windows-protected-supervisor-worker.exe'=(Join-Path $stage 'windows-protected-supervisor-worker.exe')
-            'protected-supervisor-transport.py'=(Join-Path $stage 'protected-supervisor-transport.py')
-            'windows-protected-supervisor-worker-launch.h'=(Join-Path $stage 'windows-protected-supervisor-worker-launch.h')
-            'windows-protected-supervisor-service-custody.h'=(Join-Path $stage 'windows-protected-supervisor-service-custody.h')
-            'supervisor-staging-manifest.json'=(Join-Path $stage 'supervisor-staging-manifest.json')
-            'windows-job-owner.exe'=(Join-Path $root 'windows-job-owner.exe')
-            'windows-job-owner.sha256'=(Join-Path $root 'windows-job-owner.sha256')
-            'windows-native-installer.exe'=(Join-Path $root 'windows-native-installer.exe')
-            'nx_recovery_clock.node'=(Join-Path $root 'nx_recovery_clock.node')
-          }
-          $records=@(foreach($name in $files.Keys){
-            $src=Get-Item -LiteralPath $files[$name] -Force
-            if($src.PSIsContainer -or ($src.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $src.Length -le 0){throw "EVIDENCE_INPUT $name"}
-            $hash=(Get-FileHash -LiteralPath $src.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            $dst=Join-Path $out $name
-            Copy-Item -LiteralPath $src.FullName -Destination $dst
-            $copy=Get-Item -LiteralPath $dst -Force
-            if($copy.PSIsContainer -or ($copy.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $copy.Length -ne $src.Length -or (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash){throw "EVIDENCE_COPY $name"}
-            [ordered]@{name=$name;length=$copy.Length;sha256=$hash}
-          })
-          if($records.Count -ne 9){throw 'EVIDENCE_COUNT'}
-          $source=(git rev-parse HEAD).Trim()
-          $tree=(git rev-parse 'HEAD^{tree}').Trim()
-          $lock=(git rev-parse 'HEAD:package-lock.json').Trim()
-          $package=(git rev-parse 'HEAD:package.json').Trim()
-          if($LASTEXITCODE -ne 0 -or $source -cne '41902f2ef0ffdf86116cc3bc329e98dc05e62260' -or $tree -cne '6aee8fab154d70c28a69b6189ee7c49b97f64830' -or $lock -cne '5693196a6f10e94980ed41ba577d59a5ac999bf3' -or $package -cne '9773d8ffaf6f1b5598598b005d5db59657abbf1a'){throw 'EVIDENCE_EXACT'}
-          $m=Get-Content -LiteralPath (Join-Path $out 'supervisor-staging-manifest.json') -Raw | ConvertFrom-Json
-          if($m.sourceSha -cne $source -or $m.runtimeAuthorized -isnot [bool] -or $m.runtimeAuthorized -or $m.effectAuthorized -isnot [bool] -or $m.effectAuthorized -or $m.productionReady -isnot [bool] -or $m.productionReady){throw 'EVIDENCE_STAGE_BINDING'}
-          $vswhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $vsVersion=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion | Select-Object -First 1)
-          if($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($vsVersion)){throw 'EVIDENCE_VS_VERSION'}
-          $nodeVersion=(& node --version).Trim()
-          if($LASTEXITCODE -ne 0){throw 'EVIDENCE_NODE_VERSION'}
-          $nodeArch=(& node -p 'process.arch').Trim()
-          if($LASTEXITCODE -ne 0 -or $nodeArch -cne 'x64'){throw 'EVIDENCE_NODE_ARCH'}
-          $p=[ordered]@{
-            schema='nexowire.ai02.unsigned-build-evidence.v1'
-            sourceSha=$source;sourceTree=$tree;packageBlob=$package;lockBlob=$lock
-            workflowSha=$env:GITHUB_WORKFLOW_SHA;triggerSha=$env:GITHUB_SHA;workflowRef=$env:GITHUB_WORKFLOW_REF
-            repository=$env:GITHUB_REPOSITORY;runId=$env:GITHUB_RUN_ID;runAttempt=$env:GITHUB_RUN_ATTEMPT
-            runnerOS=$env:RUNNER_OS;runnerArch=$env:RUNNER_ARCH;imageOS=$env:ImageOS;imageVersion=$env:ImageVersion
-            visualStudioInstallationVersion=$vsVersion;nodeVersion=$nodeVersion;nodeArch=$nodeArch
-            runtimeAuthorized=$false;effectAuthorized=$false;productionReady=$false
-            files=$records
-          }
-          $p | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $out 'build-provenance.json') -Encoding utf8NoBOM
-          $all=@($files.Keys)+@('build-provenance.json')
-          $checksums=foreach($name in ($all | Sort-Object -CaseSensitive)){
-            "{0}  {1}" -f (Get-FileHash -LiteralPath (Join-Path $out $name) -Algorithm SHA256).Hash.ToLowerInvariant(),$name
-          }
-          $checksums | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding utf8NoBOM
-          if(@(Get-ChildItem -LiteralPath $out -Force).Count -ne 11){throw 'EVIDENCE_FINAL_COUNT'}
-          "NX02_EVIDENCE_DIR=$out" >> $env:GITHUB_ENV
-          Write-Host "NX02_UNSIGNED_EVIDENCE_READY $source $tree 11"
-      - name: Upload unsigned build evidence (not a release)
-        if: ${{ success() && steps.evidence.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: nx02-cfg-unsigned-build-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.NX02_EVIDENCE_DIR }}
-          if-no-files-found: error
-          overwrite: false
-          retention-days: 14,line)
+                  m=re.match(r'^\s*([0-9A-Fa-f]{8,16}):\s+((?:[0-9A-Fa-f]{2}\s+)+)(.*)$',line)
                   if not m: continue
                   addr=int(m[1],16); ins=bytes.fromhex(m[2])
                   if len(ins)==6 and ins[:2] in (b'\xff\x15',b'\xff\x25') and addr+6+int.from_bytes(ins[2:], 'little',signed=True) in (check,dispatch):
@@ -507,7 +433,7 @@ jobs:
         if: ${{ success() && steps.evidence.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: nx02-unsigned-build-${{ github.run_id }}-${{ github.run_attempt }}
+          name: nx02-cfg-unsigned-build-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.NX02_EVIDENCE_DIR }}
           if-no-files-found: error
           overwrite: false
