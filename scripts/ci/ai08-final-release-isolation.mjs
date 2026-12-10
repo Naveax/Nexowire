@@ -12,17 +12,20 @@ assert.equal(process.env.RUNNER_ENVIRONMENT,'github-hosted');
 assert.match(expected??'',/^[a-f0-9]{40}$/);
 assert.equal(git('rev-parse','HEAD'),expected);
 assert.equal(git('status','--porcelain','--untracked-files=no'),'');
+// Pending final AI02 union: accepted donor pins deliberately reject the older checkout.
 const pins=Object.freeze({
-  "package.json": "c63eb0fcdf4898a6953f29b97217872159054ede",
-  "tsconfig.release.json": "59c42b02f8dde25cc637c8669c7676b3021797b2",
-  "scripts/release-review-isolation.ts": "9ba606507ece6ab471847d6666cd533e7941284f",
-  "scripts/check-release-package.ts": "6b9d9eea815abea3901802e73c267fcb66fe708b",
+  "package-lock.json": "5693196a6f10e94980ed41ba577d59a5ac999bf3",
+  "src/agent/windows-scheduled-v6-provider-review.ts": "c4face81329298b75f77ea6213dccd54ddaa8154",
+  "package.json": "9773d8ffaf6f1b5598598b005d5db59657abbf1a",
+  "tsconfig.release.json": "8d5199e379fc2f695d4b088e20012da69af3d9db",
+  "scripts/release-review-isolation.ts": "08234c9abe191e274cdab49b1b574ab8eb712e62",
+  "scripts/check-release-package.ts": "b88d7003ad637b322ee891e7f57410e848fd1fc7",
   "scripts/build-windows-user-bundle.ts": "8defd0ce4766d430a206348e8c7771ca135ca395",
   "test/release-review-isolation.test.ts": "b4a738cc3de530be897fa7e1f425242554e00fca",
   "src/security/recovery-anchored-authority-review.ts": "417a1265dd6097ffedd01286aa58c07a2bbc0257",
   "src/security/recovery-authority-contract.ts": "73d92a65a02505354ecacb1d1e7f27a5bdf7bf06",
-  "src/security/recovery-provider-readback.ts": "0219487c675ad15bebad848f2ea94d663237a88b",
-  "src/security/recovery-boundary-evidence.ts": "f24b47baf3a7c0867ecd1aa98be893c0d9317155",
+  "src/security/recovery-provider-readback.ts": "dbd9fb21d51cee2822258eb6e40e57f448ef21b4",
+  "src/security/recovery-boundary-evidence.ts": "e2159acd9f0cc284f296520890cecd7434707a9e",
   "sql/helper-selection-lifecycle-review.sql": "09a18ac5f64d282b5964740edddd6ad5d65cd866",
   "sql/legacy-terminal-cas-review.sql": "fb6746cb1a81ff4894033df6bb8d36be36c1bf5d",
   "test/ai02/legacy-terminal-cas-orchestration-review.cjs": "86faa062b1cc577f8766b70f8cfe545c8c74aeac",
@@ -40,7 +43,7 @@ mkdirSync(receiptDir,{recursive:true});
 const receipt={sourceCommitSha:expected,sourceTree:git('rev-parse','HEAD^{tree}'),platform:process.platform,node:process.version,runId:process.env.GITHUB_RUN_ID,runAttempt:process.env.GITHUB_RUN_ATTEMPT,pins,scope:'HOSTED_RELEASE_SOURCE_AND_PACKAGING_ONLY',steps:{},physicalAcceptance:'NOT_INFERRED'};
 const save=()=>writeFileSync(path.join(receiptDir,'receipt.json'),JSON.stringify(receipt,null,2)+'\n');
 const sha=b=>createHash('sha256').update(b).digest('hex');
-const forbidden=p=>p.replace(/\\/g,'/').split('/').some(part=>/^(?:recovery-anchored-authority-review|helper-selection-lifecycle-review|legacy-terminal-cas-review|legacy-terminal-cas-orchestration(?:-review)?|run-legacy-terminal-cas-review)(?:\.|$)/i.test(part.replace(/[. ]+$/,'')));
+const forbidden=p=>p.replace(/\\/g,'/').split('/').some(part=>/^(?:recovery-anchored-authority-review|helper-selection-lifecycle-review|windows-prelogin-native-drain-review|windows-scheduled-v6-provider-review|legacy-terminal-cas-review|legacy-terminal-cas-orchestration(?:-review)?|run-legacy-terminal-cas-review)(?:\.|$)/i.test(part.replace(/[. ]+$/,'')));
 function run(label,command,args,{deny=false,needle}={}){
  const x=spawnSync(command,args,{cwd:root,encoding:'utf8',windowsHide:true,timeout:600000,maxBuffer:32*1024*1024});
  const log=(x.stdout??'')+'\n'+(x.stderr??'');
@@ -73,9 +76,17 @@ function pack(label,ignore){
  assert.equal(path.basename(p.filename),p.filename);
  const tar=path.join(out,p.filename),members=run(label+'-tar-members','tar',['-tzf',tar]).split(/\r?\n/).filter(Boolean);
  assert.ok(members.includes('package/dist/src/cli.js'));assert.ok(members.every(f=>!forbidden(f)),'review output in actual tarball');
- receipt.steps[label].tarSha256=sha(readFileSync(tar));receipt.steps[label].memberCount=members.length;save();
+ assert.deepEqual([...members].sort(),p.files.map(f=>'package/'+f.path).sort(),'actual tar members differ from pack metadata');
+ const tarBytes=readFileSync(tar);
+ receipt.steps[label].tarSha256=sha(tarBytes);receipt.steps[label].memberCount=members.length;
+ // Preserve actual unsigned tarball bytes in the QA receipt artifact, not a release.
+ writeFileSync(path.join(receiptDir,label+'.tgz'),tarBytes,{flag:'wx'});save();
 }
 const runtime=path.join(root,'dist','src'),stale=["recovery-anchored-authority-review.js","recovery-anchored-authority-review.d.ts","recovery-anchored-authority-review.js.map","helper-selection-lifecycle-review.sql","legacy-terminal-cas-review.sql","legacy-terminal-cas-orchestration-review.cjs","legacy-terminal-cas-orchestration.test.cjs","run-legacy-terminal-cas-review.py"].map(n=>path.join(runtime,'security',n));
+for(const [folder,stem] of [['agent','windows-scheduled-v6-provider-review'],['security','windows-prelogin-native-drain-review']]){
+ for(const ext of ['.js','.d.ts','.js.map'])stale.push(path.join(runtime,folder,stem+ext));
+}
+assert.equal(stale.length,14);
 const injected=new Set();
 function inject(f){assert.ok(!existsSync(f),f);writeFileSync(f,'AI08 disposable stale output fixture\n',{flag:'wx'});injected.add(f);}
 function remove(f){rmSync(f);injected.delete(f);}
