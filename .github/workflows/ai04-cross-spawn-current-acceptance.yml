@@ -1,0 +1,182 @@
+name: AI04 current cross-spawn exact acceptance
+on:
+  push:
+    branches: [agent/nx-04-dependency-acceptance-20261203]
+    paths: ['.github/workflows/ai04-cross-spawn-current-acceptance.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ai04-current-e2cc7ee83a0f
+  cancel-in-progress: false
+env:
+  TARGET: e2cc7ee83a0fc4963f865b024bc88f3650abc667
+  TARGET_TREE: 3b9b9513573d0e8b697c3b24526c885baf2de3a1
+  TARGET_LOCK: 5693196a6f10e94980ed41ba577d59a5ac999bf3
+  TARGET_PACKAGE: c63eb0fcdf4898a6953f29b97217872159054ede
+  LOCK_SHA256: d8a4ecb9a0ff2edce7d590259342fe451654cb3358f6ea2e680883b9c2458fa3
+  npm_config_registry: https://registry.npmjs.org/
+  npm_config_strict_ssl: 'true'
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Exact assembled full and production audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          export npm_config_cache="$RUNNER_TEMP/ai04-assembled-audit-cache"
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          test "$(git rev-parse HEAD^{tree})" = "$TARGET_TREE"
+          test "$(git hash-object package.json)" = "$TARGET_PACKAGE"
+          test "$(git hash-object package-lock.json)" = "$TARGET_LOCK"
+          node -e 'const fs=require("fs"),c=require("crypto"),a=require("./package.json"),b=require("./package-lock.json").packages[""];if(c.createHash("sha256").update(fs.readFileSync("package-lock.json")).digest("hex")!==process.env.LOCK_SHA256)process.exit(1);for(const k of ["name","version","dependencies","devDependencies","optionalDependencies","peerDependencies","engines"])require("assert").deepStrictEqual(a[k],b[k])'
+          { date -u; git rev-parse HEAD; git rev-parse HEAD^{tree}; node --version; npm --version; npm config get registry; } | tee evidence/environment.txt
+          cp package.json package-lock.json evidence/
+          test "$(git rev-parse HEAD^)" = 7188ab1eeddb70dc6b3974e5382348d0a55b9d31
+          test "$(git diff --name-only HEAD^ HEAD)" = package-lock.json
+          git show HEAD^:package-lock.json > evidence/prior-package-lock.json
+          test "$(git hash-object evidence/prior-package-lock.json)" = 9e19abadac9830ce1f0ab62258be6c42b9c021b1
+          node -e 'const a=require("./evidence/prior-package-lock.json"),b=require("./package-lock.json"),assert=require("node:assert/strict");const k="node_modules/cross-spawn";const x=a.packages[k],y=b.packages[k];assert.equal(x.version,"7.1.0");assert.equal(y.version,"7.1.2");assert.deepEqual(Object.keys({...x,...y}).filter(k=>JSON.stringify(x[k])!==JSON.stringify(y[k])).sort(),["integrity","resolved","version"]);a.packages[k]=y;assert.deepEqual(a,b);console.log("EXACT_ONE_RECORD_THREE_FIELDS_PASS")' | tee evidence/minimal-delta.txt
+          audit() {
+            local name="$1"; shift
+            local rc=0
+            npm audit "$@" --json > "evidence/$name.json" 2> "evidence/$name.stderr" || rc=$?
+            printf '%s\n' "$rc" > "evidence/$name.exit"
+            cat "evidence/$name.json"
+          }
+          audit full
+          audit production --omit=dev
+          node -e 'const fs=require("fs");for(const n of ["full","production"]){const a=require("./evidence/"+n+".json");if(a.error||a.auditReportVersion!==2||!a.metadata?.vulnerabilities||!a.vulnerabilities||a.metadata.vulnerabilities.total!==0||Object.keys(a.vulnerabilities).length!==0||fs.readFileSync("evidence/"+n+".exit","utf8").trim()!=="0")process.exitCode=1}'
+      - name: Registry tarball bytes and clean exact install
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence/registry "$RUNNER_TEMP/ai04-sri-tarballs"
+          export npm_config_cache="$RUNNER_TEMP/ai04-assembled-audit-cache"
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          test "$(git hash-object package-lock.json)" = "$TARGET_LOCK"
+          node <<'NODE'
+          const fs=require('node:fs'), path=require('node:path'), cp=require('node:child_process'), crypto=require('node:crypto'), assert=require('node:assert/strict');
+          const now=JSON.parse(fs.readFileSync('package-lock.json'));
+          const changed=['cross-spawn'].map(n=>'node_modules/'+n);
+          const expected=['cross-spawn'].map(n=>'node_modules/'+n).sort();
+          assert.deepEqual(changed.sort(),expected); assert.equal(Object.keys(now.packages).length,153);
+          const results=[];
+          for(const key of changed){
+            const n=key.slice('node_modules/'.length), e=now.packages[key], spec=n+'@'+e.version, base=n.replace(/[^a-z0-9.-]/gi,'_');
+            const raw=cp.execFileSync('npm',['view',spec,'--json'],{encoding:'utf8',maxBuffer:8*1024*1024});
+            fs.writeFileSync('evidence/registry/'+base+'.json',raw);
+            const meta=JSON.parse(raw); assert.equal(meta.version,e.version);assert.equal(meta.dist.integrity,e.integrity);assert.equal(meta.dist.tarball,e.resolved);
+            for(const k of ['dependencies','optionalDependencies','peerDependencies','peerDependenciesMeta','engines'])assert.deepEqual(meta[k]??{},e[k]??{},spec+' '+k);
+            const dir=path.join(process.env.RUNNER_TEMP,'ai04-sri-tarballs');
+            const pack=JSON.parse(cp.execFileSync('npm',['pack',spec,'--ignore-scripts','--json','--pack-destination',dir],{encoding:'utf8',maxBuffer:8*1024*1024}))[0];
+            const bytes=fs.readFileSync(path.join(dir,pack.filename)), integrity='sha512-'+crypto.createHash('sha512').update(bytes).digest('base64');
+            assert.equal(integrity,e.integrity);assert.equal(pack.integrity,e.integrity);
+            fs.copyFileSync(path.join(dir,pack.filename),path.join('evidence',pack.filename));
+            results.push({package:n,version:e.version,bytes:bytes.length,integrity,sha256:crypto.createHash('sha256').update(bytes).digest('hex'),result:'PASS'});
+          }
+          fs.writeFileSync('evidence/sri-verification.json',JSON.stringify(results,null,2)+'\n');console.log(JSON.stringify(results,null,2));
+          NODE
+          npm ci --ignore-scripts --no-audit --no-fund 2>&1 | tee evidence/install.log
+          npm ls --all --json > evidence/installed-tree.json
+          node -e 'const a=require("./node_modules/cross-spawn/package.json");require("node:assert/strict").equal(a.version,"7.1.2")'
+          test "$(git hash-object package-lock.json)" = "$TARGET_LOCK"
+      - name: Raw audit receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai04-assembled-audit-e2cc7ee
+          path: evidence/
+          if-no-files-found: error
+  compatibility:
+    needs: audit
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+        node: [22,24]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Exact dependency install and TS build (no native compile)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          export npm_config_cache="$RUNNER_TEMP/ai04-assembled-compat-cache"
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          test "$(git rev-parse HEAD^{tree})" = "$TARGET_TREE"
+          test "$(git hash-object package.json)" = "$TARGET_PACKAGE"
+          test "$(git hash-object package-lock.json)" = "$TARGET_LOCK"
+          node -e 'const fs=require("fs"),c=require("crypto"),a=require("./package.json"),b=require("./package-lock.json").packages[""];if(c.createHash("sha256").update(fs.readFileSync("package-lock.json")).digest("hex")!==process.env.LOCK_SHA256)process.exit(1);for(const k of ["name","version","dependencies","devDependencies","optionalDependencies","peerDependencies","engines"])require("assert").deepStrictEqual(a[k],b[k])'
+          { date -u; git rev-parse HEAD; git rev-parse HEAD^{tree}; node --version; npm --version; npm config get registry; } | tee evidence/environment.txt
+          npm ci --no-audit --no-fund 2>&1 | tee evidence/npm-ci.log
+          npm ls --all --json > evidence/installed-tree.json
+          npm run typecheck 2>&1 | tee evidence/typecheck.log
+          npm run build 2>&1 | tee evidence/build.log
+          test "$(git hash-object package-lock.json)" = "$TARGET_LOCK"
+      - name: Dependency affected SQLite TLS MCP and isolation checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test --import tsx --test-concurrency=1 test/agent-journal-restart-regression.test.ts test/agent-journal-owner-incarnation.test.ts test/clean14-wss-tls-negative.test.ts test/v2-03-authenticated-mcp-acceptance.test.ts test/release-review-isolation.test.ts test/release-metadata.test.ts test/release-candidate-verify.test.ts 2>&1 | tee evidence/targeted.tap
+      - name: Npm package contract and disposable consumer (not release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --import tsx scripts/check-release-package.ts 2>&1 | tee evidence/package-check.log
+          mkdir -p "$RUNNER_TEMP/ai04-review-pack"
+          npm pack --json --pack-destination "$RUNNER_TEMP/ai04-review-pack" > evidence/npm-pack.json
+          packfile="$(node -p "require('./evidence/npm-pack.json')[0].filename")"
+          packpath="$RUNNER_TEMP/ai04-review-pack/$packfile"
+          node -e 'const fs=require("fs"),c=require("crypto");console.log(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$packpath" > evidence/npm-pack.sha256
+          out="$(pwd)/evidence"
+          dest="$(mktemp -d "$RUNNER_TEMP/ai04-tarball-install-XXXXXX")"
+          cd "$dest"
+          printf '{"name":"nexowire-review-consumer","version":"1.0.0","private":true}\n' > package.json
+          npm install --ignore-scripts --no-audit --no-fund "$packpath" 2>&1 | tee "$out/tarball-install.log"
+          npm ls --all --json > "$out/tarball-installed-tree.json"
+          cp package-lock.json "$out/tarball-installed-lock.json"
+          rc=0
+          npm audit --omit=dev --json > "$out/tarball-production-audit.json" 2> "$out/tarball-production-audit.stderr" || rc=$?
+          printf '%s\n' "$rc" > "$out/tarball-production-audit.exit"
+          cat "$out/tarball-production-audit.json"
+          node -e 'const a=require(process.argv[1]);if(a.error||!a.metadata?.vulnerabilities||a.metadata.vulnerabilities.total!==0)process.exit(1)' "$out/tarball-production-audit.json"
+          test "$rc" -eq 0
+          cd "$GITHUB_WORKSPACE"
+          test "$(git hash-object package-lock.json)" = "$TARGET_LOCK"
+      - name: Final exact source and lock receipt
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          test "$(git hash-object package-lock.json)" = "$TARGET_LOCK"
+          test "$(git hash-object package.json)" = "$TARGET_PACKAGE"
+          git diff --exit-code HEAD -- package.json package-lock.json
+      - name: Raw compatibility receipts (no release artifact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai04-assembled-${{ matrix.os }}-node-${{ matrix.node }}-e2cc7ee
+          path: evidence/
+          if-no-files-found: error
