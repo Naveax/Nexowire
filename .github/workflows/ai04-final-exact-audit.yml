@@ -1,0 +1,61 @@
+name: AI04 final exact security audit
+on:
+  push:
+    branches: [agent/nx-04-dependency-acceptance-20261203]
+    paths: ['.github/workflows/ai04-final-exact-audit.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ai04-final-exact-0e2c19f
+  cancel-in-progress: false
+env:
+  TARGET: 0e2c19f25b618d9da158614dc1b645dfec07cd23
+  npm_config_registry: https://registry.npmjs.org/
+  npm_config_strict_ssl: 'true'
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Actual exact tree and current audit (no install or payload execution)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          export npm_config_cache="$RUNNER_TEMP/ai04-final-audit-cache"
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          test "$(git rev-parse HEAD^{tree})" = d68f1271cc001e80e537757598294e84e4269775
+          test "$(git hash-object package-lock.json)" = 5693196a6f10e94980ed41ba577d59a5ac999bf3
+          test "$(git hash-object package.json)" = 9773d8ffaf6f1b5598598b005d5db59657abbf1a
+          test "$(git hash-object tsconfig.release.json)" = 8d5199e379fc2f695d4b088e20012da69af3d9db
+          test "$(git hash-object scripts/release-review-isolation.ts)" = 08234c9abe191e274cdab49b1b574ab8eb712e62
+          test "$(git hash-object scripts/check-release-package.ts)" = b88d7003ad637b322ee891e7f57410e848fd1fc7
+          test "$(sha256sum package-lock.json | cut -d' ' -f1)" = d8a4ecb9a0ff2edce7d590259342fe451654cb3358f6ea2e680883b9c2458fa3
+          { date -u; git rev-parse HEAD; git rev-parse HEAD^{tree}; node --version; npm --version; npm config get registry; } | tee evidence/environment.txt
+          cp package.json package-lock.json evidence/
+          node -e 'const a=require("./package.json"),b=require("./package-lock.json").packages[""];for(const k of ["name","version","dependencies","devDependencies","optionalDependencies","peerDependencies","engines","bin"])require("node:assert/strict").deepEqual(a[k],b[k]);console.log("EXACT_MANIFEST_ROOT_MATCH")' | tee evidence/root-match.txt
+          audit() {
+            local name="$1"; shift
+            local rc=0
+            npm audit --package-lock-only --ignore-scripts "$@" --json > "evidence/$name.json" 2> "evidence/$name.stderr" || rc=$?
+            printf '%s\n' "$rc" > "evidence/$name.exit"
+            cat "evidence/$name.json"
+          }
+          audit full
+          audit production --omit=dev
+          git diff --exit-code HEAD -- package.json package-lock.json
+          node -e 'const fs=require("fs");for(const n of ["full","production"]){const a=require("./evidence/"+n+".json");if(a.error||a.auditReportVersion!==2||!a.metadata?.vulnerabilities||!a.vulnerabilities||a.metadata.vulnerabilities.total!==0||Object.keys(a.vulnerabilities).length!==0||fs.readFileSync("evidence/"+n+".exit","utf8").trim()!=="0")process.exitCode=1}'
+      - name: Save raw final audit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai04-final-audit-0e2c19f
+          path: evidence/
+          if-no-files-found: error
