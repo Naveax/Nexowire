@@ -88,6 +88,11 @@ export class ProtectedTransferReceiptStore {
       if(!raw||Object.keys(raw).sort().join(',')!=='epoch,jobId,proof,requestId,sha256,size,targetDeviceId,targetPath')return deny('TRANSFER_RECEIPT_INVALID');
       const r=receiptSnapshot(raw);
       if(!receiptFor(b,p,r,this.publicKey))return deny('TRANSFER_RECEIPT_INVALID');
+      // The native original-writer handoff binds the persisted bytes, not
+      // just the semantic signature fields. Reject alternate encodings,
+      // duplicate JSON keys and lossy UTF-8 decoding before any recovery
+      // durability barrier. Never normalize or rewrite an ambiguous file.
+      if(!bytes.equals(Buffer.from(JSON.stringify(r),'utf8')))return deny('TRANSFER_RECEIPT_BYTES_MISMATCH');
       // A previous persist may have failed AFTER writing the signed bytes but
       // BEFORE the namespace flush. Re-establish the barrier on the SAME
       // descriptor; a successful flush of a replaced name is not proof.

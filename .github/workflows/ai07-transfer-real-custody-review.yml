@@ -37,12 +37,12 @@ jobs:
           test "$(git hash-object src/agent/native-transfer-publisher.ts)" = aa18070b05665bf6bdf92287310b581e57583f83
           test "$(git hash-object test/ai07/transfer-target-namespace-lifetime.test.cjs)" = 68f42828116fb7d2483e2999ce77fce69d3e286e
           npm run typecheck
-      - name: New original wire and receipt ingress regressions only
+      - name: New receipt byte correspondence regressions only
         shell: bash
         run: |
           set -euo pipefail
-          node --import tsx --test test/ai07/transfer-original-ingress.test.cjs | tee "$RUNNER_TEMP/nx07-ingress.tap"
-          grep -Fx '# tests 5' "$RUNNER_TEMP/nx07-ingress.tap"
-          grep -Fx '# pass 5' "$RUNNER_TEMP/nx07-ingress.tap"
-          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-ingress.tap"
-          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-ingress.tap"
+          node --import tsx --test test/ai07/transfer-receipt-byte-correspondence.test.cjs | tee "$RUNNER_TEMP/nx07-byte.tap"
+          grep -Fx '# tests 4' "$RUNNER_TEMP/nx07-byte.tap"
+          grep -Fx '# pass 4' "$RUNNER_TEMP/nx07-byte.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-byte.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-byte.tap"
