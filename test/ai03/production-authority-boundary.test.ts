@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {generateKeyPairSync,randomUUID} from 'node:crypto';
-import {assertIndependentRecoverySigner,startProtectedTransferAndCoreServices,
+import {assertIndependentRecoverySigner,startUnanchoredLegacyTransferAndCoreServices,
   type ProtectedTransferServicesStartup} from '../../src/security/protected-transfer-services-startup.js';
 
 // Synthetic keys are only negative/configuration fixtures. They are not
@@ -25,7 +25,7 @@ test('composed CORE/recovery signer separation denies reused SPKI and private ob
   assert.throws(()=>assertIndependentRecoverySigner({...config,recoveryObserverPublicKeyPem:''}),
     /TRANSFER_RECOVERY_PUBLIC_KEY_REQUIRED/);
 });
-test('composed production startup denies a shared CORE/recovery key before external authority work',async()=>{
+test('legacy compatibility preflight denies a shared CORE/recovery key before external authority work',async()=>{
   const id=randomUUID(),ownerId=randomUUID(),deviceId=randomUUID();
   const dispatch=keyPair(),core=keyPair(),helper=keyPair();
   const never=async()=>assert.fail('unexpected external authority work');
@@ -41,5 +41,5 @@ test('composed production startup denies a shared CORE/recovery key before exter
     transferHost:'127.0.0.1',transferPort:30101,selectionHost:'127.0.0.1',selectionPort:30102,
     startupScope:{ownerId,targetDeviceId:deviceId},verifyTransferRuntimeDrain:never
   } as unknown as ProtectedTransferServicesStartup;
-  await assert.rejects(startProtectedTransferAndCoreServices(config),/TRANSFER_RECOVERY_SIGNER_NOT_INDEPENDENT/);
+  await assert.rejects(startUnanchoredLegacyTransferAndCoreServices(config),/TRANSFER_RECOVERY_SIGNER_NOT_INDEPENDENT/);
 });

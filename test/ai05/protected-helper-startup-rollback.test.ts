@@ -4,7 +4,7 @@ import {createHash,generateKeyPairSync,randomUUID,sign} from 'node:crypto';
 import {ProtectedRecoveryWitnessReadback} from '../../src/security/recovery-provider-readback.js';
 import {createHelperSelectionTlsFixture} from './helper-selection-tls-fixture.js';
 import {bindHelperRollbackGuard} from '../../src/security/protected-helper-rollback-guard.js';
-import {startProtectedTransferAndCoreServices} from '../../src/security/protected-transfer-services-startup.js';
+import {startUnanchoredLegacyTransferAndCoreServices} from '../../src/security/protected-transfer-services-startup.js';
 import type {HelperAuthorityEvidenceRequest} from '../../src/security/postgres-helper-selection-authority.js';
 import type {HelperEvidenceChallenge} from '../../src/security/signed-helper-selection-evidence.js';
 import {runSelectionBoundHelperDeployment} from '../../src/installer/protected-helper-entrypoints.js';
@@ -94,9 +94,9 @@ test('canonical three-listener startup independently exercises native completion
     transferHost:'127.0.0.1',transferPort:8442,selectionHost:'127.0.0.1',selectionPort:8443,
     verifyTransferRuntimeDrain:never,
   };
-  type Config=Parameters<typeof startProtectedTransferAndCoreServices>[0];
+  type Config=Parameters<typeof startUnanchoredLegacyTransferAndCoreServices>[0];
   const denied=async(input:unknown,message:string)=>{
-    await assert.rejects(startProtectedTransferAndCoreServices(input as Config),{message});
+    await assert.rejects(startUnanchoredLegacyTransferAndCoreServices(input as Config),{message});
     assert.equal(externalCalls,0,'configuration denial must not invoke any authority or observer');
     assert.equal(witnessRead.mock.callCount(),0,'startup denial must not read the witness');
     assert.equal(wrongWitnessRead.mock.callCount(),0,'startup denial must not read a foreign witness');

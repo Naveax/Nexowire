@@ -76,15 +76,29 @@ export function assertIndependentRecoverySigner(config:{
  * independent authority row. No implicit enrollment, migration, signing,
  * native evidence issuer, or local fallback. */
 export async function startProtectedTransferAndCoreServices(config:ProtectedTransferServicesStartup){
-  if(config.r6RuntimeAdmission!==undefined){
-    if(!(config.r6RuntimeAdmission instanceof ProtectedRecoveryRuntimeAdmission))throw Error('TRANSFER_R6_PROVIDER_REQUIRED');
-    config.r6RuntimeAdmission.bindCompositionClock(config);
-    // The existing factory owns only UNANCHORED legacy writers. R6 admission
-    // evidence is COMMITTED anchored and cannot authorize those writers.
-    // AI01's real native supervisor has deny-only product entrypoints; no
-    // provisioned positive transport. Never fall through or open a listener.
-    throw Error('TRANSFER_R6_ANCHORED_WRITER_SUPERVISOR_REQUIRED');
-  }
+  // SEC-E7-EFFECT-01: the production entrypoint is never the compatibility
+  // listener factory. Missing, forged, or omitted R6 enrollment must fail
+  // before reading any legacy config, opening a pool, or binding a socket.
+  // An instanceof match alone is not a permit: bindCompositionClock uses the
+  // provider's private runtime state and cannot be satisfied by a plain object.
+  if(!(config?.r6RuntimeAdmission instanceof ProtectedRecoveryRuntimeAdmission))
+    throw Error('TRANSFER_PROTECTED_R6_ADMISSION_REQUIRED');
+  config.r6RuntimeAdmission.bindCompositionClock(config);
+  // Anchored production still requires actual AI01 native supervisor/owner
+  // custody and all registered writers. This denial must not be removed by
+  // treating signed readback or compatibility mode as activation.
+  throw Error('TRANSFER_R6_ANCHORED_WRITER_SUPERVISOR_REQUIRED');
+}
+
+/** LEGACY UNANCHORED COMPATIBILITY ONLY, not a production admission path.
+ * Retains old fixture/legacy behavior under an explicit different name; no
+ * R6 admission/evidence can ever be passed into this compatibility route.
+ * Production callers MUST use startProtectedTransferAndCoreServices.
+ * This function does not provide anchored production authority or acceptance.
+ */
+export async function startUnanchoredLegacyTransferAndCoreServices(config:ProtectedTransferServicesStartup){
+  if(config?.r6RuntimeAdmission!==undefined)
+    throw Error('TRANSFER_LEGACY_R6_MODE_CONFLICT');
   const {core,transfer,selection,transferHost,transferPort,selectionHost,selectionPort,startupScope}=config;
   const scope=selection?.authority?.scope;
   if(!core||!transfer||!selection||!scope||!startupScope||!transfer.database||!core.database||!selection.database||
