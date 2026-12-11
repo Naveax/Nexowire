@@ -44,6 +44,15 @@ test('NEG-01/02/04/11/12: missing R6 cannot gain production authority via env, b
   }
 });
 
+test('NEG-03: explicit forged R6 provider preserves original fail-closed error contract',async()=>{
+  await assert.rejects(startProtectedTransferAndCoreServices(failBeforeUntrustedConfig({
+    assertComposition(){assert.fail('FORGED_PROVIDER_CALLBACK_MUST_NOT_RUN');},
+  })),{message:'TRANSFER_R6_PROVIDER_REQUIRED'});
+  await assert.rejects(startProtectedTransferAndCoreServices(
+    undefined as unknown as ProtectedTransferServicesStartup),
+    {message:'TRANSFER_PROTECTED_R6_ADMISSION_REQUIRED'});
+});
+
 test('NEG-03: prototype-looking provider with no private state cannot activate production listeners',async()=>{
   const impostor=Object.create(ProtectedRecoveryRuntimeAdmission.prototype) as ProtectedRecoveryRuntimeAdmission;
   await assert.rejects(startProtectedTransferAndCoreServices(failBeforeUntrustedConfig(impostor)));
