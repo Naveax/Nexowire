@@ -32,7 +32,7 @@ test('legacy compatibility preflight denies a shared CORE/recovery key before ex
   const database={host:'invalid.example',port:5432,database:'fixture',caPem:'fixture'};
   const config={
     core:{authorityId:id,database,port:30100,privateKeyPem:dispatch.privatePem,
-      verifyNativeDrain:never,nativeCompletion:{observerPublicKeyPem:core.publicPem,
+      verifyNativeDrain:never,readNativeDrainProof:never,nativeCompletion:{observerPublicKeyPem:core.publicPem,
         evidenceByCapability:{'fixture.process':'JOB_OBJECT_EMPTY'}}},
     transfer:{database,authority:{authorityId:id},server:{authorityId:id,verifyIndependentProvenance:never}},
     selection:{database,authority:{scope:{authorityId:id,ownerId,deviceId},verifyProvenance:never},
