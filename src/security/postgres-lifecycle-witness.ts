@@ -1,7 +1,8 @@
 import {createHash,createPublicKey,sign,type KeyObject,X509Certificate} from 'node:crypto';
 import {createServer,type ServerOptions} from 'node:https';
 import type {TLSSocket} from 'node:tls';
-import type {WitnessPgPool,WitnessPgConnection,IndependentProvenanceCheck} from '../agent/postgres-monotonic-witness.js';
+import type {IndependentProvenanceCheck} from '../agent/postgres-monotonic-witness.js';
+import type {DispatchStorePool,DispatchStoreConnection} from '../agent/postgres-broker-dispatch-authority.js';
 import type {Scope,Transition} from './recovery-authority-contract.js';
 import {validateWitnessTransition,witnessCanonicalJson as json} from './recovery-provider-readback.js';
 
@@ -9,7 +10,7 @@ const sha=(v:Uint8Array|string)=>createHash('sha256').update(v).digest('hex');
 const hex=/^[0-9a-f]{64}$/;
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const pos=/^[1-9][0-9]{0,18}$/;
-const deny=(s:string):never=>{throw Error(s)};
+function deny(s:string):never{throw Error(s)}
 const same=(a:unknown,b:unknown)=>json(a)===json(b);
 const pendingHash=(t:Transition)=>sha(json(['nexowire.lifecycle.pending.v1',t]));
 const scopeIds=['authorityId','storeId','ownerAccountId','deviceId','installationLineageId','resourceId','bootId','sessionEpoch','authorizationId','attemptId','requestId'] as const;
@@ -18,16 +19,16 @@ function exactKeys(v:object,names:readonly string[]){if(!same(Object.keys(v).sor
 function strictScope(s:Scope){
  exactKeys(s,[...scopeIds,...scopeHashes,'ownerEpoch','generation','purpose','deadlineMs']);
  if(!scopeIds.every(k=>typeof s[k]==='string'&&uuid.test(s[k]))||!scopeHashes.every(k=>typeof s[k]==='string'&&hex.test(s[k]))||
-    !pos.test(s.ownerEpoch)||!pos.test(s.generation)||BigInt(s.ownerEpoch)>9223372036854775807n||BigInt(s.generation)>9223372036854775807n||
+    typeof s.ownerEpoch!=='string'||typeof s.generation!=='string'||!pos.test(s.ownerEpoch)||!pos.test(s.generation)||BigInt(s.ownerEpoch)>9223372036854775807n||BigInt(s.generation)>9223372036854775807n||
     !['rollback','coordinated-uninstall'].includes(s.purpose)||!Number.isSafeInteger(s.deadlineMs))deny('WITNESS_SCOPE_DENIED');
 }
 export type LifecycleWitnessConfig=Readonly<{
- pool:WitnessPgPool;authorityId:string;storeId:string;verifyProvenance:IndependentProvenanceCheck;
+ pool:DispatchStorePool;authorityId:string;storeId:string;verifyProvenance:IndependentProvenanceCheck;
  // Existing directory/native verifier must authenticate the exact transition
  // using independent evidence, current registration and original native fence.
  // It runs under the witness lock, has no effect API, and must bound its I/O.
  // No default or boolean supplied by request. Missing enrollment is a denial.
- verifyTransitionLocked:(db:WitnessPgConnection,t:Transition,peerSpki:string,signal:AbortSignal)=>Promise<void>;
+ verifyTransitionLocked:(db:DispatchStoreConnection,t:Transition,peerSpki:string,signal:AbortSignal)=>Promise<void>;
 }>;
 /** Existing V3 witness server persistence, not a new grant issuer.
  * The pool must be separately operated and restored from neither Agent nor
@@ -43,7 +44,7 @@ export class PostgresLifecycleWitness {
  async exchange(raw:Buffer,peerSpki:string,signal:AbortSignal){
   if(raw.length<1||raw.length>32768||!hex.test(peerSpki))deny('WITNESS_REQUEST_DENIED');
   const r=JSON.parse(raw.toString('utf8'));
-  if(!r||typeof r!=='object'||Array.isArray(r)||!raw.equals(Buffer.from(json(r)))||!hex.test(r.nonce)||
+  if(!r||typeof r!=='object'||Array.isArray(r)||!raw.equals(Buffer.from(json(r)))||typeof r.nonce!=='string'||!hex.test(r.nonce)||
      r.authorityId!==this.#c.authorityId||r.storeId!==this.#c.storeId)deny('WITNESS_REQUEST_DENIED');
   const read=r.action==='READBACK';
   if(read){exactKeys(r,['authorityId','storeId','action','nonce','domain']);if(r.domain!=='nexowire.lifecycle.witness.readback.v1')deny('WITNESS_DOMAIN_DENIED');}
@@ -57,17 +58,27 @@ export class PostgresLifecycleWitness {
    if(pendingHash(t)!==r.transitionSha256)deny('WITNESS_DIGEST_DENIED');
   }
   signal.throwIfAborted();const p=await this.#c.verifyProvenance(signal);
-  if(!p?.verified||p.authorityId!==this.#c.authorityId||p.validUntil<=Date.now())deny('WITNESS_PROVENANCE_DENIED');
-  const db=await this.#c.pool.connect();let begun=false;
+  if(p?.verified!==true||p.authorityId!==this.#c.authorityId||!Number.isSafeInteger(p.validUntil)||p.validUntil<=Date.now())deny('WITNESS_PROVENANCE_DENIED');
+  const db=await this.#c.pool.connect();let begun=false,committing=false,destroy=false;
   try{
-   await db.query('BEGIN');begun=true;
-   await db.query("SET LOCAL synchronous_commit='on'");await db.query("SET LOCAL statement_timeout='2500ms'");await db.query("SET LOCAL lock_timeout='1500ms'");
+   signal.throwIfAborted();await db.query('BEGIN');begun=true;
+   await db.query("SET LOCAL synchronous_commit='on'");await db.query("SET LOCAL statement_timeout='2500ms'");await db.query("SET LOCAL lock_timeout='1500ms'");await db.query("SET LOCAL idle_in_transaction_session_timeout='3000ms'");await db.query('SET LOCAL search_path=pg_catalog,public');
    const a=(await db.query('SELECT * FROM witness_lifecycle WHERE authority_id=$1 AND store_id=$2 FOR UPDATE',[r.authorityId,r.storeId])).rows[0];
    if(!a)deny('WITNESS_NOT_ENROLLED');
-   const now=Number((await db.query('SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint AS ms')).rows[0]?.ms);
+   const readNow=async()=>Number((await db.query('SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint AS ms')).rows[0]?.ms);
+   let now=await readNow();
    if(!Number.isSafeInteger(now)||now<Number(a.max_seen_ms))deny('WITNESS_CLOCK_REWIND');
+   if(typeof a.head!=='string'||!hex.test(a.head)||typeof a.directory_head!=='string'||!hex.test(a.directory_head))deny('WITNESS_CORRUPT');
    const head={sequence:String(a.sequence),hash:a.head};
    let state=a.state, next=head, digest=a.transition_sha256;
+   // An unresolved consume must not yield a valid current snapshot after a
+   // revoke or generation change. Lock the same device/delegation rows.
+   if(read&&state==='COMMITTED'&&a.transition&&(a.transition as Transition).kind==='CONSUME'){
+    const s=(a.transition as Transition).scope;
+    const d=(await db.query('SELECT * FROM witness_devices WHERE device_id=$1 FOR UPDATE',[s.deviceId])).rows[0];
+    const g=(await db.query('SELECT * FROM witness_delegations WHERE device_id=$1 FOR UPDATE',[s.deviceId])).rows[0];
+    if(!d||!g||d.state!=='active'||d.owner_id!==s.ownerAccountId||g.owner_id!==s.ownerAccountId||d.epoch!==g.epoch||String(g.generation)!==s.generation||g.session_epoch!==s.sessionEpoch||a.owner_account_id!==s.ownerAccountId||String(a.owner_epoch)!==s.ownerEpoch||a.directory_head!==s.directoryHead)deny('WITNESS_CURRENT_CONSUME_REVOKED');
+   }
    if(t){
     const s=t.scope, action=r.action, freeze=action==='FREEZE_UNKNOWN';
     const op=t.kind==='CONSUME'?s:t.operator!;
@@ -78,12 +89,14 @@ export class PostgresLifecycleWitness {
        d.state!=='active'||d.owner_id!==op.ownerAccountId||g.owner_id!==op.ownerAccountId||d.epoch!==g.epoch||String(g.generation)!==s.generation||
        (t.kind==='CONSUME'&&(g.session_epoch!==s.sessionEpoch||s.deadlineMs<=now||s.deadlineMs-now>30000))))deny('WITNESS_STALE_GENERATION_OR_OWNER');
     await this.#c.verifyTransitionLocked(db,t,peerSpki,signal);
-    signal.throwIfAborted();
+    signal.throwIfAborted();const checkedNow=await readNow();if(!Number.isSafeInteger(checkedNow)||checkedNow<now)deny('WITNESS_CLOCK_REWIND');now=checkedNow;
+    if(!freeze&&t.kind==='CONSUME'&&s.deadlineMs<=now)deny('WITNESS_LEASE_EXPIRED');
     const use=(await db.query('SELECT * FROM witness_lifecycle_uses WHERE authority_id=$1 AND lease_id=$2 FOR UPDATE',[s.authorityId,t.leaseId])).rows[0];
     if(action==='PREPARE_PENDING'){
      if(state!=='COMMITTED'||!same(head,t.previous))deny('WITNESS_HEAD_OR_PENDING_DENIED');
      if(t.kind==='CONSUME'){
       if(use)deny('WITNESS_DUPLICATE_CONSUMPTION');
+      if((await db.query("SELECT lease_id FROM witness_lifecycle_uses WHERE authority_id=$1 AND state<>'TERMINAL' LIMIT 1",[s.authorityId])).rows.length)deny('WITNESS_UNRESOLVED_CONSUMPTION');
       const inserted=await db.query("INSERT INTO witness_lifecycle_uses(authority_id,lease_id,device_id,installation_lineage_id,resource_id,generation,transaction_sha256,authorization_id,request_id,attempt_id,original_transition,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,'PENDING') ON CONFLICT DO NOTHING RETURNING lease_id",[s.authorityId,t.leaseId,s.deviceId,s.installationLineageId,s.resourceId,s.generation,s.transactionSha256,s.authorizationId,s.requestId,s.attemptId,json(t)]);
       if(inserted.rows.length!==1)deny('WITNESS_DUPLICATE_CONSUMPTION');
      }else if(!use||use.state!=='CONSUMED'||!same((use.original_transition as Transition).scope,s)||!same((use.original_transition as Transition).next,t.originalConsume))deny('WITNESS_TERMINAL_ORIGINAL_DENIED');
@@ -104,11 +117,12 @@ export class PostgresLifecycleWitness {
     await db.query('UPDATE witness_lifecycle SET sequence=$3,head=$4,state=$5,transition_sha256=$6,transition=$7::jsonb,max_seen_ms=$8 WHERE authority_id=$1 AND store_id=$2',[r.authorityId,r.storeId,next.sequence,next.hash,state,digest,json(t),now]);
    }else await db.query('UPDATE witness_lifecycle SET max_seen_ms=$3 WHERE authority_id=$1 AND store_id=$2',[r.authorityId,r.storeId,now]);
    signal.throwIfAborted();if(p.validUntil<=Date.now())deny('WITNESS_PROVENANCE_EXPIRED');
-   await db.query('COMMIT');begun=false;
+   if(t&&r.action!=='FREEZE_UNKNOWN'&&t.kind==='CONSUME'&&t.scope.deadlineMs<=Date.now())deny('WITNESS_LEASE_EXPIRED');
+   committing=true;await db.query('COMMIT');begun=false;committing=false;
    // Even a lost response leaves durable PENDING/CONSUMED/FROZEN. No retry.
    signal.throwIfAborted();
    return {domain:r.domain,nonce:r.nonce,requestSha256:sha(raw),snapshot:{authorityId:r.authorityId,storeId:r.storeId,head:next,state,transitionSha256:digest,ownerAccountId:a.owner_account_id,ownerEpoch:String(a.owner_epoch),directoryHead:a.directory_head,issuedMs:now,expiresMs:Math.min(now+2500,p.validUntil)}};
-  }catch(e){if(begun){try{await db.query('ROLLBACK')}catch{}}throw e;}finally{db.release();}
+  }catch(e){if(committing)destroy=true;else if(begun){try{await db.query('ROLLBACK')}catch{destroy=true;}}throw e;}finally{db.release(destroy);}
  }
 }
 /** Existing readback/transition wire. Key is operator-provisioned, not generated.

@@ -27,5 +27,6 @@ CREATE TABLE witness_lifecycle_uses (
  CHECK((state='TERMINAL')=(terminal_transition IS NOT NULL))
 );
 CREATE UNIQUE INDEX witness_lifecycle_active_resource ON witness_lifecycle_uses(authority_id,device_id,installation_lineage_id,resource_id) WHERE state<>'TERMINAL';
+REVOKE ALL ON witness_lifecycle,witness_lifecycle_uses FROM PUBLIC;
 -- No automatic enrollment, reinitialization, thaw, delete, or retry.
 COMMIT;
