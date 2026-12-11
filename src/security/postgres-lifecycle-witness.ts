@@ -1,0 +1,139 @@
+import {createHash,createPublicKey,sign,type KeyObject,X509Certificate} from 'node:crypto';
+import {createServer,type ServerOptions} from 'node:https';
+import type {TLSSocket} from 'node:tls';
+import type {WitnessPgPool,WitnessPgConnection,IndependentProvenanceCheck} from '../agent/postgres-monotonic-witness.js';
+import type {Scope,Transition} from './recovery-authority-contract.js';
+import {validateWitnessTransition,witnessCanonicalJson as json} from './recovery-provider-readback.js';
+
+const sha=(v:Uint8Array|string)=>createHash('sha256').update(v).digest('hex');
+const hex=/^[0-9a-f]{64}$/;
+const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const pos=/^[1-9][0-9]{0,18}$/;
+const deny=(s:string):never=>{throw Error(s)};
+const same=(a:unknown,b:unknown)=>json(a)===json(b);
+const pendingHash=(t:Transition)=>sha(json(['nexowire.lifecycle.pending.v1',t]));
+const scopeIds=['authorityId','storeId','ownerAccountId','deviceId','installationLineageId','resourceId','bootId','sessionEpoch','authorizationId','attemptId','requestId'] as const;
+const scopeHashes=['directoryHead','transactionSha256','challenge','requestSha256','bindingSha256','envelopeSha256','signerSpkiSha256'] as const;
+function exactKeys(v:object,names:readonly string[]){if(!same(Object.keys(v).sort(),[...names].sort()))deny('WITNESS_FIELDS_DENIED');}
+function strictScope(s:Scope){
+ exactKeys(s,[...scopeIds,...scopeHashes,'ownerEpoch','generation','purpose','deadlineMs']);
+ if(!scopeIds.every(k=>typeof s[k]==='string'&&uuid.test(s[k]))||!scopeHashes.every(k=>typeof s[k]==='string'&&hex.test(s[k]))||
+    !pos.test(s.ownerEpoch)||!pos.test(s.generation)||BigInt(s.ownerEpoch)>9223372036854775807n||BigInt(s.generation)>9223372036854775807n||
+    !['rollback','coordinated-uninstall'].includes(s.purpose)||!Number.isSafeInteger(s.deadlineMs))deny('WITNESS_SCOPE_DENIED');
+}
+export type LifecycleWitnessConfig=Readonly<{
+ pool:WitnessPgPool;authorityId:string;storeId:string;verifyProvenance:IndependentProvenanceCheck;
+ // Existing directory/native verifier must authenticate the exact transition
+ // using independent evidence, current registration and original native fence.
+ // It runs under the witness lock, has no effect API, and must bound its I/O.
+ // No default or boolean supplied by request. Missing enrollment is a denial.
+ verifyTransitionLocked:(db:WitnessPgConnection,t:Transition,peerSpki:string,signal:AbortSignal)=>Promise<void>;
+}>;
+/** Existing V3 witness server persistence, not a new grant issuer.
+ * The pool must be separately operated and restored from neither Agent nor
+ * primary authority backups. SQL durability is not proof of physical separation.
+ * Uses existing witness device/delegation locks; no cached permits.
+ */
+export class PostgresLifecycleWitness {
+ readonly #c:LifecycleWitnessConfig;
+ constructor(c:LifecycleWitnessConfig){
+  if(!uuid.test(c.authorityId)||!uuid.test(c.storeId)||typeof c.verifyProvenance!=='function'||typeof c.verifyTransitionLocked!=='function')deny('WITNESS_CONFIG_DENIED');
+  this.#c=Object.freeze({...c});
+ }
+ async exchange(raw:Buffer,peerSpki:string,signal:AbortSignal){
+  if(raw.length<1||raw.length>32768||!hex.test(peerSpki))deny('WITNESS_REQUEST_DENIED');
+  const r=JSON.parse(raw.toString('utf8'));
+  if(!r||typeof r!=='object'||Array.isArray(r)||!raw.equals(Buffer.from(json(r)))||!hex.test(r.nonce)||
+     r.authorityId!==this.#c.authorityId||r.storeId!==this.#c.storeId)deny('WITNESS_REQUEST_DENIED');
+  const read=r.action==='READBACK';
+  if(read){exactKeys(r,['authorityId','storeId','action','nonce','domain']);if(r.domain!=='nexowire.lifecycle.witness.readback.v1')deny('WITNESS_DOMAIN_DENIED');}
+  else{if(!['PREPARE_PENDING','COMPARE_APPEND','FREEZE_UNKNOWN'].includes(r.action)||r.domain!=='nexowire.lifecycle.witness.transition.v1')deny('WITNESS_ACTION_DENIED');
+   exactKeys(r,['authorityId','storeId','action','nonce','domain','transition','transitionSha256',...(r.action==='FREEZE_UNKNOWN'?['reason']:[])]);
+   if(r.action==='FREEZE_UNKNOWN'&&(typeof r.reason!=='string'||! /^[A-Z][A-Z0-9_]{0,95}$/.test(r.reason)))deny('WITNESS_REASON_DENIED');
+  }
+  const t=read?undefined:validateWitnessTransition(r.transition,this.#c);
+  if(t){strictScope(t.scope);exactKeys(t,t.kind==='CONSUME'?['kind','scope','leaseId','previous','next']:['kind','scope','leaseId','previous','next','originalConsume','terminal','operator']);
+   if(t.kind==='TERMINAL'){exactKeys(t.operator!,['ownerAccountId','ownerEpoch','directoryHead']);exactKeys(t.terminal!,['outcome','evidenceSha256']);}
+   if(pendingHash(t)!==r.transitionSha256)deny('WITNESS_DIGEST_DENIED');
+  }
+  signal.throwIfAborted();const p=await this.#c.verifyProvenance(signal);
+  if(!p?.verified||p.authorityId!==this.#c.authorityId||p.validUntil<=Date.now())deny('WITNESS_PROVENANCE_DENIED');
+  const db=await this.#c.pool.connect();let begun=false;
+  try{
+   await db.query('BEGIN');begun=true;
+   await db.query("SET LOCAL synchronous_commit='on'");await db.query("SET LOCAL statement_timeout='2500ms'");await db.query("SET LOCAL lock_timeout='1500ms'");
+   const a=(await db.query('SELECT * FROM witness_lifecycle WHERE authority_id=$1 AND store_id=$2 FOR UPDATE',[r.authorityId,r.storeId])).rows[0];
+   if(!a)deny('WITNESS_NOT_ENROLLED');
+   const now=Number((await db.query('SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint AS ms')).rows[0]?.ms);
+   if(!Number.isSafeInteger(now)||now<Number(a.max_seen_ms))deny('WITNESS_CLOCK_REWIND');
+   const head={sequence:String(a.sequence),hash:a.head};
+   let state=a.state, next=head, digest=a.transition_sha256;
+   if(t){
+    const s=t.scope, action=r.action, freeze=action==='FREEZE_UNKNOWN';
+    const op=t.kind==='CONSUME'?s:t.operator!;
+    const d=(await db.query('SELECT * FROM witness_devices WHERE device_id=$1 FOR UPDATE',[s.deviceId])).rows[0];
+    const g=(await db.query('SELECT * FROM witness_delegations WHERE device_id=$1 FOR UPDATE',[s.deviceId])).rows[0];
+    if(!d||!g)deny('WITNESS_DEVICE_NOT_ENROLLED');
+    if(!freeze&&(a.owner_account_id!==op.ownerAccountId||String(a.owner_epoch)!==op.ownerEpoch||a.directory_head!==op.directoryHead||
+       d.state!=='active'||d.owner_id!==op.ownerAccountId||g.owner_id!==op.ownerAccountId||d.epoch!==g.epoch||String(g.generation)!==s.generation||
+       (t.kind==='CONSUME'&&(g.session_epoch!==s.sessionEpoch||s.deadlineMs<=now||s.deadlineMs-now>30000))))deny('WITNESS_STALE_GENERATION_OR_OWNER');
+    await this.#c.verifyTransitionLocked(db,t,peerSpki,signal);
+    signal.throwIfAborted();
+    const use=(await db.query('SELECT * FROM witness_lifecycle_uses WHERE authority_id=$1 AND lease_id=$2 FOR UPDATE',[s.authorityId,t.leaseId])).rows[0];
+    if(action==='PREPARE_PENDING'){
+     if(state!=='COMMITTED'||!same(head,t.previous))deny('WITNESS_HEAD_OR_PENDING_DENIED');
+     if(t.kind==='CONSUME'){
+      if(use)deny('WITNESS_DUPLICATE_CONSUMPTION');
+      const inserted=await db.query("INSERT INTO witness_lifecycle_uses(authority_id,lease_id,device_id,installation_lineage_id,resource_id,generation,transaction_sha256,authorization_id,request_id,attempt_id,original_transition,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,'PENDING') ON CONFLICT DO NOTHING RETURNING lease_id",[s.authorityId,t.leaseId,s.deviceId,s.installationLineageId,s.resourceId,s.generation,s.transactionSha256,s.authorizationId,s.requestId,s.attemptId,json(t)]);
+      if(inserted.rows.length!==1)deny('WITNESS_DUPLICATE_CONSUMPTION');
+     }else if(!use||use.state!=='CONSUMED'||!same((use.original_transition as Transition).scope,s)||!same((use.original_transition as Transition).next,t.originalConsume))deny('WITNESS_TERMINAL_ORIGINAL_DENIED');
+     state='PENDING';digest=r.transitionSha256;
+    }else if(action==='COMPARE_APPEND'){
+     if(state!=='PENDING'||digest!==r.transitionSha256||!same(a.transition,t)||!same(head,t.previous)||!use)deny('WITNESS_PENDING_MISMATCH');
+     const consumed=t.kind==='CONSUME';
+     const changed=await db.query("UPDATE witness_lifecycle_uses SET state=$3,terminal_transition=$4::jsonb WHERE authority_id=$1 AND lease_id=$2 AND state=$5 RETURNING lease_id",[s.authorityId,t.leaseId,consumed?'CONSUMED':'TERMINAL',consumed?null:json(t),consumed?'PENDING':'CONSUMED']);
+     if(changed.rows.length!==1)deny('WITNESS_CONSUMPTION_DENIED');
+     state='COMMITTED';next=t.next;
+    }else{
+     // Never overwrite another pending/frozen transition. A freeze arriving
+     // before PREPARE also blocks the late mutation at this exact head.
+     if(!same(head,t.previous)&&!same(head,t.next))deny('WITNESS_FREEZE_HEAD_DENIED');
+     if((state!=='COMMITTED'&&digest!==r.transitionSha256)||(same(head,t.next)&&digest!==r.transitionSha256))deny('WITNESS_FREEZE_CONFLICT');
+     state='FROZEN';digest=r.transitionSha256;
+    }
+    await db.query('UPDATE witness_lifecycle SET sequence=$3,head=$4,state=$5,transition_sha256=$6,transition=$7::jsonb,max_seen_ms=$8 WHERE authority_id=$1 AND store_id=$2',[r.authorityId,r.storeId,next.sequence,next.hash,state,digest,json(t),now]);
+   }else await db.query('UPDATE witness_lifecycle SET max_seen_ms=$3 WHERE authority_id=$1 AND store_id=$2',[r.authorityId,r.storeId,now]);
+   signal.throwIfAborted();if(p.validUntil<=Date.now())deny('WITNESS_PROVENANCE_EXPIRED');
+   await db.query('COMMIT');begun=false;
+   // Even a lost response leaves durable PENDING/CONSUMED/FROZEN. No retry.
+   signal.throwIfAborted();
+   return {domain:r.domain,nonce:r.nonce,requestSha256:sha(raw),snapshot:{authorityId:r.authorityId,storeId:r.storeId,head:next,state,transitionSha256:digest,ownerAccountId:a.owner_account_id,ownerEpoch:String(a.owner_epoch),directoryHead:a.directory_head,issuedMs:now,expiresMs:Math.min(now+2500,p.validUntil)}};
+  }catch(e){if(begun){try{await db.query('ROLLBACK')}catch{}}throw e;}finally{db.release();}
+ }
+}
+/** Existing readback/transition wire. Key is operator-provisioned, not generated.
+ * mTLS peer pin is configured out of band. READ_FROZEN is deliberately denied
+ * until independent current operator/native history verification is installed.
+ */
+export function createLifecycleWitnessServer(witness:PostgresLifecycleWitness,config:{tls:ServerOptions;peerSpkiSha256:string;signer:KeyObject;signerSpkiSha256:string}){
+ const {signer,peerSpkiSha256,signerSpkiSha256}=config;
+ if(signer.type!=='private'||signer.asymmetricKeyType!=='ed25519'||sha(createPublicKey(signer).export({type:'spki',format:'der'}))!==signerSpkiSha256||!hex.test(peerSpkiSha256))deny('WITNESS_SIGNER_DENIED');
+ return createServer({...config.tls,requestCert:true,rejectUnauthorized:true,minVersion:'TLSv1.3',maxVersion:'TLSv1.3'},async(req,res)=>{
+  const ac=new AbortController(),timer=setTimeout(()=>{ac.abort();req.destroy();},3000);
+  res.once('close',()=>ac.abort());
+  try{
+   const sock=req.socket as TLSSocket,cert=sock.getPeerCertificate();
+   if(!sock.authorized||!cert.raw||sha(new X509Certificate(cert.raw).publicKey.export({type:'spki',format:'der'}))!==peerSpkiSha256||
+      req.method!=='POST'||req.headers['content-type']!=='application/json'||req.headers['transfer-encoding']||req.headers['content-encoding'])deny('WITNESS_PEER_DENIED');
+   const n=Number(req.headers['content-length']);if(!Number.isSafeInteger(n)||n<1||n>32768)deny('WITNESS_SIZE_DENIED');
+   const parts:Buffer[]=[];let size=0;for await(const c of req){const b=Buffer.from(c);size+=b.length;if(size>n)deny('WITNESS_SIZE_DENIED');parts.push(b);}
+   if(!req.complete||size!==n)deny('WITNESS_SIZE_DENIED');
+   const raw=Buffer.concat(parts),r=JSON.parse(raw.toString('utf8'));
+   if(req.url!==(r.action==='READBACK'?'/v1/lifecycle/readback':'/v1/lifecycle/transition'))deny('WITNESS_ROUTE_DENIED');
+   const payload=Buffer.from(json(await witness.exchange(raw,peerSpkiSha256,ac.signal)));
+   ac.signal.throwIfAborted();const body=Buffer.from(JSON.stringify({payload:payload.toString('base64url'),signature:sign(null,payload,signer).toString('base64url')}));
+   if(body.length>32768)deny('WITNESS_REPLY_SIZE_DENIED');
+   res.writeHead(200,{'content-type':'application/json','content-length':body.length,connection:'close'});res.end(body);
+  }catch{if(!res.destroyed&&!res.headersSent){res.writeHead(403,{'content-length':0,connection:'close'});res.end();}}finally{clearTimeout(timer);}
+ });
+}

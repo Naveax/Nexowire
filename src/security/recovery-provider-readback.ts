@@ -191,7 +191,7 @@ export class ProtectedRecoveryWitnessReadback {
     // Authentication alone is not native live-fence verification or a permit.
   }
 }
-function checkedTransition(input:Transition,w:ProtectedRecoveryWitnessReadback):Transition{
+function checkedTransition(input:Transition,w:Pick<ProtectedRecoveryWitnessReadback,'authorityId'|'storeId'>):Transition{
   const t=JSON.parse(json(input)) as Transition;if(!t||!t.scope)return deny('RECOVERY_READBACK_SCOPE_DENIED');assertScope(t.scope,w);
   if(!uuid.test(t.leaseId)||!['CONSUME','TERMINAL'].includes(t.kind)||!Number.isSafeInteger(t.scope.deadlineMs))return deny('RECOVERY_READBACK_SCOPE_DENIED');
   head(t.previous);head(t.next);
@@ -210,7 +210,7 @@ function checkedTransition(input:Transition,w:ProtectedRecoveryWitnessReadback):
     return deny('RECOVERY_READBACK_TRANSITION_DENIED');
   return t;
 }
-function assertScope(s:Scope,w:ProtectedRecoveryWitnessReadback){
+function assertScope(s:Scope,w:Pick<ProtectedRecoveryWitnessReadback,'authorityId'|'storeId'>){
   if(s.authorityId!==w.authorityId||s.storeId!==w.storeId||!uuid.test(s.deviceId)||!uuid.test(s.ownerAccountId)||!hex.test(s.directoryHead)||!seq.test(s.ownerEpoch)||s.ownerEpoch==='0')deny('RECOVERY_READBACK_SCOPE_DENIED');
 }
 /** Invoke on the SAME existing transaction, before any legacy observer or
@@ -262,3 +262,6 @@ async function readbackExact(pool:DispatchStorePool,w:ProtectedRecoveryWitnessRe
     }catch(error){if(committing)destroy=true;else if(active)try{await db.query('ROLLBACK');}catch{destroy=true;}throw error;}
     finally{db.release(destroy);}
 }
+
+// Server reuses the exact existing wire canonicalization and transition codec.
+export {checkedTransition as validateWitnessTransition,json as witnessCanonicalJson};
