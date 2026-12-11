@@ -1,0 +1,61 @@
+name: AI01 NWJOB6 installed lifecycle deny-only delta
+on:
+  push:
+    branches: ['agent/nx-01-nwjob6-installed-lifecycle-20261211']
+    paths:
+      - 'src/agent/windows-scheduled-v6-use-ledger.ts'
+      - 'test/ai01/nwjob6-installed-lifecycle-negative.test.mjs'
+      - 'docs/coord/NX_AI01_NWJOB6_INSTALLED_LIFECYCLE_20261211.md'
+      - '.github/workflows/ai01-nwjob6-installed-lifecycle.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai01-nwjob6-installed-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows-negative:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Exact source and untouched native boundaries
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -cne '${{ github.sha }}') { throw 'HEAD_MISMATCH' }
+          $pins = @{
+            'native/windows-job-owner.c'='ce22026dbf327bf69871a8ef74f8b2b2dbdd300a'
+            'scripts/build-windows-job-owner.ps1'='6f4e36a7941c384e8e7c57868fc398ef4e14bf6e'
+            'src/agent/windows-job-owner.ts'='1267f9ba98809d23562b4ca3987d0286a22deb59'
+            'src/agent/windows-prelogin-lifecycle.ts'='97df4ff53a97af965d301170c0c4941d4c193e7b'
+            'src/agent/native-agent-lifecycle.ts'='a2e1049af32518d25e41549be1ea78c8657b1d3b'
+            'src/agent/windows-scheduled-v6-evidence.ts'='7dfb569b7a08917b556ed92a624787359a6e028d'
+            'sql/scheduled-agent-v6-use-ledger.sql'='89c5bbb576a12c945c2413ea78fe36c54d2170dc'
+          }
+          foreach ($p in $pins.Keys) {
+            if ((git rev-parse "HEAD:$p").Trim() -cne $pins[$p] -or (git hash-object "--path=$p" $p).Trim() -cne $pins[$p]) { throw "PIN_MISMATCH $p" }
+          }
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Targeted negative evidence tests (no installed task)
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'nwjob6-negative'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          node --import tsx --test test/ai01/nwjob6-installed-lifecycle-negative.test.mjs | Tee-Object -FilePath (Join-Path $out 'test.tap')
+          $code=$LASTEXITCODE
+          if ($code -ne 0) { throw "NEGATIVE_TEST_FAILURE $code" }
+          $receipt = [ordered]@{source=(git rev-parse HEAD).Trim();tree=(git rev-parse 'HEAD^{tree}').Trim();testSha256=(Get-FileHash (Join-Path $out 'test.tap') -Algorithm SHA256).Hash.ToLowerInvariant();scope='SIGNED_FIXTURE_SQLITE_DENY_ONLY';productionAuthorized=$false;actualInstalledLifecycle='NOT_RUN'}
+          $receipt | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $out 'receipt.json')
+          Get-FileHash (Join-Path $out '*') -Algorithm SHA256 | Format-Table -AutoSize
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nwjob6-installed-lifecycle-negative
+          path: ${{ runner.temp }}/nwjob6-negative
+          if-no-files-found: error
+          retention-days: 7

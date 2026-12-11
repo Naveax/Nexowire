@@ -10,6 +10,7 @@ import {isWindowsProcessElevated} from './privileged-broker.js';
 import {hubBootLifecycleStatus} from '../hub/hub-boot-lifecycle.js';
 import {assertNoPrivilegedNodeStartupFlags,assertWindowsPrivilegedRuntimeTrusted,validatePrivilegedRuntimePaths} from '../security/windows-privileged-runtime-trust.js';
 import {hardenWindowsProgramDataAcl,verifyWindowsPrivateAcl} from '../security/windows-programdata-acl.js';
+import {capturePreloginStageObject,removeFailedPreloginStage} from './windows-prelogin-stage-cleanup.js';
 import {inspectProtectedSecretFile,readProtectedSecretFile,writeProtectedSecretFile} from '../security/protected-secret-files.js';
 import {
   WINDOWS_PRELOGIN_AGENT_ROOT,WINDOWS_PRELOGIN_AGENT_STATE_ROOT,
@@ -460,48 +461,48 @@ export async function stageSystemAgentPrelogin():Promise<SystemAgentPreloginStat
     throw new Error('PRELOGIN_AGENT_SOURCE_USER_DPAPI_REQUIRED');
   const secret=readProtectedSecretFile(TOKEN_SOURCE,'agent-bearer-token','agent bearer token');
   let created=false;
+  let original:ReturnType<typeof capturePreloginStageObject>|undefined;
+  const recorded=new Map<string,ReturnType<typeof capturePreloginStageObject>>();
+  const record=(file:string,directory=false)=>recorded.set(path.win32.basename(file),capturePreloginStageObject(file,directory));
   try{
     await fs.mkdir(plan.root,{mode:0o700});created=true;
+    original=capturePreloginStageObject(plan.root,true);
     hardenWindowsProgramDataAcl(plan.root);
     await fs.writeFile(plan.identityFile,JSON.stringify(createWindowsPreloginAgentIdentity())+'\n',{flag:'wx',mode:0o600});
+    record(plan.identityFile);
     await writeProtectedSecretFile(plan.tokenFile,'agent-bearer-token',secret,{scope:'local-machine'});
+    record(plan.tokenFile);
     const launcher=renderSystemAgentPreloginLauncher(plan);
     await fs.writeFile(plan.launcher,launcher,{flag:'wx',encoding:'utf8',mode:0o600});
+    record(plan.launcher);
     const manifest:StagedManifest={
       version:1,marker:MARKER_PREFIX+randomUUID(),
       runtimeSha256:createHash('sha256').update(launcher,'utf8').digest('hex'),
       createdAt:new Date().toISOString(),
     };
     await fs.writeFile(plan.manifest,JSON.stringify(manifest)+'\n',{flag:'wx',mode:0o600});
+    record(plan.manifest);
     // Harden the flat root before introducing the nested state directory.
     hardenWindowsProgramDataAcl(plan.root);
     await fs.mkdir(plan.stateRoot,{mode:0o700});
+    record(plan.stateRoot,true);
     hardenWindowsProgramDataAcl(plan.stateRoot);
     await assertOwnedStage(plan);
     return await systemAgentPreloginStatus();
   }catch(error){
     if(created){
-      let absenceProven=false;
-      try{absenceProven=queryTaskState().state==='not-installed'}catch{/* Preserve stage for manual reconciliation. */}
-      if(!absenceProven)
-        throw new AggregateError([error],'PRELOGIN_AGENT_STAGING_NEEDS_MANUAL_RECOVERY');
-      try{await assertSafeStageCleanup(plan)}catch{
-        throw new AggregateError([error],'PRELOGIN_AGENT_STAGING_NEEDS_MANUAL_RECOVERY');
+      try{
+        if(!original)throw Error('PRELOGIN_AGENT_STAGE_CREATION_IDENTITY_UNKNOWN');
+        removeFailedPreloginStage(plan.root,original,recorded,()=>{
+          const observed=queryTaskState();
+          if(observed.installed||observed.state!=='not-installed')throw Error('PRELOGIN_AGENT_TASK_VISIBILITY_UNVERIFIED');
+        },verifyWindowsPrivateAcl);
+      }catch(cleanupError){
+        throw new AggregateError([error,cleanupError],'PRELOGIN_AGENT_STAGING_NEEDS_MANUAL_RECOVERY');
       }
-      await fs.rm(plan.root,{recursive:true,force:false});
     }
     throw error;
   }
-}
-
-async function assertSafeStageCleanup(plan:SystemAgentPreloginPlan):Promise<void>{
-  const top=await fs.readdir(plan.root,{withFileTypes:true});
-  if(top.some(x=>!FILES.has(x.name)||x.isSymbolicLink()||
-    (x.name==='state'?!x.isDirectory():!x.isFile())))
-    throw new Error('PRELOGIN_AGENT_UNEXPECTED_STAGE_CONTENT');
-  const nested=top.find(x=>x.name==='state');
-  if(nested&&(await fs.readdir(plan.stateRoot)).length!==0)
-    throw new Error('PRELOGIN_AGENT_STATE_NOT_EMPTY');
 }
 
 type CleanupTaskObservation=Readonly<Pick<TaskProbe,'installed'|'state'|'identityVerified'|'description'>>;

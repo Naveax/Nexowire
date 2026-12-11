@@ -60,7 +60,10 @@ function Assert-PrivateTree([string]$root){
   }
   $items=@(Get-Item -LiteralPath $root -Force)
   $items+=@(Get-ChildItem -LiteralPath $root -Force -Recurse -ErrorAction Stop)
-  $writeMask=[int64]0x40000000 -bor [int64]0x10000000 -bor [int64]0x00010000 -bor [int64]0x00040000 -bor [int64]0x00080000 -bor [int64]0x00000002 -bor [int64]0x00000004
+  # Keep private-tree rights at least as strict as windows-programdata-acl.ts.
+  # DELETE_CHILD can replace a protected child even without DELETE on that child.
+  $rights=[Security.AccessControl.FileSystemRights]
+  $writeMask=([int64]$rights::WriteData -bor [int64]$rights::AppendData -bor [int64]$rights::WriteAttributes -bor [int64]$rights::WriteExtendedAttributes -bor [int64]$rights::Delete -bor [int64]$rights::DeleteSubdirectoriesAndFiles -bor [int64]$rights::ChangePermissions -bor [int64]$rights::TakeOwnership -bor [int64]0x40000000 -bor [int64]0x10000000)
   foreach($item in $items){
     if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'AI01_TARGET_REPARSE_POINT'}
     $acl=Get-Acl -LiteralPath $item.FullName
