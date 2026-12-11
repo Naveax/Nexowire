@@ -82,7 +82,8 @@ export class ScheduledAgentV6UseLedger {
   }
   /** Burn the forward permit before any process creation. No automatic
    * retry even with another UUID or reboot. A newer independent fence
-   * generation requires separate reconciliation/authorization by AI05. */
+   * generation cannot replace independent terminal reconciliation. This
+   * store has no such transition; subsequent attempts remain blocked. */
   consumeForward(input:ForwardInput){
     return this.transaction(now=>{
       const review=reviewScheduledAgentV6ForwardEvidence({...input,...this.config.pins,nowMs:now});
@@ -91,6 +92,14 @@ export class ScheduledAgentV6UseLedger {
         .get(b.deviceId,b.installationId,task)?.generation;
       if(previous!==null&&(typeof previous!=='number'||!Number.isSafeInteger(previous)||previous>=b.fenceGeneration))
         deny('FENCE_REPLAY_OR_STALE');
+      // This store has no independently authenticated terminal/reconciliation
+      // transition. Both persisted states are unresolved for a NEW launch,
+      // even after release consumption, a higher fence, reboot, or a new
+      // installation UUID. Do not convert local consumption into a terminal
+      // receipt. Check under the SAME writer transaction as the insert.
+      const unresolved=this.db.prepare('SELECT 1 AS pending FROM main.scheduled_v6_uses WHERE device_id=? AND task_key=? LIMIT 1')
+        .get(b.deviceId,task);
+      if(unresolved!==undefined)deny('PREVIOUS_ATTEMPT_TERMINAL_AUTHORITY_REQUIRED');
       const n=this.db.prepare(`INSERT INTO main.scheduled_v6_uses
         (attempt_id,device_id,installation_id,task_key,fence_generation,boot_epoch,binding_sha256,forward_sha256,forward_consumed_at_ms,forward_expires_at_ms,state)
         VALUES(?,?,?,?,?,?,?,?,?,?,'FORWARD_CONSUMED') ON CONFLICT DO NOTHING`)
