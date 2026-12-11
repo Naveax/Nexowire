@@ -4,23 +4,25 @@
 - Accepted canonical baseline: `f53fb66f9de2defaeca6a7f9e4df74b5fbaef4c0`; canonical remains FROZEN.
 - AI04 ACL donor: `60009c70179f8976673128e9d6a1215e2d32ae98`; tree `60365642b0d30e5b3765215b2b5f6e28f2498e32`.
 - ACL exact files: `scripts/Install-Nexowire-SystemHubRuntime.ps1` blob `3f51aeb8708ddff89fc19df30f67768bc1d35dc9`; `test/ai04/system-runtime-private-acl-negative.ps1` blob `787d8375f9a367af56cc4f6edd7c74034ca91266`. Independently accepted raw by AI08 #7636026724 (17/17), hosted CI `48813623657` terminal SUCCESS. DO NOT DISPATCH DUPLICATE.
-- Isolated AI04 effect remediation branch: `agent/nx-04-e7-production-mode-20261212`; patch commits `0aeec0ae3eff21b2288ce7924f9a3665350ea391` and `c190889d032ef784d474760124c224843c20fc46`. No canonical merge, release, provider, signing, installer or production activation.
+- Isolated AI04 effect remediation branch: `agent/nx-04-e7-production-mode-20261212`; patch commits `0aeec0ae3eff21b2288ce7924f9a3665350ea391`, `c190889d032ef784d474760124c224843c20fc46`, `7f74bddd4b937b428a174ac9ea593462645d6bac` and `5e929fc27fd94ce8c911e6f83533382819cd537e`. No canonical merge, release, provider, signing, installer or production activation.
 
 ## Exact source finding and repro
 Before patch, `startProtectedTransferAndCoreServices()` in `src/security/protected-transfer-services-startup.ts` checked `config.r6RuntimeAdmission!==undefined` only. An explicit R6 provider was denied, while omitted provider continued into the legacy `UNANCHORED` three-listener configuration and DB pool startup checks. The old AI05 compatibility fixture with no R6 provider previously progressed until `DISPATCH_PG_PROTECTED_CONFIGURATION_REQUIRED` for a deliberately invalid disposable database config. This is an API/runtime-mode separation defect; no demonstrated unauthorized OS effect or real privilege escalation.
 
 Remediation: production-named `startProtectedTransferAndCoreServices` now demands a real `ProtectedRecoveryRuntimeAdmission` instance, binds the protected composition clock, and still denies before any listener with `TRANSFER_R6_ANCHORED_WRITER_SUPERVISOR_REQUIRED` while the native provider is unavailable. Missing, JSON-shaped and prototype-looking candidates cannot enable the legacy startup branch. Legacy `UNANCHORED` is available only through separately named `startUnanchoredLegacyTransferAndCoreServices`, with an explicit denial for an R6 provider. Existing compatibility behavior was preserved deliberately; this exported legacy API is NOT production authority and cannot substitute for a protected product composition/root.
 
-Specific tests: `test/ai04/protected-production-effect-boundary.test.ts` new; negative-only fixture imports in `test/ai03/production-authority-boundary.test.ts` and `test/ai05/protected-helper-startup-rollback.test.ts` renamed to legacy; AI03 original fixture also now supplies previously absent inert `readNativeDrainProof` for its signer-separation negative. Coordinate AI03/AI05 tests with owners before fan-in.
+Specific tests: `test/ai04/protected-production-effect-boundary.test.ts` new; negative-only fixture imports in `test/ai03/production-authority-boundary.test.ts`, `test/ai05/protected-helper-startup-rollback.test.ts` and `test/mcp/ai07-transfer-startup.test.ts` renamed to explicitly legacy; AI03 original fixture also now supplies previously absent inert `readNativeDrainProof` for signer-separation negative. Existing explicit malformed-R6 error `TRANSFER_R6_PROVIDER_REQUIRED` retained for AI02 regression compatibility, while truly omitted R6 yields `TRANSFER_PROTECTED_R6_ADMISSION_REQUIRED`. Coordinate AI02/AI03/AI05/AI07 test callsites with owners before fan-in.
 
-## Actual scoped execution (Windows; exact isolated head c190889d)
-- Device: Windows Work-PC isolated clone `%TEMP%\\nx04-e7-0aeec0ae`, with `npm ci --ignore-scripts --no-audit --no-fund` (126), no protected install/service launch. Exact git HEAD `c190889d032ef784d474760124c224843c20fc46`.
+## Actual scoped execution (Windows; isolated head c190889d through 5e929fc)
+- Device: Windows Work-PC isolated clone `%TEMP%\\nx04-e7-0aeec0ae`, with `npm ci --ignore-scripts --no-audit --no-fund` (126), no protected install/service launch. Final executed git HEAD `5e929fc27fd94ce8c911e6f83533382819cd537e`.
 - `npm run typecheck`: PASS.
 - `npm run build`: PASS (release review isolation + tsc).
-- Four affected test files: 15/15 PASS.
-- Six existing security/recovery test files: 78/78 PASS.
-- Three runtime/trust/control-plane test files: 15/15 PASS.
-- Total 108 UNIQUE test cases executed, 0 FAIL/0 SKIP; this is new scoped local acceptance, NOT prior 81/81 nor historical ACL17/17, and NOT full production NEG01-NEG15 execution.
+- Initial four affected test files: 15/15 PASS at c190889d.
+- Six existing security/recovery test files: 78/78 PASS at c190889d.
+- Three runtime/trust/control-plane test files: 15/15 PASS at c190889d.
+- Final affected four files INCLUDING AI07 and explicit forged provider negative: 18/18 PASS at 5e929fc.
+- Total **116 UNIQUE scoped test cases** across these disjoint file sets, 0 FAIL/0 SKIP in the completed scoped suites; `npm run typecheck` and `npm run build` passed again on final source HEAD. This is local targeted acceptance, NOT prior 81/81 nor historical ACL17/17, and NOT full production NEG01-NEG15 execution.
+- Extra AI02 r6/r8-clock legacy harness attempt 0/5 not runnable on this Windows fixture: 4 `RECOVERY_RUNTIME_PRECISE_CLOCK_REQUIRED` prerequisite errors, 1 CommonJS test-resolver `installer-observer-correspondence.js` missing. These are separately recorded as test-environment blocks, NOT code/security acceptance, and must not be included as passing tests or blamed on this patch without a matching AI02 environment.
 - GitHub Actions on this remediation SHA: none observed; no duplicate ACL run.
 
 ## Production negative matrix applicability
