@@ -1,0 +1,106 @@
+name: AI02 selective post-lab exact regression
+on:
+  push:
+    branches: ['agent/nx-02-selective-post-lab-20261212']
+    paths: ['.github/workflows/ai02-selective-post-lab.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ai02-post-lab-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 85e862b99a7a6e92341f1431d5b97fcbb81861fe
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+      - name: Exact source tree and protected boundaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse HEAD).Trim() -cne '85e862b99a7a6e92341f1431d5b97fcbb81861fe' -or (git rev-parse 'HEAD^{tree}').Trim() -cne '750b5d2f11842f06d5128d857c01b279e20ffca2'){throw 'EXACT_SOURCE'}
+          $pins=@{
+            'package.json'='b7f7b4e238cd35f4ef076c34a3c2fb7fc3a4263c'
+            'package-lock.json'='5693196a6f10e94980ed41ba577d59a5ac999bf3'
+            'src/agent/windows-job-owner.ts'='1267f9ba98809d23562b4ca3987d0286a22deb59'
+            'src/agent/native-agent-lifecycle.ts'='a2e1049af32518d25e41549be1ea78c8657b1d3b'
+            'src/agent/windows-scheduled-v6-evidence.ts'='7dfb569b7a08917b556ed92a624787359a6e028d'
+            'src/agent/windows-scheduled-v6-use-ledger.ts'='3fc4b20ab6e8a67c7fe88f5262c558fea0f0fbe5'
+            'src/agent/windows-prelogin-lifecycle.ts'='f3adbf52696a0d87a87f20deba4374e4622797b6'
+            'src/agent/windows-prelogin-stage-cleanup.ts'='991b0f179f1a1bcd619cb642a37e57f799ea2afe'
+            'scripts/Install-Nexowire-SystemHubRuntime.ps1'='3f51aeb8708ddff89fc19df30f67768bc1d35dc9'
+            'scripts/assert-windows-release-pe.ts'='1b686237198981d07edae15e96fc9a1d5470e428'
+            'scripts/prepare-windows-installer-signing.ts'='727d2a89cb17a8218447d75ddd2eacc129b6a565'
+            'test/ai01/nwjob6-installed-lifecycle-negative.test.mjs'='6fa1f28bf75505e8563fe40b1461a7507b9995b2'
+            'test/ai04/system-runtime-private-acl-negative.ps1'='787d8375f9a367af56cc4f6edd7c74034ca91266'
+            'test/ai05/installer-signing-preparation.test.ts'='45b67077ce53328f4f19905bc77f93e5a62af5b0'
+            'test/ai05/prelogin-failed-stage-cleanup.test.ts'='8160b42713e9f0460bae6dc45b60fa161706acc8'
+            'test/ai05/hardened-release-enforcement.test.ts'='b7eeafec9038d26e84d33944c2eb0935f0806983'
+            'native/windows-job-owner.c'='ce22026dbf327bf69871a8ef74f8b2b2dbdd300a'
+            'scripts/build-windows-job-owner.ps1'='6f4e36a7941c384e8e7c57868fc398ef4e14bf6e'
+            'src/agent/protected-runtime-drain.ts'='d4f6c6ae011c32c8f43ef70c09abe25201d1e447'
+            'src/agent/protected-transfer-startup.ts'='a1c611e87ef2642722dc5c8367bae1ddeaf462d3'
+            'src/agent/native-transfer-io.ts'='faaadab99afa205ccdff2791e0001fd1df7b0aa8'
+            'src/agent/native-transfer-publisher.ts'='aa18070b05665bf6bdf92287310b581e57583f83'
+            'src/agent/native-transfer-wire.ts'='b8501deb7ea4424fc8aa28b9c75adb78faac9995'
+            'src/security/recovery-provider-runtime-admission.ts'='f9ae948336ba49916e166f3c44ebf9a943538b23'
+            'src/security/recovery-r5-runtime-composition.ts'='a07736aa7baede5e928213bd3a038ce08f8536d5'
+            'src/agent/privileged-broker-effect-admission.ts'='32df088b3e8d4dfdcaceda5abd8bd9daec188e02'
+            'src/security/protected-transfer-services-startup.ts'='52bf8018868581740792c1921d97ec65a4dd3b9b'
+            'src/mcp/protected-transfer-hub-startup.ts'='bbbdbe94857ae6d44b7fe18e5cb88e7f41b96cef'
+          }
+          foreach($p in $pins.Keys){
+            if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p] -or (git hash-object "--path=$p" $p).Trim() -cne $pins[$p]){throw "PIN $p"}
+          }
+          $ev=Join-Path $env:RUNNER_TEMP 'nx02-post-lab-receipt'
+          New-Item -ItemType Directory -Path $ev -ErrorAction Stop | Out-Null
+          "NX02_RECEIPT=$ev" >> $env:GITHUB_ENV
+          [ordered]@{source='85e862b99a7a6e92341f1431d5b97fcbb81861fe';tree='750b5d2f11842f06d5128d857c01b279e20ffca2';workflow=$env:GITHUB_WORKFLOW_SHA;run=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;runtimeAuthorized=$false;effectAuthorized=$false;productionReady=$false;scope='TARGETED_DISPOSABLE_TESTS_ONLY'} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ev 'provenance.json') -Encoding utf8
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run build
+      - name: AI05 nine previously unexecuted tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          node --import tsx --test test/ai05/prelogin-failed-stage-cleanup.test.ts test/ai05/installer-signing-preparation.test.ts | Tee-Object -FilePath (Join-Path $env:NX02_RECEIPT 'ai05.tap')
+          if($LASTEXITCODE -ne 0){throw 'AI05_TEST_FAILED'}
+          $tap=Get-Content -LiteralPath (Join-Path $env:NX02_RECEIPT 'ai05.tap') -Raw
+          if($tap -notmatch '(?m)^# pass 9\r?$' -or $tap -notmatch '(?m)^# fail 0\r?$' -or $tap -notmatch '(?m)^# skipped 0\r?$'){throw 'AI05_COUNT'}
+      - name: AI01 affected ledger and AI05 lifecycle and release regressions
+        shell: pwsh
+        if: ${{ !cancelled() && env.NX02_RECEIPT != '' }}
+        run: |
+          $ErrorActionPreference='Stop'
+          node --import tsx --test test/ai01/nwjob6-installed-lifecycle-negative.test.mjs test/windows-prelogin-lifecycle.test.ts test/ai05/hardened-release-enforcement.test.ts | Tee-Object -FilePath (Join-Path $env:NX02_RECEIPT 'affected.tap')
+          if($LASTEXITCODE -ne 0){throw 'REGRESSION_FAILED'}
+      - name: AI04 exact NTFS ACL harness (no install)
+        shell: powershell
+        if: ${{ !cancelled() && env.NX02_RECEIPT != '' }}
+        run: |
+          $ErrorActionPreference='Stop'
+          & ./test/ai04/system-runtime-private-acl-negative.ps1 | Tee-Object -FilePath (Join-Path $env:NX02_RECEIPT 'acl-test.txt')
+          if(@(Select-String -LiteralPath (Join-Path $env:NX02_RECEIPT 'acl-test.txt') -Pattern '^PASS ').Count -ne 17){throw 'ACL_COUNT'}
+          if(!(Select-String -LiteralPath (Join-Path $env:NX02_RECEIPT 'acl-test.txt') -Pattern '^NX04_SYSTEM_PRIVATE_ACL_17_PASS$')){throw 'ACL_RECEIPT'}
+      - name: Preserve exact source and dependency pins
+        if: ${{ !cancelled() && env.NX02_RECEIPT != '' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git hash-object package.json).Trim() -cne 'b7f7b4e238cd35f4ef076c34a3c2fb7fc3a4263c' -or (git hash-object package-lock.json).Trim() -cne '5693196a6f10e94980ed41ba577d59a5ac999bf3'){throw 'PACKAGE_LOCK_CHANGED'}
+          if(git diff --name-only HEAD){throw 'TRACKED_SOURCE_CHANGED'}
+          Get-ChildItem -LiteralPath $env:NX02_RECEIPT -File | Sort-Object Name | ForEach-Object {"{0}  {1}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(),$_.Name} | Set-Content -LiteralPath (Join-Path $env:NX02_RECEIPT 'SHA256SUMS.txt') -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && env.NX02_RECEIPT != '' }}
+        with:
+          name: nx02-selective-post-lab-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.NX02_RECEIPT }}
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
