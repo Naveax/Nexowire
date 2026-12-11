@@ -1,5 +1,5 @@
 // Static AMD64 PE32+ acceptance only. Never authorizes a publisher or execution.
-export function assertWindowsReleasePe(b:Buffer):void {
+export function assertWindowsReleasePe(b:Buffer,kind:'exe'|'dll'='exe'):void {
   const need=(ok:unknown,why:string):void=>{if(!ok)throw Error('WINDOWS_RELEASE_PE_DENIED: '+why);};
   const bounds=(o:number,n:number)=>need(Number.isSafeInteger(o)&&Number.isSafeInteger(n)&&o>=0&&n>0&&o<=b.length-n,'file bounds');
   const u16=(o:number)=>{bounds(o,2);return b.readUInt16LE(o);};
@@ -9,7 +9,7 @@ export function assertWindowsReleasePe(b:Buffer):void {
   const p=u32(60),o=p+24;
   need(p>=64&&u32(p)===0x4550&&u16(p+4)===0x8664&&u16(o)===0x20b,'AMD64 PE32+');
   const count=u16(p+6),opt=u16(p+20),coff=u16(p+22);
-  need(count>0&&count<=96&&opt>=240&&(coff&0x2002)===2&&(coff&1)===0,'executable/relocations');
+  need((kind==='exe'||kind==='dll')&&count>0&&count<=96&&opt>=240&&(coff&0x2002)===(kind==='dll'?0x2002:2)&&(coff&1)===0,'executable/relocations');
   bounds(o,opt+40*count);
   const base=u64(o+24),size=u32(o+56),headers=u32(o+60),chars=u16(o+70);
   need(base>0n&&size>0&&headers>=o+opt+40*count&&headers<=b.length&&headers<=size,'image bounds');
