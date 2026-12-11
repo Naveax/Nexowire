@@ -73,8 +73,8 @@ jobs:
           & (Join-Path $out 'native-host-owner-lifetime.exe') | Tee-Object -FilePath (Join-Path $out 'native-test.tap')
           if($LASTEXITCODE -ne 0){throw "NATIVE_OWNER_TEST_FAILED $LASTEXITCODE"}
           $log=Get-Content (Join-Path $out 'native-test.tap') -Raw
-          if($log -notmatch 'NX_HOST_TOTAL 17' -or
-             ([regex]::Matches($log,'NX_HOST_PASS ')).Count -ne 17 -or
+          if($log -notmatch 'NX_HOST_TOTAL 19' -or
+             ([regex]::Matches($log,'NX_HOST_PASS ')).Count -ne 19 -or
              $log -match 'NX_HOST_FAIL '){throw 'LIFETIME_TEST_SCOPE_MISMATCH'}
           & (Join-Path $out 'windows-protected-supervisor-host.exe') *> $null
           if($LASTEXITCODE -ne 65){throw "UNSIGNED_HOST_CLI_DID_NOT_DENY $LASTEXITCODE"}
@@ -83,7 +83,7 @@ jobs:
             source=(git rev-parse HEAD).Trim()
             tree=(git rev-parse 'HEAD^{tree}').Trim()
             actualMsvcHostLink='PASS'
-            nativeNegativeCases=17
+            nativeNegativeCases=19
             noExternalProviderActivation='DENIED'
             realSigner='NOT_PROVISIONED'
             independentRecoveryAuthority='NOT_PROVISIONED'

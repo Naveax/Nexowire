@@ -277,10 +277,10 @@ static BOOL nx_host_terminal_retire(NX_HOST_OWNER *o,
     CloseHandle(o->original_node_process);CloseHandle(o->original_node_job);
     o->original_node_process=NULL;o->original_node_job=NULL;
   }
-  if(o->worker_touched){
-    if(!nx_worker_launch_close(&o->worker))return nx_host_defer(o);
-    o->worker_touched=FALSE;
-  }
+  /* Even a stage-only owner holds the signed pre-start worker image.
+   * CLOSE is mandatory regardless of whether the worker was launched. */
+  if(!nx_worker_launch_close(&o->worker))return nx_host_defer(o);
+  o->worker_touched=FALSE;
   o->deferred=FALSE;o->retirement_quarantined=FALSE;
   o->phase=NX_HOST_TERMINAL;
   return TRUE;
@@ -289,7 +289,10 @@ static BOOL nx_host_owner_release_terminal(NX_HOST_OWNER **slot){
   if(!slot||!nx_host_address_live(*slot)||(*slot)->phase!=NX_HOST_TERMINAL||
      !(*slot)->terminal_authenticated||(*slot)->deferred||(*slot)->worker_touched||
      (*slot)->stage_touched||(*slot)->receipt_attached||
-     (*slot)->original_node_process||(*slot)->original_node_job)return FALSE;
+     (*slot)->original_node_process||(*slot)->original_node_job||
+     (*slot)->worker.process||(*slot)->worker.job||
+     (*slot)->worker.parent_acl||(*slot)->worker.image.file||
+     (*slot)->receipt.original_writer)return FALSE;
   NX_HOST_OWNER *o=*slot;
   nx_host_release_runtime(o);
   o->magic=0;o->phase=NX_HOST_RELEASED;

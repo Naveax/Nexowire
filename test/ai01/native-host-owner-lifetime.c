@@ -92,6 +92,23 @@ int wmain(void){
   if(!check(nx_host_owner_release_terminal(&owner)&&owner==NULL,
       "explicit_terminal_releases_clean_owner"))return 17;
 
+  owner=nx_host_owner_create();
+  if(!owner)return 23;
+  HANDLE held_image_parent=CreateEventW(NULL,FALSE,FALSE,NULL);
+  if(!held_image_parent)return 24;
+  DWORD flags=0;
+  owner->worker.parent_acl=held_image_parent;
+  owner->phase=NX_HOST_LAUNCHED;owner->authority=&authority;
+  owner->authority_opaque=terminal;
+  memcpy(owner->operation_sha,op,32);
+  if(!check(nx_host_terminal_retire(owner,terminal)&&
+      owner->worker.parent_acl==NULL&&
+      !GetHandleInformation(held_image_parent,&flags)&&
+      GetLastError()==ERROR_INVALID_HANDLE,
+      "stage_only_terminal_closes_prestart_worker_guard"))return 25;
+  if(!check(nx_host_owner_release_terminal(&owner)&&owner==NULL,
+      "stage_only_terminal_frees_after_checked_close"))return 26;
+
   printf("NX_HOST_TOTAL %d\n",checks);
-  return checks==17?0:18;
+  return checks==19?0:18;
 }
