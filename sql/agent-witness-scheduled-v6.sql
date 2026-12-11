@@ -22,9 +22,9 @@ CREATE TABLE witness_scheduled_v6_uses (
  UNIQUE(authority_id,device_id,installation_id,task_key,fence_generation),
  UNIQUE(authority_id,forward_sha256),UNIQUE(authority_id,release_sha256),UNIQUE(authority_id,reservation_sha256),
  CHECK((release_sha256 IS NULL AND assignment_sha256 IS NULL AND release_consumed_at_ms IS NULL AND release_evidence_sha256 IS NULL AND release_sequence IS NULL)
- OR (release_sha256 IS NOT NULL AND assignment_sha256 IS NOT NULL AND release_consumed_at_ms>=forward_consumed_at_ms AND release_consumed_at_ms<forward_expires_at_ms AND release_evidence_sha256 IS NOT NULL AND release_sequence>forward_sequence)),
+ OR (release_sha256 IS NOT NULL AND assignment_sha256 IS NOT NULL AND release_consumed_at_ms IS NOT NULL AND release_sequence IS NOT NULL AND release_consumed_at_ms>=forward_consumed_at_ms AND release_consumed_at_ms<forward_expires_at_ms AND release_evidence_sha256 IS NOT NULL AND release_sequence>forward_sequence)),
  CHECK((state='FORWARD_CONSUMED' AND release_sha256 IS NULL) OR (state='RELEASE_CONSUMED' AND release_sha256 IS NOT NULL) OR state='TERMINAL'),
- CHECK((state='TERMINAL' AND terminal_outcome IS NOT NULL AND terminal_evidence_sha256 IS NOT NULL AND terminal_sequence>COALESCE(release_sequence,forward_sequence) AND (terminal_outcome<>'APPLIED' OR release_sha256 IS NOT NULL))
+ CHECK((state='TERMINAL' AND terminal_outcome IS NOT NULL AND terminal_evidence_sha256 IS NOT NULL AND terminal_sequence IS NOT NULL AND terminal_sequence>COALESCE(release_sequence,forward_sequence) AND (terminal_outcome<>'APPLIED' OR release_sha256 IS NOT NULL))
  OR (state<>'TERMINAL' AND terminal_outcome IS NULL AND terminal_evidence_sha256 IS NULL AND terminal_sequence IS NULL))
 );
 CREATE UNIQUE INDEX witness_scheduled_active_authority ON witness_scheduled_v6_uses(authority_id) WHERE state<>'TERMINAL';

@@ -1,0 +1,58 @@
+name: AI03 isolated NWJOB6 same witness integration
+on:
+  push:
+    branches:
+      - agent/nx-03-independent-recovery-nwjob6-20261212
+    paths:
+      - 'src/security/postgres-lifecycle-witness.ts'
+      - 'src/security/recovery-provider-readback.ts'
+      - 'src/security/recovery-provider-runtime-admission.ts'
+      - 'src/security/recovery-anchored-authority-review.ts'
+      - 'sql/agent-witness-lifecycle.sql'
+      - 'sql/agent-witness-scheduled-v6.sql'
+      - 'test/ai03/independent-recovery-nwjob6.integration.mjs'
+      - '.github/workflows/ai03-independent-recovery-nwjob6.yml'
+      - 'test/ai03/independent-recovery-witness.integration.mjs'
+      - 'test/ai03/run-independent-recovery-witness.sh'
+      - '.github/workflows/ai03-independent-recovery-witness.yml'
+permissions:
+  contents: read
+jobs:
+  isolated-pg:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install exact locked dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: New source typecheck and actual disposable PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nx03-evidence"
+          git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/nx03-evidence/exact.txt"
+          git diff --stat f53fb66f9de2defaeca6a7f9e4df74b5fbaef4c0 HEAD >> "$RUNNER_TEMP/nx03-evidence/exact.txt"
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          set +e
+          npm run typecheck 2>&1 | tee "$RUNNER_TEMP/nx03-evidence/typecheck.txt"
+          tc=${PIPESTATUS[0]}
+          bash test/ai03/run-independent-recovery-witness.sh 2>&1 | tee "$RUNNER_TEMP/nx03-evidence/transactions.tap"
+          test_rc=${PIPESTATUS[0]}
+          set -e
+          printf 'typecheck=%s transactions=%s\n' "$tc" "$test_rc" >> "$RUNNER_TEMP/nx03-evidence/exact.txt"
+          test "$tc" = 0
+          test "$test_rc" = 0
+          grep -Fx '# pass 2' "$RUNNER_TEMP/nx03-evidence/transactions.tap"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai03-independent-recovery-nwjob6-evidence
+          path: ${{ runner.temp }}/nx03-evidence
+          if-no-files-found: error
