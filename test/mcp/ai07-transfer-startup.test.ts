@@ -5,7 +5,7 @@ import type {HelperSelectionLeaseTransport} from '../../src/security/postgres-he
 import {assertSelectedTransferHelper,withVerifiedTransferHelper,runProtectedTransferNativeAgent,createTransferRuntimeLeaseAuthority,type TransferHelperActiveLease,type TransferHelperRuntimeAuthority} from '../../src/agent/protected-transfer-startup.js';
 import {installedTransferHelperPath,type HelperSelection,type TransferHelperArtifactStore} from '../../src/installer/protected-transfer-helper-lifecycle.js';
 import {runProtectedTransferHub} from '../../src/mcp/protected-transfer-hub-startup.js';
-import {startProtectedTransferAndCoreServices} from '../../src/security/protected-transfer-services-startup.js';
+import {startUnanchoredLegacyTransferAndCoreServices} from '../../src/security/protected-transfer-services-startup.js';
 
 const pin={sha256:'a'.repeat(64),signerSha256:'b'.repeat(64)};
 function fixture(){
@@ -50,7 +50,7 @@ test('ordinary native and Hub startup without protected composition cannot activ
 });
 test('combined CORE/transfer service denies mismatched authority before any DB or listener startup',async()=>{
   const config={core:{authorityId:'one',database:{}},transfer:{authority:{authorityId:'two'},server:{authorityId:'two'},database:{}},startupScope:{}};
-  await assert.rejects(startProtectedTransferAndCoreServices(config as unknown as Parameters<typeof startProtectedTransferAndCoreServices>[0]),/TRANSFER_CORE_SHARED_AUTHORITY_STARTUP_REQUIRED/);
+  await assert.rejects(startUnanchoredLegacyTransferAndCoreServices(config as unknown as Parameters<typeof startUnanchoredLegacyTransferAndCoreServices>[0]),/TRANSFER_CORE_SHARED_AUTHORITY_STARTUP_REQUIRED/);
 });
 
 test('real selection provider adapter uses original durable runtime lease, stops on readback loss and never releases UNKNOWN',async()=>{

@@ -40,7 +40,7 @@ test('NEG-01/02/04/11/12: missing R6 cannot gain production authority via env, b
   for(const source of sources){
     const config=failBeforeUntrustedConfig(source);
     await assert.rejects(startProtectedTransferAndCoreServices(config),
-      {message:'TRANSFER_PROTECTED_R6_ADMISSION_REQUIRED'});
+      {message:source===undefined?'TRANSFER_PROTECTED_R6_ADMISSION_REQUIRED':'TRANSFER_R6_PROVIDER_REQUIRED'});
   }
 });
 

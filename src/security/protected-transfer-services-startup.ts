@@ -81,8 +81,12 @@ export async function startProtectedTransferAndCoreServices(config:ProtectedTran
   // before reading any legacy config, opening a pool, or binding a socket.
   // An instanceof match alone is not a permit: bindCompositionClock uses the
   // provider's private runtime state and cannot be satisfied by a plain object.
-  if(!(config?.r6RuntimeAdmission instanceof ProtectedRecoveryRuntimeAdmission))
+  if(config?.r6RuntimeAdmission===undefined)
     throw Error('TRANSFER_PROTECTED_R6_ADMISSION_REQUIRED');
+  // Preserve the existing malformed-R6 error contract for AI02 callers.
+  // An explicit mock/JSON object is still never an admission provider.
+  if(!(config.r6RuntimeAdmission instanceof ProtectedRecoveryRuntimeAdmission))
+    throw Error('TRANSFER_R6_PROVIDER_REQUIRED');
   config.r6RuntimeAdmission.bindCompositionClock(config);
   // Anchored production still requires actual AI01 native supervisor/owner
   // custody and all registered writers. This denial must not be removed by
