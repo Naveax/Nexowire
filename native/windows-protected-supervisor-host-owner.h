@@ -78,7 +78,9 @@ static BOOL nx_host_defer(NX_HOST_OWNER *o){
   return FALSE;
 }
 static BOOL nx_host_unarmed(const NX_HOST_OWNER *o){
-  return nx_host_address_live(o)&&!o->worker_touched&&!o->stage_touched&&
+  return nx_host_address_live(o)&&o->phase!=NX_HOST_DEFERRED&&
+    !o->deferred&&!o->retirement_quarantined&&
+    !o->worker_touched&&!o->stage_touched&&
     !o->receipt_attached&&!o->original_node_process&&!o->original_node_job&&
     !o->receipt.original_writer&&!o->receipt.receipt_held&&
     !o->worker.process&&!o->worker.job&&!o->worker.observer_cleanup_pending&&
@@ -186,7 +188,8 @@ static BOOL nx_host_transfer_stage_adopt(NX_HOST_OWNER *o,HANDLE *process,HANDLE
     ULONGLONG extent,ULONGLONG policy,ULONGLONG until,HANDLE *readback,
     const BYTE operation_sha[32]){
   if(readback)*readback=NULL;
-  if(!nx_host_address_live(o)||o->phase!=NX_HOST_ADMITTED||!process||!job||
+  if(!nx_host_address_live(o)||
+     (o->phase!=NX_HOST_ADMITTED&&o->phase!=NX_HOST_LAUNCHED)||!process||!job||
      !*process||!*job||!readback||!file_id||!parent||!operation_sha||
      !nx_ordinary_nonzero(operation_sha)||!o->authority||!o->authority->receiver||
      o->stage_touched||o->original_node_process||o->original_node_job||
@@ -207,22 +210,44 @@ static BOOL nx_host_transfer_stage_adopt(NX_HOST_OWNER *o,HANDLE *process,HANDLE
 static BOOL nx_host_receipt_directory_adopt(NX_HOST_OWNER *o,
     const wchar_t *path,const FILE_ID_INFO *parent){
   if(!nx_host_address_live(o)||!o->stage_touched||o->receipt_attached||
-     o->phase==NX_HOST_DEFERRED||!nx_transfer_target_stage_parent_live(&o->stage)||
+     o->phase==NX_HOST_DEFERRED)return FALSE;
+  if(!nx_transfer_target_stage_parent_live(&o->stage)||
      !nx_transfer_receipt_directory_open(&o->receipt,&o->stage,path,parent))
-    return FALSE;
+    return nx_host_defer(o);
   o->receipt_attached=TRUE;return TRUE;
 }
 static BOOL nx_host_receipt_writer_adopt(NX_HOST_OWNER *o,HANDLE *original_writer,
     const FILE_ID_INFO *receipt_id,ULONGLONG extent,const BYTE bytes_sha[32]){
   if(!nx_host_address_live(o)||!o->receipt_attached||o->phase==NX_HOST_DEFERRED||
      !original_writer||!*original_writer||!receipt_id||!bytes_sha||
-     !o->authority||!o->authority->receiver||
-     !o->authority->receiver(o->authority_opaque,o->operation_sha,
-       &o->stage.read.object.file.id,receipt_id))return FALSE;
+     !o->authority||!o->authority->receiver)return FALSE;
+  if(!o->authority->receiver(o->authority_opaque,o->operation_sha,
+       &o->stage.read.object.file.id,receipt_id))return nx_host_defer(o);
   if(!nx_transfer_receipt_original_handoff(&o->receipt,original_writer,receipt_id,
        extent,bytes_sha))return nx_host_defer(o);
   return TRUE;
 }
+/* Signed original receipt bytes are checked AGAINST the same-kernel HANDLE
+ * before explicit stage finish. The caller's verified signed receipt digest
+ * is a value from the independent operation owner, never path-based rehash.
+ * A lost ACK or expired readback deadline remains quarantined.
+ */
+static BOOL nx_host_transfer_stage_finish(NX_HOST_OWNER *o,
+    const BYTE verified_original_receipt_sha[32]){
+  if(!nx_host_address_live(o)||!o->stage_touched||!o->receipt_attached||
+     !o->receipt.original_handoff||o->phase==NX_HOST_DEFERRED||
+     !verified_original_receipt_sha||!nx_ordinary_nonzero(verified_original_receipt_sha))
+    return FALSE;
+  if(memcmp(verified_original_receipt_sha,o->receipt.original_bytes_sha,32)||
+     !o->authority||!o->authority->receiver||
+     !o->authority->receiver(o->authority_opaque,o->operation_sha,
+       &o->stage.read.object.file.id,&o->receipt.receipt.file.id)||
+     !nx_transfer_receipt_combined_retained(&o->receipt)||
+     !nx_transfer_target_stage_readback_finish(&o->stage))
+    return nx_host_defer(o);
+  return TRUE;
+}
+
 /* Terminal acknowledgement is independently bound to the original operation.
  * Local Job exit or the relay's CLOSED_STATUS_ONLY is NEVER a terminal grant.
  * A failed close remains deferred; caller must not destroy/reuse this owner.

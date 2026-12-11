@@ -36,6 +36,14 @@ int wmain(void){
 
   owner=nx_host_owner_create();
   if(!owner)return 8;
+  if(!check(!nx_host_transfer_stage_finish(owner,sha),
+      "unbound_stage_finish_denied"))return 19;
+  NX_HOST_OWNER *deferred_owner=owner;
+  if(!check(!nx_host_defer(owner)&&!nx_host_owner_cancel_unarmed(&owner)&&
+      owner==deferred_owner,"deferred_unarmed_cleanup_denied"))return 20;
+  /* This deferred fixture also remains address-stable. */
+  owner=nx_host_owner_create();
+  if(!owner)return 8;
   NX_HOST_OWNER *identity=owner;
   owner->worker.observer_cleanup_pending=TRUE;owner->worker_touched=TRUE;
   if(!check(!nx_worker_launch_close(&owner->worker)&&
@@ -54,6 +62,21 @@ int wmain(void){
   /* Retained on purpose, no fabricated drain. */
 
   owner=nx_host_owner_create();
+  if(!owner)return 21;
+  op[0]=0xa5;terminal[0]=0x71;
+  authority.abi=NX_HOST_AUTHORITY_ABI;authority.terminal=test_terminal;
+  owner->authority=&authority;owner->authority_opaque=terminal;
+  owner->phase=NX_HOST_LAUNCHED;owner->worker_touched=TRUE;
+  owner->worker.observer_cleanup_pending=TRUE;
+  memcpy(owner->operation_sha,op,32);
+  identity=owner;
+  if(!check(!nx_host_terminal_retire(owner,terminal)&&
+      owner==identity&&owner->phase==NX_HOST_DEFERRED&&
+      !nx_host_owner_release_terminal(&owner),
+      "host_checks_worker_close_failure_and_retains_owner"))return 22;
+  /* The deliberately deferred original worker context is not freed. */
+
+  owner=nx_host_owner_create();
   if(!owner)return 13;
   op[0]=0xa5;terminal[0]=0x71;sha[0]=0x72;
   owner->phase=NX_HOST_LAUNCHED;
@@ -70,5 +93,5 @@ int wmain(void){
       "explicit_terminal_releases_clean_owner"))return 17;
 
   printf("NX_HOST_TOTAL %d\n",checks);
-  return checks==14?0:18;
+  return checks==17?0:18;
 }
