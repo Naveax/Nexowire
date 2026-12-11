@@ -1,0 +1,40 @@
+name: AI04 post-LAB SYSTEM private ACL regression (no install)
+on:
+  push:
+    branches: [agent/nx-04-post-lab-security-20261211]
+    paths: ['.github/workflows/ai04-post-lab-system-acl.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ai04-post-lab-acl-60009c7
+  cancel-in-progress: false
+jobs:
+  private-acl:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 60009c70179f8976673128e9d6a1215e2d32ae98
+          persist-credentials: false
+      - name: Exact source and isolated actual NTFS ACL negative tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse HEAD) -cne '60009c70179f8976673128e9d6a1215e2d32ae98'){throw 'SOURCE'}
+          if((git rev-parse 'HEAD^{tree}') -cne '60365642b0d30e5b3765215b2b5f6e28f2498e32'){throw 'TREE'}
+          if((git hash-object scripts/Install-Nexowire-SystemHubRuntime.ps1) -cne '3f51aeb8708ddff89fc19df30f67768bc1d35dc9'){throw 'SCRIPT'}
+          if((git hash-object test/ai04/system-runtime-private-acl-negative.ps1) -cne '787d8375f9a367af56cc4f6edd7c74034ca91266'){throw 'TEST'}
+          $ev=Join-Path $env:RUNNER_TEMP 'nx04-acl-receipt'
+          New-Item -ItemType Directory -Path $ev -ErrorAction Stop | Out-Null
+          @('source=60009c70179f8976673128e9d6a1215e2d32ae98','tree=60365642b0d30e5b3765215b2b5f6e28f2498e32','workflow='+$env:GITHUB_SHA,'run='+$env:GITHUB_RUN_ID,'attempt='+$env:GITHUB_RUN_ATTEMPT,'runtimeAuthorized=false','effectAuthorized=false','productionReady=false') | Set-Content -LiteralPath (Join-Path $ev 'provenance.txt') -Encoding UTF8
+          & ./test/ai04/system-runtime-private-acl-negative.ps1 | Tee-Object -FilePath (Join-Path $ev 'acl-test.txt')
+          if(@(Select-String -LiteralPath (Join-Path $ev 'acl-test.txt') -Pattern '^PASS ').Count -ne 17){throw 'TEST_COUNT'}
+          if(!(Select-String -LiteralPath (Join-Path $ev 'acl-test.txt') -Pattern '^NX04_SYSTEM_PRIVATE_ACL_17_PASS$')){throw 'TEST_RECEIPT'}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai04-system-private-acl-60009c7
+          path: ${{ runner.temp }}/nx04-acl-receipt
+          if-no-files-found: error
+          retention-days: 14
