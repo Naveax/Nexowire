@@ -41,6 +41,28 @@ export function reviewInstallerSigningBytes(unsigned:Buffer,signed:Buffer,kind:'
 
 const four=['windows-native-installer.exe','windows-protected-supervisor-worker.exe',
   'nx_recovery_clock.node','windows-job-owner.exe'] as const;
+const five=[...four,'windows-protected-supervisor-host.exe'] as const;
+
+/** Exact combined unsigned build intake. Pins come from independently
+ * accepted source/tree/build receipts for the same build, not an old
+ * four-image ZIP plus an unrelated host. No signer, no signed manifest. */
+export function reviewInstallerUnsignedFiveImages(unsigned:ReadonlyMap<string,Buffer>,
+  pins:ReadonlyMap<string,string>){
+  if(unsigned.size!==five.length||pins.size!==five.length)return deny('five exact images required');
+  const seen=new Set<string>();
+  const images=five.map(name=>{
+    const b=unsigned.get(name),expected=pins.get(name);
+    if(!b||!hex(expected)||seen.has(expected)||sha(b)!==expected)return deny('unsigned inventory row '+name);
+    assertWindowsReleasePe(b,name.endsWith('.node')?'dll':'exe');
+    const o=b.readUInt32LE(60)+24;
+    if(b.readUInt32LE(o+144)!==0||b.readUInt32LE(o+148)!==0)return deny('unsigned input contains certificate');
+    seen.add(expected);
+    return Object.freeze({name,unsignedSha256:expected,postSigningSha256:null});
+  });
+  return Object.freeze({status:'UNSIGNED_STAGING_ONLY' as const,images:Object.freeze(images),
+    signedManifestAuthenticated:false,releaseAuthorized:false});
+}
+
 export type InstallerSigningInventoryRow=Readonly<{
   name:string;unsignedSha256:string;postSigningSha256:string;
   publisherDerSha256:string;publisherThumbprint:string;publisherSubject:string;
@@ -69,6 +91,7 @@ export function reviewInstallerFiveImageInventory(hostName:string,
     return Object.freeze({name,...review,publisherDerSha256:row.publisherDerSha256,
       publisherThumbprint:row.publisherThumbprint,publisherSubject:row.publisherSubject});
   });
+  reviewInstallerUnsignedFiveImages(unsigned,new Map(result.map(row=>[row.name,row.unsignedSha256])));
   return Object.freeze({status:'FIVE_IMAGE_CORRESPONDENCE_ONLY' as const,images:Object.freeze(result),
     signedManifestAuthenticated:false,originalReleaseSetSha256:null,
     providerEnrollmentAuthenticated:false,releaseAuthorized:false});

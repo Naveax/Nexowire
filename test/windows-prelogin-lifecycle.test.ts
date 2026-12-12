@@ -169,8 +169,9 @@ test('CLI routes prelogin lifecycle separately from interactive Agent',()=>{
 
 test('task shell is fixed Windows PowerShell with bounded noninteractive execution',()=>{
   const source=readFileSync(new URL('../src/agent/windows-prelogin-lifecycle.ts',import.meta.url),'utf8');
-  const start=source.indexOf('function taskShell(script:string):unknown{');
-  const end=source.indexOf('interface TaskProbe',start);
+  const start=source.indexOf('function taskShell(script:string,diagnostics?:TaskShellDiagnostics[]):unknown{');
+  const end=source.indexOf('\nexport const PRELOGIN_AGENT_TASK_VISIBILITY_PS=',start);
+  assert.equal(source.indexOf('function taskShell(',start+1),-1,'single fixed task shell');
   const shell=source.slice(start,end);
   assert.ok(start>0&&end>start);
   assert.match(shell,/spawnSync\(POWERSHELL/);
