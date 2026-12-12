@@ -30,12 +30,14 @@ export type PrimaryNativeTerminalInput=Readonly<{
 export type PreparedOriginalTerminal=Readonly<{
   /** AI03 canonical archived terminal, including SHA of original detached proof. */
   terminal:Readonly<Record<string,unknown>>;
+  publication:Readonly<{payload:string;signature:string}>;
   /** Exact original proof passed to prepareTerminal; never substitute confirmation signature. */
   terminalProof:Uint8Array;
   confirmationProof:Uint8Array;
   receiptBytes:Uint8Array;
 }>;
 export interface PrimaryTerminalContinuation<Original extends OriginalTransferTerminalScope>{
+  prepareTerminal(original:Original,publication:Readonly<{payload:string;signature:string}>,receiptBytes:Uint8Array,nativeReceiptIdentitySha256:string,terminalProof:Uint8Array,signal:AbortSignal):Promise<unknown>;
   settlePrimary(original:Original,terminalSha256:string,receiptBytes:Uint8Array|null,confirmationProof:Uint8Array,signal:AbortSignal):Promise<unknown>;
   verifyTerminalForNativeOwner(input:PrimaryNativeTerminalInput,confirmationProof:Uint8Array,signal:AbortSignal):Promise<unknown>;
 }
@@ -88,14 +90,14 @@ export class OriginalTerminalContinuation<Original extends OriginalTransferTermi
        ![e.sessionBinding,e.bindingSha256,e.intentSha256,e.producerSha256,e.nativeReceiptIdentitySha256,
          e.terminalSignerSpkiSha256,o.reservationSha256,o.operation.intentSha256,o.nativeOwnerSha256,o.nativeOperationSha256,o.target.stageIdentitySha256].every(nz)||
        hash(canonical(b))!==e.bindingSha256||hash(canonical(p))!==e.intentSha256||
-       !provider||typeof provider.settlePrimary!=='function'||typeof provider.verifyTerminalForNativeOwner!=='function'||
+       !provider||typeof provider.prepareTerminal!=='function'||typeof provider.settlePrimary!=='function'||typeof provider.verifyTerminalForNativeOwner!=='function'||
        !boundary||!['assertLive','prepared','retainUnknown'].every(k=>typeof (boundary as unknown as Record<string,unknown>)[k]==='function'))
       deny('NX10_TERMINAL_ENROLLMENT');
     this.#key=createPublicKey(e.terminalSignerPublicKeyPem);
     if(this.#key.asymmetricKeyType!=='ed25519'||hash(this.#key.export({type:'spki',format:'der'}))!==e.terminalSignerSpkiSha256)
       deny('NX10_TERMINAL_SIGNER');
     this.#e=e;
-    this.#provider=Object.freeze({settlePrimary:provider.settlePrimary.bind(provider),verifyTerminalForNativeOwner:provider.verifyTerminalForNativeOwner.bind(provider)});
+    this.#provider=Object.freeze({prepareTerminal:provider.prepareTerminal.bind(provider),settlePrimary:provider.settlePrimary.bind(provider),verifyTerminalForNativeOwner:provider.verifyTerminalForNativeOwner.bind(provider)});
     this.#boundary=Object.freeze({assertLive:boundary.assertLive.bind(boundary),prepared:boundary.prepared.bind(boundary),retainUnknown:boundary.retainUnknown.bind(boundary)});
     this.#boundary.assertLive();
   }
@@ -111,23 +113,27 @@ export class OriginalTerminalContinuation<Original extends OriginalTransferTermi
   }
   /** Called once by the existing settlement-while-held continuation AFTER
    * actual ADOPT, never by the FINISH ACK handler or a replay. */
-  async settleWhileHeld(raw:Buffer,expectedProofSha256:string,signal:AbortSignal):Promise<void>{
+  async settleWhileHeld(raw:Buffer,expectedProofSha256:string,signal:AbortSignal,assertOriginalHeld:()=>void):Promise<void>{
     if(this.#state!=='READY'){this.invalidate();return deny('NX10_TERMINAL_UNKNOWN');}
     this.#state='IN_PROGRESS';
     try{
       const start=this.#clock.sample(),e=this.#e,o=e.original,q:ReceiptRequest=parseOriginalReceiptRequest(Buffer.from(raw));
-      const live=()=>{signal.throwIfAborted();if(this.#state!=='IN_PROGRESS')deny('NX10_TERMINAL_UNKNOWN');this.#boundary.assertLive();this.#clock.checked(start);};
+      const live=()=>{signal.throwIfAborted();if(this.#state!=='IN_PROGRESS')deny('NX10_TERMINAL_UNKNOWN');this.#boundary.assertLive();assertOriginalHeld();signal.throwIfAborted();this.#clock.checked(start);};
       live();
       if(q.step!=='ADOPT'||q.operationSha256!==o.nativeOperationSha256||q.sessionBinding!==e.sessionBinding||
          q.bindingSha256!==e.bindingSha256||q.intentSha256!==e.intentSha256||hash(canonical(q.producer))!==e.producerSha256||
          !nz(expectedProofSha256))deny('NX10_TERMINAL_REQUEST');
       const prepared=await this.#boundary.prepared(signal);live();
-      const t=structuredClone(prepared.terminal),proof=Buffer.from(prepared.terminalProof),confirmation=Buffer.from(prepared.confirmationProof),receipt=Buffer.from(prepared.receiptBytes);
+      const t=structuredClone(prepared.terminal),publication=Object.freeze({...prepared.publication}),proof=Buffer.from(prepared.terminalProof),confirmation=Buffer.from(prepared.confirmationProof),receipt=Buffer.from(prepared.receiptBytes);
+      if(!exact(publication,['payload','signature'])||typeof publication.payload!=='string'||typeof publication.signature!=='string'||
+         publication.payload.length<1||publication.payload.length>43692||!/^[A-Za-z0-9_-]+$/.test(publication.payload)||!/^[A-Za-z0-9_-]{86}$/.test(publication.signature))deny('NX10_PUBLICATION_ENCODING');
+      const publicationBytes=Buffer.from(publication.payload,'base64url'),publicationSignature=Buffer.from(publication.signature,'base64url');
+      if(publicationBytes.toString('base64url')!==publication.payload||publicationSignature.length!==64||publicationSignature.toString('base64url')!==publication.signature)deny('NX10_PUBLICATION_ENCODING');
       if(!t||!exact(t,terminalKeys)||t.outcome!=='APPLIED'||t.reservationSha256!==o.reservationSha256||
          t.operationSha256!==o.operation.intentSha256||t.nativeOwnerSha256!==o.nativeOwnerSha256||t.nativeOperationSha256!==o.nativeOperationSha256||
          t.stageIdentitySha256!==o.target.stageIdentitySha256||t.nativeReceiptIdentitySha256!==e.nativeReceiptIdentitySha256||
          t.receiptBytesSha256!==q.receiptBytesSha256||receipt.length!==q.receiptBytes||hash(receipt)!==q.receiptBytesSha256||
-         t.receiptSemanticSha256!==snapshotReceipt(receipt,o)||!nz(t.publicationEvidenceSha256)||
+         t.receiptSemanticSha256!==snapshotReceipt(receipt,o)||t.publicationEvidenceSha256!==hash(publicationBytes)||
          proof.length!==64||confirmation.length!==64||hash(proof)!==expectedProofSha256||t.signedTerminalSha256!==expectedProofSha256)
         deny('NX10_TERMINAL_CORRESPONDENCE');
       // AI03 detached Ed25519 original proof and distinct CONFIRM proof.
@@ -142,19 +148,27 @@ export class OriginalTerminalContinuation<Original extends OriginalTransferTermi
       this.#retained=Object.freeze({proof:Buffer.from(proof),confirmation:Buffer.from(confirmation),receipt:Buffer.from(receipt),terminalSha256,input,extent:q.receiptBytes,adoptNonce:q.nonce});
       // No automatic retry or confirmPrimary recovery on ambiguity. The
       // provider must be the corrected independent SQL implementation.
+      const pending=await this.#provider.prepareTerminal(structuredClone(o),publication,Buffer.from(receipt),e.nativeReceiptIdentitySha256,Buffer.from(proof),signal);live();
+      if(!pending||typeof pending!=='object'||!exact(pending,['status','terminalSha256','effectAuthorized'])||
+         (pending as Record<string,unknown>).status!=='PENDING_TERMINAL'||(pending as Record<string,unknown>).terminalSha256!==terminalSha256||
+         (pending as Record<string,unknown>).effectAuthorized!==false)deny('NX10_PRIMARY_PREPARE_DIVERGED');
       const settled=await this.#provider.settlePrimary(structuredClone(o),terminalSha256,Buffer.from(receipt),Buffer.from(confirmation),signal);live();
       if(!matchingResult(settled,'PRIMARY_CONFIRMED',terminalSha256)||(settled as Record<string,unknown>).outcome!=='APPLIED')deny('NX10_PRIMARY_NOT_CONFIRMED');
+      const commit=(settled as Record<string,unknown>).commit;
+      if(!commit||typeof commit!=='object'||!exact(commit,['jobId','requestId','epoch','sha256','commitId']))deny('NX10_COMMIT_FIELDS');
+      const c=commit as Record<string,unknown>,b=o.target.binding,p=o.target.intent;
+      if(c.jobId!==b.id||c.requestId!==p.requestId||c.commitId!==p.requestId||c.epoch!==p.epoch||c.sha256!==b.sha256)deny('NX10_COMMIT_CORRESPONDENCE');
       this.#state='SETTLED';
     }catch{this.invalidate();return deny('NX10_TERMINAL_UNKNOWN');}
   }
   /** FINISH only performs fresh readback, never primary settlement twice. */
-  async verifyFinish(raw:Buffer,expectedProofSha256:string,signal:AbortSignal):Promise<Buffer>{
+  async verifyFinish(raw:Buffer,expectedProofSha256:string,signal:AbortSignal,assertOriginalHeld:()=>void):Promise<Buffer>{
     const saved=this.#retained;
     if(this.#state!=='SETTLED'||!saved){this.invalidate();return deny('NX10_TERMINAL_UNKNOWN');}
     this.#state='VERIFYING';
     try{
       const start=this.#clock.sample(),e=this.#e,o=e.original,q=parseOriginalReceiptRequest(Buffer.from(raw));
-      const live=()=>{signal.throwIfAborted();if(this.#state!=='VERIFYING')deny('NX10_TERMINAL_UNKNOWN');this.#boundary.assertLive();this.#clock.checked(start);};
+      const live=()=>{signal.throwIfAborted();if(this.#state!=='VERIFYING')deny('NX10_TERMINAL_UNKNOWN');this.#boundary.assertLive();assertOriginalHeld();signal.throwIfAborted();this.#clock.checked(start);};
       live();
       if(q.step!=='FINISH'||q.nonce===saved.adoptNonce||q.operationSha256!==o.nativeOperationSha256||q.sessionBinding!==e.sessionBinding||
          q.bindingSha256!==e.bindingSha256||q.intentSha256!==e.intentSha256||hash(canonical(q.producer))!==e.producerSha256||

@@ -95,7 +95,7 @@ jobs:
           node --import tsx test/ai01/v10-terminal-proof.mjs $clock $pin $out | Tee-Object -FilePath (Join-Path $out 'terminal.tap')
           if($LASTEXITCODE -ne 0){throw 'TERMINAL_GATE_FAILED'}
           $log=Get-Content (Join-Path $out 'terminal.tap') -Raw
-          if($log -notmatch 'NX10_TOTAL 19' -or ([regex]::Matches($log,'NX10_PASS ')).Count -ne 19){throw 'TERMINAL_SCOPE_MISMATCH'}
+          if($log -notmatch 'NX10_TOTAL 24' -or ([regex]::Matches($log,'NX10_PASS ')).Count -ne 24){throw 'TERMINAL_SCOPE_MISMATCH'}
       - name: Actual native raw proof hash and retained kernel object on loss
         shell: pwsh
         run: |
@@ -111,7 +111,7 @@ jobs:
             source=(git rev-parse HEAD).Trim()
             tree=(git rev-parse 'HEAD^{tree}').Trim()
             scope='EXACT_TERMINAL_BYTES_AND_LOSS_QUARANTINE_ONLY'
-            uniqueCases=33
+            uniqueCases=38
             realEd25519='PASS'
             nativeRawProofGate='PASS'
             actualPrimaryPgSettlement='BLOCKED_AI03_SQL_TRUST_BOUNDARY'

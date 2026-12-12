@@ -157,7 +157,7 @@ static BOOL nx_host_receipt_wire_dispatch(NX_HOST_RECEIPT_WIRE_OWNER *w,const BY
     r.remote,r.pid,r.creation,r.session_id,&r.id,r.extent,r.bytes_sha,terminal);
   if(!local||w->delivery_unknown||!nx_installer_sha256(raw,bytes,request_post)||
      memcmp(request_post,r.request_sha,32)||memcmp(r.request_sha,verified_request_sha,32)||
-     (terminal&&(!nx_host_receipt_wire_proof(r.step,w->terminal_proof,w->terminal_proof_bytes,digest,post)||
+     (terminal&&(w->terminal_proof_bytes!=terminal_proof_bytes||!nx_host_receipt_wire_proof(r.step,w->terminal_proof,w->terminal_proof_bytes,digest,post)||
       memcmp(w->terminal_proof_sha,digest,32)||memcmp(terminal_proof,w->terminal_proof,terminal_proof_bytes)||
       memcmp(independently_verified_terminal,digest,32)))){
     w->delivery_unknown=TRUE;return nx_host_receipt_dispatch_unknown(w->dispatcher);

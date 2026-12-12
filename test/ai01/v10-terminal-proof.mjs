@@ -24,8 +24,10 @@ const o={operation:{intentSha256:h('1'),operationId:p.requestId},target:{intent:
 const fields={jobId:b.id,requestId:p.requestId,epoch:1,targetDeviceId:b.targetDeviceId,targetPath:b.targetPath,size:0,sha256:b.sha256};
 const r=Object.freeze({...fields,proof:sign(null,canon(fields),receiptSigner.privateKey).toString('base64url')});
 const receipt=Buffer.from(JSON.stringify(r)),digest=sha(receipt);
+const pubBytes=canon(['disposable-publication-fixture',p.requestId,digest]),publication={payload:pubBytes.toString('base64url'),signature:sign(null,pubBytes,providerSigner.privateKey).toString('base64url')};
+const commit={jobId:b.id,requestId:p.requestId,commitId:p.requestId,epoch:p.epoch,sha256:b.sha256};
 const semantic={outcome:'APPLIED',reservationSha256:o.reservationSha256,operationSha256:o.operation.intentSha256,receiptBytesSha256:digest,
-  receiptSemanticSha256:sha(Buffer.from(JSON.stringify(Object.values(r)))),publicationEvidenceSha256:h('6'),
+  receiptSemanticSha256:sha(Buffer.from(JSON.stringify(Object.values(r)))),publicationEvidenceSha256:sha(pubBytes),
   nativeOwnerSha256:o.nativeOwnerSha256,nativeOperationSha256:o.nativeOperationSha256,nativeReceiptIdentitySha256:h('7'),stageIdentitySha256:o.target.stageIdentitySha256};
 const proof=sign(null,canon(semantic),terminalSigner.privateKey),proofSha=sha(proof),t={...semantic,signedTerminalSha256:proofSha},tsha=sha(canon(t));
 const confirmation=sign(null,canon(['CONFIRM',t]),terminalSigner.privateKey);
@@ -39,12 +41,16 @@ const request=(step,nonce=h('9'),alter={})=>canon({domain:'nexowire.transfer.ori
 const adopt=request('ADOPT'),finish=request('FINISH',h('a')),signal=()=>new AbortController().signal;
 let count=0;const ok=n=>{count++;console.log('NX10_PASS '+n);};
 function setup(options={}){
-  let settlements=0,readbacks=0,retained=0,active=true,dispatches=0,losses=0;
+  let prepares=0,settlements=0,readbacks=0,retained=0,active=true,dispatches=0,losses=0;
   const term=new OriginalTerminalContinuation(e,{
+    async prepareTerminal(original,pub,bytes,receiptId,originalProof,abort){
+      prepares++;abort.throwIfAborted();assert.deepEqual(original,o);assert.deepEqual(pub,publication);assert.deepEqual(bytes,receipt);assert.equal(receiptId,e.nativeReceiptIdentitySha256);assert.deepEqual(originalProof,proof);
+      return options.prepareResult??{status:'PENDING_TERMINAL',terminalSha256:tsha,effectAuthorized:false};
+    },
     async settlePrimary(original,terminalSha256,bytes,confirm,abort){
       settlements++;abort.throwIfAborted();assert.deepEqual(original,o);assert.equal(terminalSha256,tsha);assert.deepEqual(bytes,receipt);assert.deepEqual(confirm,confirmation);
       if(options.settleError)throw Error('ambiguous COMMIT fixture');
-      return options.settleResult??{status:'PRIMARY_CONFIRMED',outcome:'APPLIED',terminalSha256:tsha,effectAuthorized:false,releaseAuthorized:false};
+      return options.settleResult??{status:'PRIMARY_CONFIRMED',outcome:'APPLIED',terminalSha256:tsha,commit,effectAuthorized:false,releaseAuthorized:false};
     },
     async verifyTerminalForNativeOwner(input,confirm,abort){
       readbacks++;abort.throwIfAborted();assert.equal(input.signedTerminalSha256,proofSha);assert.equal(input.nativeOperationSha256,o.nativeOperationSha256);
@@ -53,11 +59,12 @@ function setup(options={}){
     }
   },{
     assertLive(){if(!active)throw Error('retained unknown');},
-    async prepared(){return {terminal:t,terminalProof:proof,confirmationProof:confirmation,receiptBytes:receipt,...options.prepared};},
+    async prepared(){return {terminal:t,publication,terminalProof:proof,confirmationProof:confirmation,receiptBytes:receipt,...options.prepared};},
     retainUnknown(){retained++;active=false;}
   },clock);
   const native={
     assertLive(){if(!active)throw Error('native unknown');},
+    assertOriginalHeld(raw,phase){if(!active||options.heldFailure&&phase==='AFTER')throw Error('original no longer held');assert(JSON.parse(raw).producer.pid===producer.pid);},
     async evidence(raw,challenge){
       const q=JSON.parse(raw),now=clock.now(),payload=canon({domain:'nexowire.transfer.original-custody-evidence.v1',step:q.step,operationSha256:q.operationSha256,
         sessionBinding:q.sessionBinding,requestSha256:sha(raw),challenge,producerSha256:sha(canon(q.producer)),receiptBytes:q.receiptBytes,
@@ -73,15 +80,15 @@ function setup(options={}){
     },
     deliveryLost(){losses++;active=false;}
   };
-  return {term,native,counts:()=>({settlements,readbacks,retained,dispatches,losses})};
+  return {term,native,counts:()=>({prepares,settlements,readbacks,retained,dispatches,losses})};
 }
 const reject=(fn)=>assert.rejects(fn,/NX10_TERMINAL_UNKNOWN/);
 {
- const x=setup();await x.term.settleWhileHeld(adopt,proofSha,signal());
- assert.deepEqual(await x.term.verifyFinish(finish,proofSha,signal()),proof);
- assert.deepEqual(x.counts(),{settlements:1,readbacks:1,retained:0,dispatches:0,losses:0});
+ const x=setup();await x.term.settleWhileHeld(adopt,proofSha,signal(),()=>{});
+ assert.deepEqual(await x.term.verifyFinish(finish,proofSha,signal(),()=>{}),proof);
+ assert.deepEqual(x.counts(),{prepares:1,settlements:1,readbacks:1,retained:0,dispatches:0,losses:0});
  ok('exact_original_proof_and_distinct_confirmation_fixture');
- await reject(()=>x.term.verifyFinish(finish,proofSha,signal()));
+ await reject(()=>x.term.verifyFinish(finish,proofSha,signal(),()=>{}));
  assert.equal(x.counts().settlements,1);assert.equal(x.counts().readbacks,1);ok('finish_replay_no_second_settlement');
 }
 for(const [name,options] of [
@@ -91,33 +98,34 @@ for(const [name,options] of [
  ['receipt_byte_mutation',{prepared:{receiptBytes:Buffer.concat([receipt,Buffer.from(' ')])}}],
  ['wrong_native_operation',{prepared:{terminal:{...t,nativeOperationSha256:h('b')}}}],
  ['wrong_native_receipt',{prepared:{terminal:{...t,nativeReceiptIdentitySha256:h('b')}}}],
- ['semantic_hash_substituted',{prepared:{terminal:{...t,signedTerminalSha256:tsha}}}]
+ ['semantic_hash_substituted',{prepared:{terminal:{...t,signedTerminalSha256:tsha}}}],
+ ['publication_payload_substituted',{prepared:{publication:{...publication,payload:Buffer.from('other').toString('base64url')}}}]
 ]){
- const x=setup(options);await reject(()=>x.term.settleWhileHeld(adopt,proofSha,signal()));
- assert.equal(x.counts().settlements,0);assert.equal(x.counts().retained,1);ok(name);
+ const x=setup(options);await reject(()=>x.term.settleWhileHeld(adopt,proofSha,signal(),()=>{}));
+ assert.equal(x.counts().prepares,0);assert.equal(x.counts().settlements,0);assert.equal(x.counts().retained,1);ok(name);
 }
 {
- const x=setup();await reject(()=>x.term.verifyFinish(finish,proofSha,signal()));assert.equal(x.counts().settlements,0);ok('finish_before_settlement_denied');
+ const x=setup();await reject(()=>x.term.verifyFinish(finish,proofSha,signal(),()=>{}));assert.equal(x.counts().settlements,0);ok('finish_before_settlement_denied');
 }
 {
- const x=setup({settleError:true});await reject(()=>x.term.settleWhileHeld(adopt,proofSha,signal()));
- await reject(()=>x.term.settleWhileHeld(adopt,proofSha,signal()));assert.equal(x.counts().settlements,1);assert.equal(x.counts().readbacks,0);ok('ambiguous_commit_no_retry');
+ const x=setup({settleError:true});await reject(()=>x.term.settleWhileHeld(adopt,proofSha,signal(),()=>{}));
+ await reject(()=>x.term.settleWhileHeld(adopt,proofSha,signal(),()=>{}));assert.equal(x.counts().settlements,1);assert.equal(x.counts().readbacks,0);ok('ambiguous_commit_no_retry');
 }
 {
  const x=setup({settleResult:{status:'SETTLED',terminalSha256:tsha,effectAuthorized:false,releaseAuthorized:false}});
- await reject(()=>x.term.settleWhileHeld(adopt,proofSha,signal()));assert.equal(x.counts().readbacks,0);ok('status_only_primary_denied');
+ await reject(()=>x.term.settleWhileHeld(adopt,proofSha,signal(),()=>{}));assert.equal(x.counts().readbacks,0);ok('status_only_primary_denied');
 }
 {
  const x=setup({readbackResult:{status:'NATIVE_TERMINAL_CORRESPONDENCE_MATCHED_ONLY',terminalSha256:tsha,effectAuthorized:false,releaseAuthorized:true}});
- await x.term.settleWhileHeld(adopt,proofSha,signal());await reject(()=>x.term.verifyFinish(finish,proofSha,signal()));ok('release_permission_denied');
+ await x.term.settleWhileHeld(adopt,proofSha,signal(),()=>{});await reject(()=>x.term.verifyFinish(finish,proofSha,signal(),()=>{}));ok('release_permission_denied');
 }
 {
- const x=setup();await x.term.settleWhileHeld(adopt,proofSha,signal());
- await reject(()=>x.term.verifyFinish(request('FINISH',h('a'),{operationSha256:h('b')}),proofSha,signal()));assert.equal(x.counts().readbacks,0);ok('finish_original_operation_bound');
+ const x=setup();await x.term.settleWhileHeld(adopt,proofSha,signal(),()=>{});
+ await reject(()=>x.term.verifyFinish(request('FINISH',h('a'),{operationSha256:h('b')}),proofSha,signal(),()=>{}));assert.equal(x.counts().readbacks,0);ok('finish_original_operation_bound');
 }
 {
- const x=setup();await x.term.settleWhileHeld(adopt,proofSha,signal());
- await reject(()=>x.term.verifyFinish(finish,tsha,signal()));assert.equal(x.counts().readbacks,0);ok('semantic_digest_not_raw_proof');
+ const x=setup();await x.term.settleWhileHeld(adopt,proofSha,signal(),()=>{});
+ await reject(()=>x.term.verifyFinish(finish,tsha,signal(),()=>{}));assert.equal(x.counts().readbacks,0);ok('semantic_digest_not_raw_proof');
 }
 {
  const x=setup(),issuer=createExactOriginalReceiptAckIssuer(enroll,ackSigner.privateKey,x.term,x.native,clock);let adopted;
@@ -126,7 +134,7 @@ for(const [name,options] of [
  },invalidate(){issuer.deliveryLost();}},clock);
  await session.capture(b,p,identity);await session.adopt(b,p,identity,r,receipt.length,digest);
  assert(adopted);await issuer.settleCompletedWhileHeld(proofSha,signal());await session.finish(b,p,identity,digest);
- assert.deepEqual(x.counts(),{settlements:1,readbacks:1,retained:0,dispatches:3,losses:0});ok('exact_issuer_producer_crypto_fixture_chain');
+ assert.deepEqual(x.counts(),{prepares:1,settlements:1,readbacks:1,retained:0,dispatches:3,losses:0});ok('exact_issuer_producer_crypto_fixture_chain');
  issuer.deliveryLost();issuer.deliveryLost();assert.equal(x.counts().retained,1);assert.equal(x.counts().losses,1);ok('post_dispatch_loss_sticky_native_notification');
  await assert.rejects(issuer.issue(finish,signal()),/NX10_ACK_UNKNOWN/);assert.equal(x.counts().dispatches,3);ok('lost_ack_no_replay');
 }
@@ -135,6 +143,24 @@ for(const [name,options] of [
  const ac=new AbortController();ac.abort();
  await assert.rejects(issuer.issue(request('CAPTURE'),ac.signal),/NX10_ACK_UNKNOWN/);assert.equal(x.counts().dispatches,0);assert.equal(x.counts().losses,1);ok('aborted_delivery_retains');
 }
+{
+ const x=setup({prepareResult:{status:'PENDING_TERMINAL',terminalSha256:h('b'),effectAuthorized:false}});
+ await reject(()=>x.term.settleWhileHeld(adopt,proofSha,signal(),()=>{}));assert.equal(x.counts().prepares,1);assert.equal(x.counts().settlements,0);ok('prepare_exact_digest_before_primary_mutation');
+}
+{
+ const x=setup({settleResult:{status:'PRIMARY_CONFIRMED',outcome:'APPLIED',terminalSha256:tsha,commit:{...commit,commitId:randomUUID()},effectAuthorized:false,releaseAuthorized:false}});
+ await reject(()=>x.term.settleWhileHeld(adopt,proofSha,signal(),()=>{}));assert.equal(x.counts().readbacks,0);ok('wrong_primary_commit_identity_denied');
+}
+{
+ const x=setup();let heldChecks=0;
+ await reject(()=>x.term.settleWhileHeld(adopt,proofSha,signal(),()=>{if(++heldChecks===3)throw Error('original drift after prepare');}));
+ assert.equal(x.counts().prepares,1);assert.equal(x.counts().settlements,0);ok('held_recheck_after_prepare_denies_settlement');
+}
+{
+ const x=setup({heldFailure:true}),issuer=createExactOriginalReceiptAckIssuer(enroll,ackSigner.privateKey,x.term,x.native,clock);
+ await assert.rejects(issuer.issue(request('CAPTURE'),signal()),/NX10_ACK_UNKNOWN/);
+ assert.equal(x.counts().dispatches,1);assert.equal(x.counts().losses,1);ok('native_post_dispatch_drift_denies_ack');
+}
 writeFileSync(path.join(process.argv[4],'original-terminal-proof.bin'),proof);
 writeFileSync(path.join(process.argv[4],'original-terminal-proof.sha256'),proofSha);
-console.log('NX10_TOTAL '+count);assert.equal(count,19);
+console.log('NX10_TOTAL '+count);assert.equal(count,24);
