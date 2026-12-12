@@ -140,11 +140,13 @@ static BOOL nx_host_runtime_paths_live(NX_HOST_OWNER *o,BOOL worker_held){
 static BOOL nx_host_bind_runtime_paths(NX_HOST_OWNER *o,const NX_HOST_PRESTART_ENROLLMENT *e){
   if(!o||!e||!e->pins||o->paths.bound||
      !e->manifest_path||!e->signature_path||
+     wcslen(e->manifest_path)>=PATH_CAP||wcslen(e->signature_path)>=PATH_CAP||
      wcscpy_s(o->paths.manifest,PATH_CAP,e->manifest_path)||
      wcscpy_s(o->paths.signature,PATH_CAP,e->signature_path))return FALSE;
   for(DWORD n=0;n<7;n++){
     DWORD j=e->indices[n];
     if(j>=e->count||j>=o->inventory.count||!e->pins[j].path||
+       wcslen(e->pins[j].path)>=PATH_CAP||
        wcscpy_s(o->paths.roles[n],PATH_CAP,e->pins[j].path))return FALSE;
     o->paths.indices[n]=j;
   }
