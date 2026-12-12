@@ -1,0 +1,16 @@
+# AI01 host/provider custody delta (isolated integration)
+
+Base AI01: 1f73fb77402bb86fa3d1aa567a3352f53ea62418.
+AI05 exact native overlay only: 3d94e2c45b89f16a59456726d3eee00b3b14e74c, installer C 57eac00fe479c9d10e1f68bf81c70b60c1dc3b78 and retirement header e407e3c37e128ff4677601681fc380ee07f39ef3. AI05 files are unchanged donor bytes. AI02 retains the joint fan-in CI and release packaging responsibility.
+
+AI01 source:
+- Address and thread stable owner; immutable single operation SHA. Dispatch callback receives exact role, descriptor path and operation digest as well as existing enrolled descriptor/binding.
+- NX_HOST_AUTHORITY_V1 layout-size gate rejects the former weaker callback shape. Mandatory writer-origin, stage-creation and stage-fence contracts are additional checks; no caller bool or witness status becomes a permit.
+- Receipt capture requires an already-held local custody handle at creation, live retained Node process/job, exact namespace path, independent creation provenance, and duplicate-back comparison of the original remote writer slot to the same kernel object. Adoption only consumes the owner-owned slot; signed byte digest and remote object are rechecked. No path reopen, PID discovery or DUPLICATE_CLOSE_SOURCE. Node retains its own descriptor until authenticated delivery. This does not implement a Node CRT/N-API bridge.
+- Terminal retirement checks fresh independent terminal callback and receiver drain before closing original custody; worker close is checked before receipt release. Terminal retry and owner release recheck the independent fence. AI05 stage record moves the original creation slot into this owner; explicit stage retirement delegates to the exact native adapter under both owner/drain and independent stage fence, with uncertain disposition quarantined. No automatic deletion on receiver death.
+
+Exact provider correspondence:
+AI03 d32b6ba678401c3e5a7b99ac8cb8e0cb57ccb9ac implements PostgresLifecycleWitness exchange and bindScheduledV6 (consumeForward, consumeRelease, settleTerminal). ProtectedRecoveryRuntimeAdmission also exposes readOrdinaryWriterStatus, settleHistoricalOrdinaryWriter, readFrozenHistoryLocked. READBACK/READ_FROZEN and committed status are not native prestart, peer, writer-origin, transfer terminal or permanent stage-absence grants. The existing scheduled native verifier remains a mandatory independently provisioned input. There is no complete native ABI implementation in this AI03 donor; no status-to-grant conversion is introduced.
+AI07 d52c9eff4b013b1311080a4634ccba95acac3cf9 validates canonical receipt bytes; ProtectedTransferReceiptStore.persist still creates fs.open('wx+') and closes its FileHandle in finally. Native original producer, creation-time handoff, authenticated same-object acknowledgement and Node close choreography are not supplied by that donor. Capture requires them, not an inferred file ID.
+
+Validation: one isolated Windows workflow links host, AI05 installer and new delta fixture with MSVC CFG flags, executes only new local kernel and negative-provider tests. Test authority is fixture-only. No real SCM install, SYSTEM session, production signer/operator, native Node producer or external provider binding is claimed. Existing 19 checks are not rerun. Canonical FROZEN, CORE FALSE, production NO-GO; no migration or release packaging change.
