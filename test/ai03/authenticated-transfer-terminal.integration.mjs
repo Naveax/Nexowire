@@ -7,6 +7,7 @@ import {readFileSync,writeFileSync,mkdtempSync,realpathSync} from 'node:fs';
 import path from 'node:path';
 import pg from 'pg';
 import {finalTransferSigningBytes} from '../../src/agent/native-transfer-publisher.js';
+import {reviewTransferOperationLocked} from '../../src/security/transfer-operation-intent.js';
 import {transferNativeClaimDigest} from '../../src/security/protected-transfer-authority.js';
 import {PostgresLifecycleWitness,createLifecycleWitnessServer} from '../../src/security/postgres-lifecycle-witness.js';
 import {ProtectedRecoveryWitnessReadback,createRecoveryCommitReadback,witnessCanonicalJson as json} from '../../src/security/recovery-provider-readback.js';
@@ -72,14 +73,32 @@ test('real PG witness, existing CAS and restore divergence',async()=>{
  try{
   const signal=()=>new AbortController().signal,tk=generateKeyPairSync('ed25519'),rk=generateKeyPairSync('ed25519');
   const signer=k=>({publicKeyPem:k.publicKey.export({type:'spki',format:'pem'}).toString(),spkiSha256:pin(k.publicKey)});
-  const f=await seed(true),s=f.s;
+  const f=await seed(),s=f.s,headT={sequence:'0',hash:sha(uid())};
+  await ext.query('UPDATE witness_lifecycle SET head=$2 WHERE authority_id=$1',[s.authorityId,headT.hash]);
   const b={ownerId:s.ownerAccountId,projectId:'lab',sourceDeviceId:uid(),targetDeviceId:s.deviceId,id:uid(),sourcePath:'C:\\source\\file',targetPath:'C:\\ProgramData\\file',size:0,sha256:sha('')};
   b.stagePath=b.targetPath+'.nexowire-upload-'+b.id+'.part';
   const l={epoch:1,token:sha(uid())},p={kind:'publish',requestId:uid(),epoch:1,offset:0,length:0,sha256:b.sha256,dispatched:true};
   const c={claimId:uid(),jobId:b.id,requestId:p.requestId,epoch:1,intentSha256:transferNativeClaimDigest(b,l,p)};
-  const scope={authorityId:s.authorityId,storeId:s.storeId,tenantId:uid(),deviceId:s.deviceId,registrationSha256:sha(uid()),principalSha256:sha(uid()),nativeIdentitySha256:sha(uid()),participantSignerSpkiSha256:pin(tk.publicKey),head:genesis};
+  const scope={authorityId:s.authorityId,storeId:s.storeId,tenantId:uid(),deviceId:s.deviceId,registrationSha256:sha(uid()),principalSha256:sha(uid()),nativeIdentitySha256:sha(uid()),participantSignerSpkiSha256:pin(tk.publicKey),head:headT};
   const target={scope,operationNonce:sha(uid()),operationIntentSha256:sha(uid()),binding:b,lease:l,intent:p,claim:c,sourceEvidenceSha256:sha(uid()),sourceVersionSha256:sha(uid()),targetReceiptSignerSpkiSha256:pin(rk.publicKey),namespaceIdentitySha256:sha(uid()),receiptNamespaceIdentitySha256:sha(uid()),stageIdentitySha256:sha(uid()),targetReadbackSha256:sha(uid())};
-  const o={operation:{writer:'TRANSFER_TARGET',operationId:p.requestId,operationNonce:target.operationNonce,intentSha256:target.operationIntentSha256,head:genesis},target,installationId:uid(),installationLineageId:s.installationLineageId,owner:{...f.op,deviceEpoch:f.deviceEpoch,sessionEpoch:s.sessionEpoch,delegationGeneration:'1'},reservationSha256:sha(uid()),nativeOwnerSha256:scope.nativeIdentitySha256};
+  const o={operation:{writer:'TRANSFER_TARGET',operationId:p.requestId,operationNonce:target.operationNonce,intentSha256:target.operationIntentSha256,head:headT},target,installationId:uid(),installationLineageId:s.installationLineageId,owner:{...f.op,deviceEpoch:f.deviceEpoch,sessionEpoch:s.sessionEpoch,delegationGeneration:'1'},reservationSha256:sha(uid()),nativeOwnerSha256:scope.nativeIdentitySha256};
+  const common={authorityId:s.authorityId,storeId:s.storeId,ownerAccountId:s.ownerAccountId,ownerEpoch:'1',directoryHead:s.directoryHead,directoryId:uid(),directoryGeneration:'1',restoreEpoch:uid(),grantOwnerId:b.ownerId,generation:'1'};
+  const reg={...common,deviceId:s.deviceId,deviceEpoch:f.deviceEpoch,sessionEpoch:s.sessionEpoch,installationLineageId:o.installationLineageId,installationId:o.installationId,registrationSha256:scope.registrationSha256,resourceId:uid(),bootId:uid(),enrollmentId:uid()};
+  const sourceReg={...common,deviceId:b.sourceDeviceId,deviceEpoch:uid(),sessionEpoch:uid(),installationLineageId:uid(),installationId:uid(),registrationSha256:sha(uid()),resourceId:uid(),bootId:uid(),enrollmentId:uid()};
+  const te={registration:reg,tenantId:scope.tenantId,brokerId:uid(),principalSha256:scope.principalSha256,nativeIdentitySha256:scope.nativeIdentitySha256,participantSignerSpkiSha256:pin(tk.publicKey)};
+  const se={registration:sourceReg,tenantId:scope.tenantId,brokerId:uid(),principalSha256:sha(uid()),nativeIdentitySha256:sha(uid()),participantSignerSpkiSha256:pin(evidence.publicKey)};
+  await admin.query('INSERT INTO core_dispatch.authorities(authority_id,max_seen_ms) VALUES($1,1)',[s.authorityId]);
+  for(const e of [se,te])await admin.query("INSERT INTO core_dispatch.grants(authority_id,device_id,owner_id,device_epoch,session_epoch,owner_epoch,generation,broker_id,state) VALUES($1,$2,$3,$4,$5,1,1,$6,'ACTIVE')",[s.authorityId,e.registration.deviceId,b.ownerId,e.registration.deviceEpoch,e.registration.sessionEpoch,e.brokerId]);
+  await admin.query("INSERT INTO transfer_authority.grants(authority_id,owner_id,project_id,source_device_id,target_device_id,source_device_epoch,source_session_epoch,source_owner_epoch,source_generation,target_device_epoch,target_session_epoch,target_owner_epoch,target_generation,source_root,target_root,target_public_key_pem,state,expires_ms) VALUES($1,$2,$3,$4,$5,$6,$7,1,1,$8,$9,1,1,$10,$11,$12,'ACTIVE',$13)",[s.authorityId,b.ownerId,b.projectId,b.sourceDeviceId,b.targetDeviceId,sourceReg.deviceEpoch,sourceReg.sessionEpoch,reg.deviceEpoch,reg.sessionEpoch,'C:\\source','C:\\ProgramData',signer(rk).publicKeyPem,Date.now()+120000]);
+  await admin.query("INSERT INTO transfer_authority.jobs(id,authority_id,owner_id,project_id,source_device_id,target_device_id,target_path_key,binding,epoch,lease_hash,confirmed_offset,stage_created,pending_id,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,1,$9,0,true,NULL,'ACTIVE')",[b.id,s.authorityId,b.ownerId,b.projectId,b.sourceDeviceId,b.targetDeviceId,b.targetPath.toLowerCase(),JSON.stringify(b),sha(l.token)]);
+  await admin.query("INSERT INTO transfer_authority.claims(request_id,job_id,claim_id,epoch,lease_hash,intent_hash,intent,state) VALUES($1,$2,$3,1,$4,$5,$6::jsonb,'ACTIVE')",[p.requestId,b.id,c.claimId,sha(l.token),c.intentSha256,JSON.stringify(p)]);
+  await admin.query('UPDATE transfer_authority.jobs SET pending_id=$2 WHERE id=$1',[b.id,p.requestId]);
+  await admin.query('ALTER TABLE core_dispatch.authorities DISABLE TRIGGER lifecycle_anchor_guard');
+  try{await admin.query('UPDATE core_dispatch.authorities SET lifecycle_store_id=$2,lifecycle_sequence=0,lifecycle_head=$3 WHERE authority_id=$1',[s.authorityId,s.storeId,headT.hash]);}finally{await admin.query('ALTER TABLE core_dispatch.authorities ENABLE TRIGGER lifecycle_anchor_guard');}
+  const review={authorityId:s.authorityId,storeId:s.storeId,tenantId:scope.tenantId,head:headT,binding:b,lease:l,source:se,target:te,actorDeviceId:b.targetDeviceId,actorPrincipalSha256:te.principalSha256,actorNativeIdentitySha256:te.nativeIdentitySha256,targetReceiptSignerSpkiSha256:pin(rk.publicKey),operation:{kind:'TARGET_PUBLISH',operationId:p.requestId,operationNonce:target.operationNonce,intent:p,claim:c,sourceEvidenceSha256:target.sourceEvidenceSha256,targetReadbackSha256:target.targetReadbackSha256}};
+  async function primary(work){const db=await admin.connect();try{await db.query('BEGIN');await db.query('SELECT pg_current_xact_id()');return await work(db);}finally{await db.query('ROLLBACK');db.release();}}
+  const original=await primary(db=>reviewTransferOperationLocked(db,review));
+  o.operation=original.operationCandidate;target.operationIntentSha256=o.operation.intentSha256;
   const originalSig=sign(null,Buffer.from(json(o)),evidence.privateKey);
   let terminalProof,confirmProof;
   const provider=f.backend.bindTransferPublication({targetSigner:signer(tk),receiptSigner:signer(rk),
@@ -87,10 +106,10 @@ test('real PG witness, existing CAS and restore divergence',async()=>{
     verifyTerminalLocked:async(_db,_original,terminal,proof)=>{if(!verify(null,Buffer.from(json(terminal)),evidence.publicKey,proof))throw Error('LAB_TERMINAL_DENIED');},
     confirmTerminalLocked:async(_db,_original,terminal,proof)=>{if(!verify(null,Buffer.from(json(['CONFIRM',terminal])),evidence.publicKey,proof))throw Error('LAB_CONFIRM_DENIED');}
   });
-  await assert.rejects(provider.reserve({...o,installationId:uid()},signal()),/LAB_ORIGINAL_DENIED/);
-  const results=await Promise.allSettled([provider.reserve(o,signal()),provider.reserve(o,signal())]);
-  assert.equal(results.filter(x=>x.status==='fulfilled').length,1);ok('transfer reservation original identity and concurrent single winner');
-  await assert.rejects(f.w.current());const t=f.authorize(transition(s));await assert.rejects(f.w.preparePending(t));ok('transfer pending denies V3 over actual mTLS');
+  await assert.rejects(primary(db=>provider.reserveReviewed(db,review,{...o,installationId:uid()},signal())),/PRIMARY_CORRESPONDENCE/);
+  const results=await Promise.allSettled([primary(db=>provider.reserveReviewed(db,review,o,signal())),primary(db=>provider.reserveReviewed(db,review,o,signal()))]);
+  assert.equal(results.filter(x=>x.status==='fulfilled').length,1);ok('real locked primary grant/job/claim, installation and concurrent single winner');
+  await assert.rejects(f.w.current());const t=f.authorize(transition(s,headT));await assert.rejects(f.w.preparePending(t));ok('transfer pending denies V3 over actual mTLS');
   const rec={jobId:b.id,requestId:p.requestId,epoch:p.epoch,targetDeviceId:b.targetDeviceId,targetPath:b.targetPath,size:b.size,sha256:b.sha256};
   rec.proof=sign(null,finalTransferSigningBytes(b,rec),rk.privateKey).toString('base64url');
   const raw=Buffer.from(JSON.stringify(rec)),sv=[scope.authorityId,scope.storeId,scope.tenantId,scope.deviceId,scope.registrationSha256,scope.principalSha256,scope.nativeIdentitySha256,scope.participantSignerSpkiSha256,scope.head.sequence,scope.head.hash];
