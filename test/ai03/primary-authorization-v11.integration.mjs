@@ -171,7 +171,7 @@ test('real PG V11 independent proof-bound authorization, CAS and restore diverge
   await assert.rejects(settlementPool.query('SELECT * FROM transfer_authority.primary_mutation_challenges'),/permission denied/);
   await assert.rejects(settlementPool.query("UPDATE transfer_authority.claims SET state='APPLIED' WHERE request_id=$1",[a.p.requestId]),/permission denied/);
   await assert.rejects(settlementPool.query('SET ROLE nx_transfer_settlement_owner'),/permission denied/);ok('private key challenge direct DML and owner role remain inaccessible');
-  const challengeSql='SELECT * FROM transfer_authority.challenge_v11_terminal($1::jsonb,$2,$3,$4)',stageSql='SELECT transfer_authority.stage_v11_terminal($1,$2)';
+  const challengeSql='SELECT * FROM transfer_authority.challenge_v11_terminal($1::jsonb,$2,$3,$4,$5)',stageSql='SELECT transfer_authority.stage_v11_terminal($1,$2)';
   const challengeParams=[JSON.stringify(oldArgs),sha(uid()),sha(uid()),a.o.nativeOperationSha256,sha(uid())];
   const client=await settlementPool.connect();
   try{
