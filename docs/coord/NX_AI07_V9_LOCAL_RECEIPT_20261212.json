@@ -1,0 +1,84 @@
+{
+  "scope": "ISOLATED_SOURCE_AND_FIXTURE_ONLY",
+  "canonical": "FROZEN",
+  "production": "NO_GO",
+  "baseAI07": "6b75c5b598fcbc91758d461f21d2aa92fe71e804",
+  "fourthUnion": "1e0df80e0d570b176e61d05b212e7e6324ebe245",
+  "fourthRun": {
+    "id": 49007004518,
+    "status": "FAILURE"
+  },
+  "AI01": "2e49ea5e6d6b04f07892ef7526d376843817e492",
+  "AI03": "ee83e86b6047468f4616dc7bbea5abd330894143",
+  "newFiles": [
+    {
+      "path": "src/security/original-receipt-dispatch-boundary.ts",
+      "bytes": 13640,
+      "sha256": "6f1590fb2beed4eb2b18e0e715cc67cfd12c1264039b908b8b5655b0012bca12",
+      "gitBlob": "9b4ddce41af62d7a87afeaa8e8646506b60258c6"
+    },
+    {
+      "path": "src/agent/protected-original-receipt-factory.ts",
+      "bytes": 999,
+      "sha256": "7d090b3046722c6d60a89e1f6855d74fce1a34dfbfd2afd6297a8661686225ea",
+      "gitBlob": "16d08d46aad4f71f3ab26afb38ec6644aa5cef6d"
+    },
+    {
+      "path": "test/ai07/protected-receipt-dispatch-v9.test.mjs",
+      "bytes": 11348,
+      "sha256": "a12a79abdc20fc5aa27db8a41cf0dd8e7a0d07988d9abf23197c5d3a6f176d94",
+      "gitBlob": "2a14137f69b1812e432cf72dfc7a7323dcbacf0a"
+    },
+    {
+      "path": "test/ai07/protected-receipt-native-v9.mjs",
+      "bytes": 6734,
+      "sha256": "a0a94fc600c45ae9ff117cfa6b65c5fa74c2d4eea980fea64cad975f244a3fcc",
+      "gitBlob": "c5053866ddb2a1546576d5f493cedc77c00e83cf"
+    }
+  ],
+  "upstreamExactFiles": [
+    {
+      "path": "src/agent/original-receipt-host-session.ts",
+      "bytes": 10944,
+      "sha256": "b2fd1a56060b9cd33ff98942345a196aca2be460f79fb5ea555986bea2ef8d6b",
+      "gitBlob": "15492ca16bf00cb6f948a42a8d28e33ce2d22dca"
+    },
+    {
+      "path": "src/agent/original-receipt-writer.ts",
+      "bytes": 7559,
+      "sha256": "96ddd0a086e183e83fe3d2d5a20dafb20cb69cee0fd278c57f889defe7f9c60e",
+      "gitBlob": "f19705cdabe334c27f9cf9a23fff44596b2c2ff3"
+    },
+    {
+      "path": "src/agent/transfer-receipt-cap.ts",
+      "bytes": 896,
+      "sha256": "1574f3d8a15841dbf397823553fa8019c0d56a0e3a1a4b734560cb0dfb1c559b",
+      "gitBlob": "1a94527b0d248aa45e16dd67c5eaa5b3d7037d74"
+    }
+  ],
+  "local": {
+    "node": "22.16.0",
+    "typescript": "5.8.3",
+    "platform": "linux",
+    "tests": 18,
+    "passed": 18,
+    "failed": 0,
+    "skipped": 0,
+    "tapSha256": "e35f16147d8636e0b93857cb233281dc13b9718e95b84399f3d0f47666b4d509",
+    "scopedTypecheck": "PASS",
+    "typecheckScope": "Exact session/writer/cap plus isolated extracted binding type declarations; not full repository",
+    "windowsSyntaxCheck": "PASS",
+    "nativeWindowsCasesPrepared": 6,
+    "nativeWindowsExecution": "NOT_RUN",
+    "actualPrimaryPostgreSQL": "NOT_RUN",
+    "signedNativeTransportE2E": "NOT_RUN"
+  },
+  "originalAdversarialMatrix": {
+    "executed": 0,
+    "total": 28
+  },
+  "productionEnrollment": false,
+  "sourcePushed": false,
+  "duplicateCI": 0,
+  "patchSha256": "2be2d3c884df8dd8c73f7a837dd43c2317d8976f8ddb685129405a3a072af899"
+}
