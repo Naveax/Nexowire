@@ -74,14 +74,16 @@ int wmain(int argc,wchar_t **argv){
   BYTE original=*code;
   if(!VirtualProtect(code,1,PAGE_READWRITE,&old))goto done;
   *code=(BYTE)(original^1u);
-  if(!VirtualProtect(code,1,old,&ignored))goto done;
-  if(!FlushInstructionCache(GetCurrentProcess(),code,1))goto done;
-  result=nx_mapped_image_verify(loaded,&dll);
+  BOOL rxReady=VirtualProtect(code,1,old,&ignored)&&
+    FlushInstructionCache(GetCurrentProcess(),code,1);
+  result=rxReady?nx_mapped_image_verify(loaded,&dll):NX_MAPPED_INPUT_DENIED;
   DWORD modifiedProtection=0;
-  if(!VirtualProtect(code,1,PAGE_READWRITE,&modifiedProtection))goto done;
-  *code=original;
-  if(!VirtualProtect(code,1,modifiedProtection,&ignored)||
-     !FlushInstructionCache(GetCurrentProcess(),code,1))goto done;
+  BOOL repaired=VirtualProtect(code,1,PAGE_READWRITE,&modifiedProtection);
+  if(repaired){
+    *code=original;
+    repaired=VirtualProtect(code,1,old,&ignored)&&FlushInstructionCache(GetCurrentProcess(),code,1);
+  }
+  if(!rxReady||!repaired)goto done;
   if(!check(result==NX_MAPPED_CODE_DENIED,"modified_RX_bytes_same_backing_denied"))goto done;
   FARPROC data=GetProcAddress(loaded,"nx_fixture_data");
   if(!data||!VirtualProtect((LPVOID)data,1,PAGE_EXECUTE_READ,&old))goto done;
