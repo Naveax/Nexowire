@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ai04-v9-os-enrollment-90fbf8db
+  group: ai04-v9-os-enrollment-b54e3933
   cancel-in-progress: false
 jobs:
   exact:
@@ -19,23 +19,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 90fbf8dbc648f1fc603c2f480fd533d167bc207c
+          ref: b54e39337441d1742f1bccf487348a1ac974a716
           persist-credentials: false
       - name: Verify exact source and build disposable binaries
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          if((git rev-parse HEAD).Trim() -cne '90fbf8dbc648f1fc603c2f480fd533d167bc207c' -or (git rev-parse 'HEAD^{tree}').Trim() -cne '0e8c1fe34106b1249b7dfc012e3f1fa6682acfd6'){throw 'SOURCE_MISMATCH'}
+          if((git rev-parse HEAD).Trim() -cne 'b54e39337441d1742f1bccf487348a1ac974a716' -or (git rev-parse 'HEAD^{tree}').Trim() -cne '19cf714f51c1ec94e01f3fe9f4ee4b41fb25de12'){throw 'SOURCE_MISMATCH'}
           $pins=@{
-            'native/windows-mapped-image-trust.c'='07658fbde1115ecde23054143f9609372675ffca'
+            'native/windows-mapped-image-trust.c'='2264934bba8889f0df1034ef92ecf29055c6ad03'
             'native/windows-mapped-image-trust.h'='d041def8ca5dd23c108421d19e426be7d93863ee'
-            'native/windows-os-image-enrollment.h'='2741eb94845eaf473bda0764d1200c9dd3936c63'
-            'native/windows-os-image-enrollment.inc'='faba0926cb5c0d8876b7e66c8ed352ef72f10dc0'
+            'native/windows-os-image-enrollment.h'='ff21b09c5f0b6b252acdacc55d806127426172aa'
+            'native/windows-os-image-enrollment.inc'='0c019d254dc3f8e9a033ef2bca970df1f21150c8'
             'native/windows-mapped-image-inventory.c'='6f6b77923b7e539a4236e42e67b36f9ce5b1132e'
             'native/windows-mapped-image-inventory.h'='1475abb4e9d793289c718a088314b01b953cadd6'
             'test/ai04/mapped-image-fixture-dll.c'='318323738182e87bdbf6ff431a3c4be5647b5288'
             'test/ai04/mapped-image-trust-native.c'='495ed13bb50c21bd975eebc8ae6a7bfdfa178052'
-            'test/ai04/os-image-enrollment-native.c'='4e05075461d8a4072ca1d8e845db9a4550f3b06d'
+            'test/ai04/os-image-enrollment-native.c'='c557f0e45803b58f8019761eb4721433eb7bd1ac'
           }
           foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p] -or (git hash-object "--path=$p" $p).Trim() -cne $pins[$p]){throw "BLOB_MISMATCH $p"}}
           $out=Join-Path $env:RUNNER_TEMP 'nx04-os-evidence'
