@@ -400,17 +400,17 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
   let cursor:string|null=null,count=0,pages=0,digest=sha(json(['nexowire.transfer.primary-checkpoint.v1',c.authorityId,c.storeId,String(a.sequence),a.head]));
   for(;;){
    signal.throwIfAborted();
-   const history=(await wdb.query("SELECT lease_id,original_transition,terminal_transition FROM witness_lifecycle_uses WHERE authority_id=$1 AND primary_settlement_required AND state='TERMINAL' AND ($2::uuid IS NULL OR lease_id>$2::uuid) ORDER BY lease_id LIMIT 256",[c.authorityId,cursor])).rows;
+   const history:Record<string,unknown>[]=(await wdb.query("SELECT lease_id,original_transition,terminal_transition FROM witness_lifecycle_uses WHERE authority_id=$1 AND primary_settlement_required AND state='TERMINAL' AND ($2::uuid IS NULL OR lease_id>$2::uuid) ORDER BY lease_id LIMIT 256",[c.authorityId,cursor])).rows;
    if(!history.length)break;
-   const ids=history.map(h=>h.lease_id);
+   const ids=history.map(h=>String(h.lease_id));
    if(!ids.every(id=>typeof id==='string'&&uuid.test(id)))deny('TRANSFER_PRIMARY_HISTORY_DIVERGED');
    const primaryRows=executeOnly?(await primary.query('SELECT * FROM transfer_authority.read_v9_history($1,$2::uuid[])',[c.authorityId,ids])).rows:
     (await primary.query('SELECT c.request_id,c.state,c.claim_id,c.intent,c.epoch::text AS epoch,j.id AS job_id,j.confirmed_offset::text AS confirmed_offset,j.state AS job_state,j.final_receipt,j.final_commit,j.stage_created FROM transfer_authority.claims c JOIN transfer_authority.jobs j ON j.id=c.job_id WHERE j.authority_id=$1 AND c.request_id=ANY($2::uuid[])',[c.authorityId,ids])).rows;
-   const byId=new Map(primaryRows.map(r=>[r.request_id,r]));
+   const byId=new Map(primaryRows.map(r=>[String(r.request_id),r]));
    if(byId.size!==history.length||primaryRows.length!==history.length)deny('TRANSFER_PRIMARY_HISTORY_DIVERGED');
    for(const h of history){
     const old=h.original_transition as {jobId:string;requestId:string;claimId:string;intent:TransferOriginal['target']['intent']},terminal=h.terminal_transition as Record<string,unknown>;
-    const row=byId.get(h.lease_id);
+    const row=byId.get(String(h.lease_id));
     if(!old?.intent||!terminal||!row||old.requestId!==h.lease_id||old.intent.requestId!==h.lease_id||!['APPLIED','NO_EFFECT'].includes(String(terminal.outcome))||row.job_id!==old.jobId||row.claim_id!==old.claimId||row.state!==terminal.outcome||!same(row.intent,old.intent)||String(row.epoch)!==String(old.intent.epoch)||!Number.isSafeInteger(Number(row.confirmed_offset))||Number(row.confirmed_offset)<old.intent.offset+(old.intent.kind==='write'&&terminal.outcome==='APPLIED'?old.intent.length:0)||(old.intent.kind==='write'&&terminal.outcome==='APPLIED'&&row.stage_created!==true))deny('TRANSFER_PRIMARY_HISTORY_DIVERGED');
     if(old.intent.kind==='publish'&&terminal.outcome==='APPLIED'){
      const r=row.final_receipt as LargeTransferFinalReceipt;

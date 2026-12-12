@@ -9,7 +9,7 @@ BEGIN
  NOT pg_has_role(session_user,'nx_transfer_settlement','MEMBER') OR
  EXISTS(SELECT 1 FROM pg_roles WHERE rolname IN (session_user,'nx_transfer_settlement') AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)) OR
  EXISTS(SELECT 1 FROM pg_roles WHERE rolname='nx_transfer_settlement' AND rolcanlogin) OR
- EXISTS(SELECT 1 FROM pg_roles r WHERE r.rolname NOT IN (session_user,'nx_transfer_settlement') AND pg_has_role(session_user,r.oid,'MEMBER')) OR
+ EXISTS(SELECT 1 FROM pg_roles reachable WHERE reachable.rolname NOT IN (session_user,'nx_transfer_settlement') AND pg_has_role(session_user,reachable.oid,'MEMBER')) OR
  has_parameter_privilege(session_user,'session_replication_role','SET') OR
  has_schema_privilege(session_user,'transfer_authority','CREATE') OR has_schema_privilege(session_user,'core_dispatch','CREATE') OR has_schema_privilege(session_user,'helper_selection','CREATE')
  THEN RAISE EXCEPTION 'TRANSFER_V9_ROLE_DENIED'; END IF;
