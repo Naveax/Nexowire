@@ -8,6 +8,7 @@ export function assertReleaseReviewPaths(paths: Iterable<string>): void {
   for (const value of paths) {
     const parts = value.replace(/\\/g, '/').split('/').map(p => p.replace(/[. ]+$/, '').toLowerCase());
     if (parts.some(p => /^recovery-anchored-authority-review(?:\.|$)/.test(p) ||
+        /^postgres-lifecycle-witness(?:\.|$)/.test(p) ||
         /^helper-selection-lifecycle-review(?:\.|$)/.test(p) ||
         /^windows-prelogin-native-drain-review(?:\.|$)/.test(p) ||
         /^windows-scheduled-v6-provider-review(?:\.|$)/.test(p) ||

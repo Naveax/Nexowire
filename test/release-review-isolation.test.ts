@@ -9,7 +9,9 @@ import { assertNoReviewOutputs, assertReleaseReviewPaths, cleanReleaseRuntime } 
 
 const require = createRequire(import.meta.url);
 const review = 'recovery-anchored-authority-review';
+const witness = 'postgres-lifecycle-witness';
 const stale = [review+'.js', review+'.d.ts', review+'.js.map',
+  witness+'.js', witness+'.d.ts', witness+'.js.map', witness+'.d.ts.map',
   'legacy-terminal-cas-review.sql', 'legacy-terminal-cas-orchestration-review.cjs',
   'legacy-terminal-cas-orchestration.test.cjs', 'run-legacy-terminal-cas-review.py'];
 const root = process.cwd();
@@ -38,7 +40,8 @@ test('clean release build excludes review module; stale outputs rejected before 
     await fs.copyFile(path.join(root,name),path.join(dir,name));
   // Minimal independent compiler fixture uses exact package/build configuration.
   // No production runtime or credentials.
-  await fs.writeFile(path.join(source,review+'.ts'),'export const reviewOnly = true;\n');
+  for (const moduleName of [review,witness])
+    await fs.writeFile(path.join(source,moduleName+'.ts'),'export const reviewOnly = true;\n');
   await fs.writeFile(path.join(source,'recovery-authority-contract.ts'),'export type Contract = {scope:string};\n');
   await fs.writeFile(path.join(dir,'src','cli.ts'),'import type {Contract} from "./security/recovery-authority-contract.js";\nexport const valid:Contract={scope:"fixture"};\n');
   await fs.mkdir(emitted,{recursive:true});
@@ -57,13 +60,15 @@ test('clean release build excludes review module; stale outputs rejected before 
   // post-build boundary must catch it, not silently ship the output.
   const cliSource=path.join(dir,'src','cli.ts');
   const originalCli=await fs.readFile(cliSource,'utf8');
-  await fs.writeFile(cliSource,originalCli+'import type {reviewOnly} from "./security/recovery-anchored-authority-review.js";\nexport type Leaked = typeof reviewOnly;\n');
-  run(process.execPath,[require.resolve('typescript/bin/tsc'),'-p','tsconfig.release.json'],dir);
-  await assert.rejects(assertNoReviewOutputs(dir),/RELEASE_REVIEW_OUTPUT_FORBIDDEN/);
-  await fs.writeFile(cliSource,originalCli);
-  await cleanReleaseRuntime(dir);
-  run(process.execPath,[require.resolve('typescript/bin/tsc'),'-p','tsconfig.release.json'],dir);
-  await assertNoReviewOutputs(dir);
+  for (const moduleName of [review,witness]) {
+    await fs.writeFile(cliSource,originalCli+'import type {reviewOnly} from "./security/'+moduleName+'.js";\nexport type Leaked = typeof reviewOnly;\n');
+    run(process.execPath,[require.resolve('typescript/bin/tsc'),'-p','tsconfig.release.json'],dir);
+    await assert.rejects(assertNoReviewOutputs(dir),/RELEASE_REVIEW_OUTPUT_FORBIDDEN/);
+    await fs.writeFile(cliSource,originalCli);
+    await cleanReleaseRuntime(dir);
+    run(process.execPath,[require.resolve('typescript/bin/tsc'),'-p','tsconfig.release.json'],dir);
+    await assertNoReviewOutputs(dir);
+  }
   const clean=pack(dir,true);
   assertReleaseReviewPaths(clean.files.map(f=>f.path));
   assert.ok(clean.files.some(f=>f.path==='dist/src/cli.js'));
@@ -88,6 +93,9 @@ test('clean release build excludes review module; stale outputs rejected before 
 test('release manifest rejects review SQL, mixed-case and Windows paths, permits contract',()=>{
   assertReleaseReviewPaths(['dist/src/security/recovery-authority-contract.js']);
   for(const p of ['app\\dist\\src\\security\\RECOVERY-ANCHORED-AUTHORITY-REVIEW.JS.MAP','dist/src/security/recovery-anchored-authority-review.d.ts','sql/helper-selection-lifecycle-review.sql', 'sql/legacy-terminal-cas-review.sql',
+    'app\\dist\\src\\security\\POSTGRES-LIFECYCLE-WITNESS.JS.MAP',
+    'dist/src/security/postgres-lifecycle-witness.d.ts.map',
+    'dist/src/security/postgres-lifecycle-witness.js. ',
     'test/ai02/legacy-terminal-cas-orchestration-review.cjs', 'test/ai02/legacy-terminal-cas-orchestration.test.cjs',
     'test/ai02/run-legacy-terminal-cas-review.py'])
     assert.throws(()=>assertReleaseReviewPaths([p]),/RELEASE_REVIEW_OUTPUT_FORBIDDEN/);
