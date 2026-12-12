@@ -12,6 +12,15 @@
 #pragma comment(lib,"bcrypt.lib")
 #define NX_MAPPED_MAX (256u*1024u*1024u)
 typedef LONG (NTAPI *NX_ARE_SAME)(PVOID,PVOID);
+#ifdef NX_OS_ENROLLMENT_LAB
+static __declspec(thread) DWORD nx_mapped_diag;
+static __declspec(thread) LONG nx_mapped_status;
+#define NX_DIAG(value) (nx_mapped_diag=(value))
+#define NX_STATUS(value) (nx_mapped_status=(value))
+#else
+#define NX_DIAG(value) ((void)0)
+#define NX_STATUS(value) ((void)0)
+#endif
 static BOOL nx_mapped_nonzero(const BYTE *p){
   BYTE bits=0;for(DWORD i=0;i<32;i++)bits|=p[i];return bits!=0;
 }
@@ -112,16 +121,19 @@ static BOOL nx_mapped_exec_bytes(const BYTE *base,DWORD imageSize,const BYTE *ra
      !nx_mapped_span(s->PointerToRawData,initialized,rawSize))return FALSE;
   BYTE buf[4096];
   for(DWORD at=0;at<span;){
+    NX_DIAG(9);
     const BYTE *p=base+s->VirtualAddress+at;MEMORY_BASIC_INFORMATION mbi={0};
     if(VirtualQuery(p,&mbi,sizeof(mbi))!=sizeof(mbi)||mbi.AllocationBase!=base||
        mbi.Type!=MEM_IMAGE||mbi.State!=MEM_COMMIT||
        (mbi.Protect!=PAGE_EXECUTE_READ&&mbi.Protect!=PAGE_EXECUTE))return FALSE;
     SIZE_T available=mbi.RegionSize-(SIZE_T)(p-(const BYTE*)mbi.BaseAddress);
     DWORD n=span-at;if(n>sizeof(buf))n=sizeof(buf);if(available<n)n=(DWORD)available;
-    SIZE_T got=0;
+    NX_DIAG(10);SIZE_T got=0;
     if(!n||!ReadProcessMemory(GetCurrentProcess(),p,buf,n,&got)||got!=n)return FALSE;
     DWORD prefix=at<initialized?initialized-at:0;if(prefix>n)prefix=n;
+    NX_DIAG(11);
     if(prefix&&memcmp(buf,raw+s->PointerToRawData+at,prefix))return FALSE;
+    NX_DIAG(12);
     for(DWORD i=prefix;i<n;i++)if(buf[i])return FALSE;
     at+=n;
   }
@@ -166,6 +178,7 @@ static BOOL nx_mapped_exec_inventory(const BYTE *base,DWORD size,
   return TRUE;
 }
 static NX_MAPPED_RESULT nx_mapped_image_verify_internal(HMODULE module,const NX_MAPPED_IMAGE_PIN *pin,DWORD links){
+  NX_DIAG(1);NX_STATUS(0);
   if(!module||!pin)return NX_MAPPED_INPUT_DENIED;
   NX_MAPPED_IMAGE_PIN p=*pin;ULONGLONG size=0,after=0;
   HANDLE mapping=NULL;const BYTE *raw=NULL;BYTE *expected=NULL;HMODULE heldModule=NULL;
@@ -176,7 +189,7 @@ static NX_MAPPED_RESULT nx_mapped_image_verify_internal(HMODULE module,const NX_
   mapping=CreateFileMappingW(p.original_file,NULL,PAGE_READONLY,0,0,NULL);
   if(!mapping||(raw=(const BYTE*)MapViewOfFile(mapping,FILE_MAP_READ,0,0,0))==NULL||
      !nx_mapped_hash(raw,(DWORD)size,p.sha256))goto done;
-  result=NX_MAPPED_PE_DENIED;
+  NX_DIAG(2);result=NX_MAPPED_PE_DENIED;
   if(size<sizeof(dos))goto done;
   memcpy(&dos,raw,sizeof(dos));
   if(dos.e_magic!=IMAGE_DOS_SIGNATURE||dos.e_lfanew<(LONG)sizeof(dos)||
@@ -191,22 +204,23 @@ static NX_MAPPED_RESULT nx_mapped_image_verify_internal(HMODULE module,const NX_
      !nt.FileHeader.NumberOfSections||nt.FileHeader.NumberOfSections>96)goto done;
   DWORD table=(DWORD)dos.e_lfanew+(DWORD)sizeof(nt);
   if(!nx_mapped_span(table,(DWORD)nt.FileHeader.NumberOfSections*sizeof(IMAGE_SECTION_HEADER),size))goto done;
-  result=NX_MAPPED_MODULE_DENIED;
+  NX_DIAG(3);result=NX_MAPPED_MODULE_DENIED;
   if(VirtualQuery(module,&mbi,sizeof(mbi))!=sizeof(mbi)||
      mbi.AllocationBase!=module||mbi.Type!=MEM_IMAGE||mbi.State!=MEM_COMMIT||
      !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,(LPCWSTR)module,&heldModule)||
      heldModule!=module||
      !K32GetModuleInformation(GetCurrentProcess(),module,&info,sizeof(info))||
      info.lpBaseOfDll!=module||info.SizeOfImage!=nt.OptionalHeader.SizeOfImage)goto done;
-  result=NX_MAPPED_ABI_DENIED;
+  NX_DIAG(4);result=NX_MAPPED_ABI_DENIED;
   HMODULE ntdll=GetModuleHandleW(L"ntdll.dll");
   FARPROC address=ntdll?GetProcAddress(ntdll,"NtAreMappedFilesTheSame"):NULL;
   NX_ARE_SAME same=NULL;
   if(!address||sizeof(address)!=sizeof(same))goto done;
   memcpy(&same,&address,sizeof(same));
-  result=NX_MAPPED_BACKING_DENIED;
-  if(same(module,(PVOID)raw)!=0)goto done;
-  result=NX_MAPPED_CODE_DENIED;
+  NX_DIAG(5);result=NX_MAPPED_BACKING_DENIED;
+  LONG sameStatus=same(module,(PVOID)raw);NX_STATUS(sameStatus);
+  if(sameStatus!=0)goto done;
+  NX_DIAG(6);result=NX_MAPPED_CODE_DENIED;
   DWORD executable=0,previous=0;NX_MAPPED_RANGE ranges[96]={0};
   IMAGE_SECTION_HEADER sections[96]={0};
   SYSTEM_INFO system={0};GetSystemInfo(&system);DWORD page=system.dwPageSize;
@@ -234,9 +248,10 @@ static NX_MAPPED_RESULT nx_mapped_image_verify_internal(HMODULE module,const NX_
     if(!(s.Characteristics&IMAGE_SCN_MEM_EXECUTE))continue;
     ranges[executable].start=s.VirtualAddress;ranges[executable++].end=previous;
   }
-  expected=HeapAlloc(GetProcessHeap(),0,(SIZE_T)size);
+  NX_DIAG(7);expected=HeapAlloc(GetProcessHeap(),0,(SIZE_T)size);
   if(!expected)goto done;
   memcpy(expected,raw,(SIZE_T)size);
+  NX_DIAG(8);
   if(!nx_mapped_replay_relocations(raw,expected,(DWORD)size,&nt,sections,(ULONGLONG)(ULONG_PTR)module))goto done;
   for(DWORD i=0;i<nt.FileHeader.NumberOfSections;i++){
     const IMAGE_SECTION_HEADER *s=&sections[i];DWORD span=0;
@@ -245,13 +260,15 @@ static NX_MAPPED_RESULT nx_mapped_image_verify_internal(HMODULE module,const NX_
     if(!nx_mapped_round(logical,page,&span)||
        !nx_mapped_exec_bytes((const BYTE*)module,info.SizeOfImage,expected,(DWORD)size,s,span))goto done;
   }
+  NX_DIAG(13);
   if(!executable||!nx_mapped_exec_inventory((const BYTE*)module,info.SizeOfImage,ranges,executable))goto done;
-  result=NX_MAPPED_BACKING_DENIED;
-  if(same(module,(PVOID)raw)!=0)goto done;
-  result=NX_MAPPED_FILE_DENIED;
+  NX_DIAG(14);result=NX_MAPPED_BACKING_DENIED;
+  sameStatus=same(module,(PVOID)raw);NX_STATUS(sameStatus);
+  if(sameStatus!=0)goto done;
+  NX_DIAG(15);result=NX_MAPPED_FILE_DENIED;
   if(!nx_mapped_file_live(&p,&after,links)||after!=size||
      !nx_mapped_hash(raw,(DWORD)size,p.sha256))goto done;
-  result=NX_MAPPED_MATCH;
+  NX_DIAG(0);result=NX_MAPPED_MATCH;
 done:
   if(expected)HeapFree(GetProcessHeap(),0,expected);
   if(heldModule)FreeLibrary(heldModule);

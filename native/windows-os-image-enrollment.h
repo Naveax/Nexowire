@@ -39,4 +39,7 @@ BOOL nx_os_enrollment_signature(const NX_OS_IMAGE_ENROLLMENT *enrollment,const N
 /* No generic link-count argument is exported. Same-process only. */
 NX_OS_RESULT nx_os_mapped_image_verify(HMODULE module,const NX_MAPPED_IMAGE_PIN *pin,
   const NX_OS_IMAGE_ENROLLMENT *enrollment,const NX_OS_IMAGE_TRUST *trust);
+/* LAB diagnostics only: phase of last underlying mapped verifier call and
+ * native backing status, never an alternate admission path. */
+DWORD nx_os_last_mapped_diagnostic(LONG *status);
 #endif

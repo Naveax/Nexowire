@@ -244,6 +244,10 @@ BOOL nx_os_enrollment_signature(const NX_OS_IMAGE_ENROLLMENT *e,const NX_OS_IMAG
      BCryptVerifySignature(k,NULL,hash,32,(PUCHAR)e->signature,NX_OS_SIGNATURE_BYTES,0)>=0)ok=TRUE;
   if(k)BCryptDestroyKey(k);if(a)BCryptCloseAlgorithmProvider(a,0);return ok;
 }
+DWORD nx_os_last_mapped_diagnostic(LONG *status){
+  if(status)*status=nx_mapped_status;
+  return nx_mapped_diag;
+}
 static BOOL nx_os_same_object(HANDLE a,HANDLE b){
   typedef BOOL (WINAPI *NX_COMPARE)(HANDLE,HANDLE);
   HMODULE kernel=GetModuleHandleW(L"kernelbase.dll");
@@ -254,6 +258,7 @@ static BOOL nx_os_same_object(HANDLE a,HANDLE b){
 }
 NX_OS_RESULT nx_os_mapped_image_verify(HMODULE module,const NX_MAPPED_IMAGE_PIN *pin,
     const NX_OS_IMAGE_ENROLLMENT *enrollment,const NX_OS_IMAGE_TRUST *trust){
+  NX_DIAG(0xffffffffu);NX_STATUS(0);
   if(!module||!pin||!enrollment||!trust)return NX_OS_INPUT_DENIED;
   NX_OS_IMAGE_ENROLLMENT e=*enrollment;NX_OS_IMAGE_TRUST t=*trust;NX_MAPPED_IMAGE_PIN p=*pin;
   if(!nx_os_enrollment_signature(&e,&t))return NX_OS_SIGNATURE_DENIED;

@@ -97,7 +97,7 @@ int wmain(int argc,WCHAR **argv){
   for(DWORD i=0;i<ARRAYSIZE(dlls);i++){
     WCHAR path[NX_OS_PATH]={0};NX_MAPPED_IMAGE_PIN pin={0};NX_OS_IMAGE_ENROLLMENT e={0};
     HMODULE module=NULL;NX_OS_RESULT collect=NX_OS_INPUT_DENIED,verify=NX_OS_INPUT_DENIED;
-    FILE_STANDARD_INFO standard={0};
+    FILE_STANDARD_INFO standard={0};DWORD phase=0xffffffffu;LONG nativeStatus=0;
     if(swprintf_s(path,ARRAYSIZE(path),L"%s\\%s",system,dlls[i])<0||!pin_file(path,&pin))goto item;
     module=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
     if(!module||!GetFileInformationByHandleEx(pin.original_file,FileStandardInfo,&standard,sizeof(standard)))goto item;
@@ -108,6 +108,7 @@ int wmain(int argc,WCHAR **argv){
     if(collect==NX_OS_MATCH){
       if(!sign_record(key,&e)){FreeLibrary(module);unpin(&pin);goto done;}
       verify=nx_os_mapped_image_verify(module,&pin,&e,&trust);
+      phase=nx_os_last_mapped_diagnostic(&nativeStatus);
       NX_OS_IMAGE_ENROLLMENT mutated=e;mutated.record.ubr++;
       if(!sign_record(key,&mutated)||nx_os_mapped_image_verify(module,&pin,&mutated,&trust)==NX_OS_MATCH){
         FreeLibrary(module);unpin(&pin);goto done;
@@ -115,7 +116,7 @@ int wmain(int argc,WCHAR **argv){
       if(verify==NX_OS_MATCH)matched++;else blocked++;
     }else blocked++;
 item:
-    printf("NX_OS_DLL %ls links=%lu collect=%d verify=%d alias=%ls\n",dlls[i],standard.NumberOfLinks,(int)collect,(int)verify,e.record.servicing_path);
+    printf("NX_OS_DLL %ls links=%lu collect=%d verify=%d mapped_phase=%lu native_status=0x%08lx alias=%ls\n",dlls[i],standard.NumberOfLinks,(int)collect,(int)verify,phase,(ULONG)nativeStatus,e.record.servicing_path);
     if(module)FreeLibrary(module);unpin(&pin);
   }
   printf("NX_OS_COUNTS observed=%lu strict_denied=%lu alias_observed=%lu matched=%lu blocked=%lu independent_production_enrollment=0\n",
