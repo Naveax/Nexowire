@@ -58,10 +58,10 @@ test('verified clean return requests one independent RELEASE; denial and UNKNOWN
 test('exact lease-scoped signed RELEASE and existing native drain both required for revoke',async()=>{
   const scope:HelperAuthorityScope={authorityId:randomUUID(),deviceId:randomUUID(),ownerId:randomUUID(),deviceEpoch:randomUUID(),sessionEpoch:randomUUID(),ownerEpoch:1,generation:1,brokerId:randomUUID()};
   const revision=randomUUID(),id=randomUUID(),requestId=randomUUID();
-  const row={owner_id:scope.ownerId,device_epoch:scope.deviceEpoch,session_epoch:scope.sessionEpoch,owner_epoch:1,generation:1,broker_id:scope.brokerId};
-  const grant={...row,state:'REVOKING',generation:2};
+  const row={authority_id:scope.authorityId,device_id:scope.deviceId,owner_id:scope.ownerId,device_epoch:scope.deviceEpoch,session_epoch:scope.sessionEpoch,owner_epoch:1,generation:1,broker_id:scope.brokerId};
+  const grant={...row,state:'REVOKING',generation:2,core_enabled:false,root_expires_ms:null};
   const selection={...row,revision,sha256:'a'.repeat(64),signer_sha256:'b'.repeat(64)};
-  const held={id,request_id:requestId,kind:'RUNTIME',expected_revision:revision,committed_revision:null,state:'ACTIVE'};
+  const held={id,request_id:requestId,authority_id:scope.authorityId,device_id:scope.deviceId,request_hash:'c'.repeat(64),kind:'RUNTIME',expected_revision:revision,committed_revision:null,state:'ACTIVE'};
   let releases=0,coreDrained=true,wrongProof=false;const queries:string[]=[];
   const pool:DispatchStorePool={async connect(){return {
     async query(sql){queries.push(sql);
@@ -88,7 +88,7 @@ test('exact lease-scoped signed RELEASE and existing native drain both required 
   coreDrained=true;wrongProof=true;assert.equal(await observer(request),false);
   assert.equal(await observer(request,AbortSignal.abort()),false);
   assert.equal(releases,3);
-  assert(queries.every(q=>/^(BEGIN READ ONLY|SET LOCAL |SELECT |ROLLBACK)/.test(q)));
+  assert(queries.every(q=>/^(BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY|SET LOCAL |SELECT |ROLLBACK)/.test(q)));
   assert.equal(held.state,'ACTIVE','revocation proof must not silently release durable history');
 });
 
