@@ -10,7 +10,7 @@ function Check-Exact([string]$root,[string]$path,[string]$sha){
  if((& git -C $root rev-parse "HEAD:$path").Trim() -cne $sha){throw "SOURCE_PIN_MISMATCH $path"}
  if((& git -C $root hash-object "--path=$path" (Join-Path $root $path)).Trim() -cne $sha){throw "WORKTREE_PIN_MISMATCH $path"}
 }
-Check-Exact $installer 'native/windows-native-installer.c' '198dec88934eb265f1827ae7d49c46b4e27f3e43'
+Check-Exact $installer 'native/windows-native-installer.c' '57eac00fe479c9d10e1f68bf81c70b60c1dc3b78'
 Check-Exact $clock 'native/windows-recovery-precise-clock-load-custody.h' '907dd155901d9edb63891714d17d1df8a410a8ab'
 $head=(& git -C $repo rev-parse HEAD).Trim()
 if($head -cnotmatch '^[0-9a-f]{40}$'){throw 'SOURCE_HEAD_INVALID'}
