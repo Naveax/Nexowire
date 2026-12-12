@@ -1,0 +1,69 @@
+name: AI05 V8 isolated payload and custody predicates
+on:
+  push:
+    branches: ['agent/nx-05-payload-custody-v8-20261212']
+    paths: ['.github/workflows/ai05-v8-payload-custody.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ai05-v8-payload-custody-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exact source and hardened MSVC fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse HEAD).Trim() -cne '${{ github.sha }}'){throw 'HEAD_MISMATCH'}
+          $pins=@{
+            'native/windows-installer-stage-create.h'='2531abb4ddb1fc5aa6ccf1ac2ccb4d2101d57593'
+            'native/windows-installer-stage-retirement.h'='6d6399b991de422526f9a070175d6287d46db216'
+            'native/windows-native-installer.c'='57eac00fe479c9d10e1f68bf81c70b60c1dc3b78'
+            'test/fixtures/windows-installer-precreate-payload-custody.c'='be9493ce1d5c26a57a183b8a1aaf5663740acbea'
+          }
+          foreach($p in $pins.Keys){
+            if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p] -or (git hash-object "--path=$p" $p).Trim() -cne $pins[$p]){throw "PIN_MISMATCH $p"}
+          }
+          $out=Join-Path $env:RUNNER_TEMP 'nx05-v8-payload'
+          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+          $vswhere=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(!$vs){throw 'MSVC_MISSING'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $exe=Join-Path $out 'ai05-v8-payload.exe'
+          $obj=Join-Path $out 'fixture.obj'
+          $batch=Join-Path $out 'build.cmd'
+          $commands=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
+            ('cl.exe /nologo /W4 /WX /wd4505 /MT /O2 /utf-8 /GS /guard:cf /Fo:"'+$obj+'" /Fe:"'+$exe+'" "test\fixtures\windows-installer-precreate-payload-custody.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib /link /GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA'),
+            'exit /b %errorlevel%')
+          [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
+          & cmd.exe /d /c $batch
+          if($LASTEXITCODE -ne 0){throw "MSVC_LINK_FAILED $LASTEXITCODE"}
+          $log=@(& $exe)
+          if($LASTEXITCODE -ne 0){throw "NATIVE_FIXTURE_FAILED $LASTEXITCODE"}
+          $expected=@('NX_AI05_PAYLOAD_MATCH_NO_EFFECT','NX_AI05_PAYLOAD_INVALID_DENIED_BEFORE_EFFECT',
+            'NX_AI05_DIRECTORY_SHAPE_NO_EFFECT','NX_AI05_OWNER_EMPTY_POSITIVE',
+            'NX_AI05_ORIGINAL_AND_GUARD_CUSTODY_DENIES_FREE',
+            'NX_AI05_LEGACY_PARENT_AND_ABSENT_PROVIDER_DENIED')
+          if($log.Count -ne $expected.Count -or @(Compare-Object $expected $log -CaseSensitive).Count -ne 0){throw 'MARKER_MISMATCH'}
+          $receipt=Join-Path $out 'receipt.txt'
+          "HEAD=$(git rev-parse HEAD)" | Set-Content -LiteralPath $receipt
+          "TREE=$(git rev-parse 'HEAD^{tree}')" | Add-Content -LiteralPath $receipt
+          "OS=${{ matrix.os }}" | Add-Content -LiteralPath $receipt
+          $log | Add-Content -LiteralPath $receipt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai05-v8-payload-custody-${{ matrix.os }}
+          path: ${{ runner.temp }}/nx05-v8-payload/receipt.txt
+          if-no-files-found: warn

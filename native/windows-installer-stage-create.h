@@ -23,7 +23,7 @@ typedef struct NX_STAGE_CREATE_OWNER {
   BYTE operation[32],intent[32],release_set[32];
   NX_STAGE_PRECREATE_CHECK precreate;
   void *provider;
-  BOOL armed,known_parent_open,failed,absence_verified;
+  BOOL armed,known_parent_open,failed,absence_verified,closed;
 } NX_STAGE_CREATE_OWNER;
 static BOOL nx_stage_directory_live(HANDLE h,HANDLE guard,const FILE_ID_INFO *expected,
     const wchar_t *path,BOOL private_acl){
@@ -39,7 +39,7 @@ static BOOL nx_stage_directory_live(HANDLE h,HANDLE guard,const FILE_ID_INFO *ex
   return n>0&&n<256&&!_wcsicmp(actual,path);
 }
 static BOOL nx_stage_ancestor_live(const NX_STAGE_CREATE_OWNER *c){
-  return c&&c->armed&&!c->failed&&c->self==c&&c->thread==GetCurrentThreadId()&&
+  return c&&c->armed&&!c->failed&&!c->closed&&c->self==c&&c->thread==GetCurrentThreadId()&&
     nx_stage_directory_live(c->ancestor,c->ancestor_guard,&c->ancestor_id,
       L"\\\\?\\C:\\ProgramData",FALSE);
 }
@@ -53,9 +53,20 @@ static BOOL nx_stage_parent_live(const NX_STAGE_CREATE_OWNER *c){
 static BOOL nx_stage_parent_take(NX_STAGE_CREATE_OWNER *c,HANDLE *parent,const FILE_ID_INFO *expected){
   (void)c;(void)parent;(void)expected;return FALSE;
 }
+/* Pure payload admission before any independent effect-consume callback.
+ * This never creates a file, touches an authority provider, or grants an
+ * installation. The native creator re-hashes immediately before FILE_CREATE. */
+static BOOL nx_stage_child_payload_live(DWORD index,const BYTE *bytes,DWORD length,
+    const BYTE expected[32]){
+  BYTE observed[32]={0};
+  if(index>=NX_STAGE_CHILDREN)return FALSE;
+  if(index==4u)return !bytes&&!length&&!expected;
+  return bytes&&length&&length<=1048576u&&expected&&
+    nx_installer_sha256(bytes,length,observed)&&!memcmp(observed,expected,32);
+}
 static BOOL nx_stage_precreate_live(NX_STAGE_CREATE_OWNER *c,DWORD index,DWORD length,const BYTE *digest){
   if(!nx_stage_parent_live(c)||!c->provider||!c->precreate||index>NX_STAGE_CHILDREN||
-     (index==NX_STAGE_CHILDREN||index==4u?(length||digest):(!length||!digest)))return FALSE;
+     (index==NX_STAGE_CHILDREN||index==4u?(length||digest):(!length||length>1048576u||!digest)))return FALSE;
   const NX_STAGE_CREATE_OWNER before=*c;
   BYTE pinned[32]={0};if(digest)memcpy(pinned,digest,32);
   if(!before.precreate(before.provider,before.operation,before.intent,before.release_set,
@@ -74,7 +85,10 @@ static BOOL nx_stage_parent_open_enrolled(NX_STAGE_CREATE_OWNER *c,HANDLE *ances
     const FILE_ID_INFO *ancestor_id,const FILE_ID_INFO *parent_id,
     const BYTE operation[32],const BYTE intent[32],const BYTE release_set[32],
     void *provider,NX_STAGE_PRECREATE_CHECK check){
-  if(!c||c->armed||!ancestor||!*ancestor||*ancestor==INVALID_HANDLE_VALUE||
+  if(!c||c->armed||c->closed||c->failed||c->known_parent_open||
+     c->absence_verified||c->self||c->parent||c->parent_guard||
+     c->ancestor||c->ancestor_guard||c->provider||c->precreate||
+     !ancestor||!*ancestor||*ancestor==INVALID_HANDLE_VALUE||
      !ancestor_id||!parent_id||!operation||!intent||!release_set||!provider||!check||
      !nx_ordinary_nonzero(operation)||!nx_ordinary_nonzero(intent)||!nx_ordinary_nonzero(release_set))return FALSE;
   c->armed=TRUE;c->self=c;c->thread=GetCurrentThreadId();c->provider=provider;c->precreate=check;
@@ -152,7 +166,22 @@ static BOOL nx_stage_close_verified_parent(NX_STAGE_CREATE_OWNER *c,
   }
   HANDLE *slots[]={&c->parent_guard,&c->parent,&c->ancestor_guard,&c->ancestor};
   for(DWORD i=0;i<4u;i++){if(!*slots[i]||!CloseHandle(*slots[i])){c->failed=TRUE;s->failed=TRUE;return FALSE;}*slots[i]=NULL;}
-  return TRUE;
+  c->closed=TRUE;return TRUE;
+}
+ /* The enclosing owner must use these predicates for cancellation and final
+  * free in addition to its independent terminal and stage-completion checks.
+  * An empty owner is not a positive mutation authorization. */
+static BOOL nx_stage_create_owner_unarmed_empty(const NX_STAGE_CREATE_OWNER *c){
+  return c&&!c->armed&&!c->known_parent_open&&!c->failed&&!c->absence_verified&&
+    !c->closed&&!c->self&&!c->parent&&!c->parent_guard&&!c->ancestor&&
+    !c->ancestor_guard&&!c->provider&&!c->precreate;
+}
+static BOOL nx_stage_create_owner_released(const NX_STAGE_CREATE_OWNER *c){
+  return c&&c->armed&&c->closed&&c->known_parent_open&&c->absence_verified&&
+    !c->failed&&c->self==c&&c->thread==GetCurrentThreadId()&&
+    !c->parent&&!c->parent_guard&&!c->ancestor&&!c->ancestor_guard&&
+    c->provider&&c->precreate&&nx_ordinary_nonzero(c->operation)&&
+    nx_ordinary_nonzero(c->intent)&&nx_ordinary_nonzero(c->release_set);
 }
 /* Native FILE_CREATE (not OPEN_IF), RootDirectory is original held parent.
  * No pathname fallback, no inherited handle, explicit protected SYSTEM/BA DACL.
@@ -199,6 +228,7 @@ static BOOL nx_stage_create_child(NX_STAGE_CREATE_OWNER *c,NX_STAGE_RETIREMENT *
   if(!c||!s||!c->armed||s->failed||index>=NX_STAGE_CHILDREN||
      !nx_stage_parent_live(c)||!nx_stage_live(&s->root)||
      !nx_supervisor_protected_file_acl(s->root.original)||s->children[index].original||s->children[index].recorded||
+     !nx_stage_child_payload_live(index,bytes,length,expected)||
      !nx_stage_precreate_live(c,index,length,expected)||!nx_stage_live(&s->root)||
      !nx_stage_create_one(&s->children[index],s->root.original,names[index],
        index==4u,bytes,length,expected)){
