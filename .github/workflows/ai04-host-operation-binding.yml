@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ai04-host-operation-binding-exact-7ab200c
+  group: ai04-host-operation-binding-exact-9ba54cb
   cancel-in-progress: false
 jobs:
   windows:
@@ -15,13 +15,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 7ab200c089f45eb68104d87e7e314db68fb26595
+          ref: 9ba54cb16791871d59d7869be6281b3ef1c55a0f
           persist-credentials: false
       - name: Exact isolated donor and MSVC link (no installed service)
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          if((git rev-parse HEAD).Trim() -cne '7ab200c089f45eb68104d87e7e314db68fb26595' -or (git rev-parse 'HEAD^{tree}').Trim() -cne '654f349f160097a6433beb53ef259d8366452a4c'){throw 'SOURCE_MISMATCH'}
+          if((git rev-parse HEAD).Trim() -cne '9ba54cb16791871d59d7869be6281b3ef1c55a0f' -or (git rev-parse 'HEAD^{tree}').Trim() -cne 'beb8113ed6d33ea80e499debe1254d4c840e9615'){throw 'SOURCE_MISMATCH'}
           $out=Join-Path $env:RUNNER_TEMP 'nx04-host-binding'
           New-Item -ItemType Directory -Path $out | Out-Null
           $vswhere=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -51,16 +51,16 @@ jobs:
           & (Join-Path $out 'test.exe') | Tee-Object -FilePath (Join-Path $out 'native-test.tap')
           if($LASTEXITCODE -ne 0){throw 'NATIVE_TEST_FAILED'}
           $log=Get-Content -LiteralPath (Join-Path $out 'native-test.tap') -Raw
-          if(([regex]::Matches($log,'(?m)^NX_HOST_PASS ')).Count -ne 24 -or $log -notmatch 'NX_HOST_TOTAL 24' -or $log -match 'NX_HOST_FAIL'){throw 'NATIVE_TEST_COUNT'}
+          if(([regex]::Matches($log,'(?m)^NX_HOST_PASS ')).Count -ne 28 -or $log -notmatch 'NX_HOST_TOTAL 28' -or $log -match 'NX_HOST_FAIL'){throw 'NATIVE_TEST_COUNT'}
           [ordered]@{
             source=(git rev-parse HEAD).Trim()
             tree=(git rev-parse 'HEAD^{tree}').Trim()
             workflow=$env:GITHUB_WORKFLOW_SHA
             run=$env:GITHUB_RUN_ID
             attempt=$env:GITHUB_RUN_ATTEMPT
-            cases=24
-            newCases=5
-            previousCasesRetested=19
+            cases=28
+            newCases=4
+            previousCasesRetested=24
             providerProvisioned=$false
             productionAuthorized=$false
             testSha256=(Get-FileHash (Join-Path $out 'native-test.tap') -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -68,7 +68,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ai04-original-operation-binding-negative-evidence
+          name: ai04-retained-prestart-path-negative-evidence
           path: |
             ${{ runner.temp }}/nx04-host-binding/native-test.tap
             ${{ runner.temp }}/nx04-host-binding/receipt.json
