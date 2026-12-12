@@ -473,8 +473,9 @@ static BOOL nx_host_terminal_fence_live(NX_HOST_OWNER *o,const BYTE digest[32]){
   if(!nx_host_address_live(o)||!digest||!nx_ordinary_nonzero(digest)||
      !nx_ordinary_nonzero(o->operation_sha)||!o->authority||!o->authority->terminal||
      (o->terminal_authenticated&&memcmp(o->terminal_sha,digest,32)))return FALSE;
-  if(!NX_HOST_VERIFY(o,(o->worker.image.file!=NULL),TRUE,o->authority->terminal(o->authority_opaque,o->operation_sha,digest)))return FALSE;
-  if(!o->terminal_authenticated){memcpy(o->terminal_sha,digest,32);o->terminal_authenticated=TRUE;}
+  BYTE original[32];memcpy(original,digest,32);
+  if(!NX_HOST_VERIFY(o,(o->worker.image.file!=NULL),TRUE,o->authority->terminal(o->authority_opaque,o->operation_sha,original))||memcmp(original,digest,32))return nx_host_defer(o);
+  if(!o->terminal_authenticated){memcpy(o->terminal_sha,original,32);o->terminal_authenticated=TRUE;}
   return TRUE;
 }
 /* Check local drain before disposing ANY original transfer handle. Even
@@ -577,7 +578,16 @@ static BOOL nx_host_installer_fence(void *opaque,const NX_STAGE_RETIREMENT *stag
     if(x->recorded&&!x->disposed&&!nx_supervisor_protected_file_acl(x->original))return FALSE;
     if(!x->recorded&&(x->original||x->guard))return FALSE;
   }
-  return NX_HOST_VERIFY(o,(o->worker.image.file!=NULL),FALSE,o->authority->stage_fence(o->authority_opaque,o->operation_sha,o->terminal_sha,stage));
+  if(!NX_HOST_VERIFY(o,(o->worker.image.file!=NULL),FALSE,o->authority->stage_fence(o->authority_opaque,o->operation_sha,o->terminal_sha,stage))||
+     !nx_stage_parent_live(&o->installer_stage_parent)||!nx_host_receiver_drained(o)||
+     o->worker.process||o->worker.job||o->worker.observer_cleanup_pending)return FALSE;
+  if(!stage->root.disposed&&(!nx_stage_live(&stage->root)||!nx_supervisor_protected_file_acl(stage->root.original)))return FALSE;
+  for(DWORD i=0;i<NX_STAGE_CHILDREN;i++){
+    const NX_STAGE_OBJECT *x=&stage->children[i];
+    if(x->recorded&&!x->disposed&&(!nx_stage_live(x)||!nx_supervisor_protected_file_acl(x->original)))return FALSE;
+    if(!x->recorded&&(x->original||x->guard))return FALSE;
+  }
+  return TRUE;
 }
 static BOOL nx_host_close_disposed_stage(NX_STAGE_OBJECT *object){
   if(!object||!object->disposed||!object->original||

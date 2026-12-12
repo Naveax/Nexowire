@@ -48,6 +48,14 @@ done:
   if(created[0]&&!DeleteFileW(created))ok=FALSE;
   return ok;
 }
+typedef struct NX_TEST_CALLBACK_STATE {NX_HOST_OWNER *owner;BOOL reentry_denied,drift;} NX_TEST_CALLBACK_STATE;
+static BOOL test_callback_state(void *opaque,const BYTE op[32],const BYTE signed_sha[32]){
+  NX_TEST_CALLBACK_STATE *v=(NX_TEST_CALLBACK_STATE*)opaque;
+  NX_HOST_OWNER *slot=v->owner;
+  v->reentry_denied=!nx_host_owner_cancel_unarmed(&slot)&&slot==v->owner;
+  if(v->drift)v->owner->phase=NX_HOST_ADMITTED;
+  return op[0]==0xa5&&signed_sha[0]==0x71;
+}
 int wmain(void){
   NX_HOST_OWNER *owner=nx_host_owner_create();
   BYTE op[32]={0},terminal[32]={0},sha[32]={0};
@@ -159,6 +167,18 @@ int wmain(void){
   if(!check(nx_host_owner_cancel_unarmed(&owner)&&owner==NULL,
       "unarmed_binding_fixture_released"))return 32;
   if(!test_retained_path_chain())return 33;
+  owner=nx_host_owner_create();
+  if(!owner)return 34;
+  owner->phase=NX_HOST_LAUNCHED;
+  memcpy(owner->operation_sha,op,32);
+  NX_TEST_CALLBACK_STATE callback={owner,FALSE,FALSE};
+  authority.terminal=test_callback_state;owner->authority=&authority;owner->authority_opaque=&callback;
+  if(!check(nx_host_terminal_fence_live(owner,terminal)&&callback.reentry_denied,
+      "terminal_callback_cannot_reenter_owner_destruction"))return 35;
+  callback.drift=TRUE;
+  if(!check(!nx_host_terminal_fence_live(owner,terminal)&&owner->phase==NX_HOST_DEFERRED&&
+      owner==callback.owner&&!nx_host_owner_cancel_unarmed(&owner),
+      "callback_phase_drift_quarantines_original_owner"))return 36;
   printf("NX_HOST_TOTAL %d\n",checks);
-  return checks==28?0:18;
+  return checks==30?0:18;
 }
