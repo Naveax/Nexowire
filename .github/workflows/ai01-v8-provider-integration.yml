@@ -1,0 +1,138 @@
+name: AI01 V8 original receipt ACK and common ABI (isolated, no activation)
+on:
+  push:
+    branches: ['agent/nx-01-v8-provider-integration-20261212']
+    paths:
+      - 'native/windows-protected-supervisor-receipt-dispatch.c'
+      - 'native/windows-protected-supervisor-provider-lifetime.c'
+      - 'native/windows-protected-supervisor-host.c'
+      - 'src/agent/original-receipt-host-session.ts'
+      - 'test/ai01/native-v8-provider-integration.c'
+      - 'test/ai01/v8-original-receipt-ack.mjs'
+      - '.github/workflows/ai01-v8-provider-integration.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai01-v8-provider-integration-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  native-host:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Exact source and unmodified native dependency pins
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -cne '${{ github.sha }}') { throw 'SOURCE_HEAD_MISMATCH' }
+          $pins=@{
+            'native/windows-installer-stage-create.h'='595f540d50814e3f0f338d05944d3f750eaad11f'
+            'src/agent/original-receipt-writer.ts'='5639404baef5de9cb314319931903dadfcbb8165'
+            'native/windows-original-receipt-writer-bridge.h'='b978c87834f038f8993ac8034a5579e2f58a2a93'
+            'native/windows-protected-supervisor-host-owner.h'='6f4ce3765cd8022f2f5931ec3b0a5a8d449d80b3'
+            'src/security/protected-supervisor-transport.py'='8507df6133094238128641ca94261459ebe3b65c'
+            'native/windows-native-installer.c'='57eac00fe479c9d10e1f68bf81c70b60c1dc3b78'
+            'native/windows-installer-stage-retirement.h'='6d6399b991de422526f9a070175d6287d46db216'
+            'native/windows-recovery-precise-clock-load-custody.h'='907dd155901d9edb63891714d17d1df8a410a8ab'
+            'native/windows-protected-supervisor-worker-launch.h'='766a0669be799b23d73d1b0b4dee114d5cab7cc3'
+            'native/windows-protected-supervisor-service-custody.h'='fd607214c0749cfadb5b3cc9747e37f429c79683'
+          }
+          foreach($p in $pins.Keys){
+            if ((git rev-parse "HEAD:$p").Trim() -cne $pins[$p] -or
+                (git hash-object "--path=$p" $p).Trim() -cne $pins[$p]) {
+              throw "NATIVE_DEPENDENCY_PIN_DRIFT $p"
+            }
+          }
+      - name: Link host, exact AI05 installer, and delta test EXEs with MSVC CFG
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-v8-provider'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(-not $vs){throw 'MSVC_TOOLCHAIN_MISSING'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $hostExe=Join-Path $out 'windows-protected-supervisor-host.exe'
+          $testExe=Join-Path $out 'native-v8-provider-integration.exe'
+          $installerExe=Join-Path $out 'windows-native-installer.exe'
+          $batch=Join-Path $out 'build.cmd'
+          $flags='/nologo /W4 /WX /wd4505 /MT /O2 /utf-8 /GS /guard:cf'
+          $link='/link /GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA'
+          $commands=@(
+            '@echo off',
+            ('call "'+$vc+'" >nul'),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fo:"'+(Join-Path $out 'host.obj')+'" /Fe:"'+$hostExe+'" "native\windows-protected-supervisor-host.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib '+$link),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fo:"'+(Join-Path $out 'test.obj')+'" /Fe:"'+$testExe+'" "test\ai01\native-v8-provider-integration.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib '+$link),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fo:"'+(Join-Path $out 'installer.obj')+'" /Fe:"'+$installerExe+'" "native\windows-native-installer.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib '+$link),
+            'exit /b %errorlevel%'
+          )
+          [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
+          & cmd.exe /d /c $batch
+          if($LASTEXITCODE -ne 0){throw "MSVC_NATIVE_LINK_FAILED $LASTEXITCODE"}
+          if(-not(Test-Path $hostExe) -or -not(Test-Path $testExe) -or -not(Test-Path $installerExe)){throw 'NATIVE_EXECUTABLE_MISSING'}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Actual Node Ed25519 and child pipe ACK contract delta
+        shell: pwsh
+        run: |
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-v8-provider'
+          node --experimental-strip-types test/ai01/v8-original-receipt-ack.mjs | Tee-Object -FilePath (Join-Path $out 'ack-test.tap')
+          if($LASTEXITCODE -ne 0){throw "ACK_CONTRACT_TEST_FAILED $LASTEXITCODE"}
+          $log=Get-Content (Join-Path $out 'ack-test.tap') -Raw
+          if($log -notmatch 'NX_V8_ACK_TOTAL 27' -or ([regex]::Matches($log,'NX_V8_ACK_PASS ')).Count -ne 27){throw 'ACK_TEST_SCOPE_MISMATCH'}
+      - name: Run only V8 common ABI and receipt extent delta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-v8-provider'
+          & (Join-Path $out 'native-v8-provider-integration.exe') | Tee-Object -FilePath (Join-Path $out 'native-test.tap')
+          if($LASTEXITCODE -ne 0){throw "NATIVE_OWNER_TEST_FAILED $LASTEXITCODE"}
+          $log=Get-Content (Join-Path $out 'native-test.tap') -Raw
+          if($log -notmatch 'NX_V8_NATIVE_TOTAL 26' -or
+             ([regex]::Matches($log,'NX_V8_NATIVE_PASS ')).Count -ne 26 -or
+             $log -match 'NX_V8_NATIVE_FAIL '){throw 'LIFETIME_TEST_SCOPE_MISMATCH'}
+          & (Join-Path $out 'windows-protected-supervisor-host.exe') *> $null
+          if($LASTEXITCODE -ne 65){throw "UNSIGNED_HOST_CLI_DID_NOT_DENY $LASTEXITCODE"}
+          $files=@('windows-protected-supervisor-host.exe','windows-native-installer.exe','native-v8-provider-integration.exe','native-test.tap','ack-test.tap')
+          $receipt=[ordered]@{
+            source=(git rev-parse HEAD).Trim()
+            tree=(git rev-parse 'HEAD^{tree}').Trim()
+            actualMsvcHostLink='PASS'
+            nativeV8Cases=26
+            signedAckCases=27
+            receiptContractVersion=1
+            effectiveReceiptBytes=8192
+            commonHeader='6f4ce3765cd8022f2f5931ec3b0a5a8d449d80b3'
+            nodeAckFixture='ACTUAL_ED25519_AND_CHILD_PIPE'
+            fullTypecheck='NOT_RUN'
+            ai03ActualAuthorityAdapter='NOT_PROVISIONED'
+            actualMsvcInstallerLink='PASS'
+            scope='COMMON_ABI_NATIVE_AND_SIGNED_ACK_FIXTURE_ONLY'
+            signedProviderBinding='NOT_PROVISIONED'
+            actualNodeWriterBridge='NOT_RUN'
+            noExternalProviderActivation='DENIED'
+            realSigner='NOT_PROVISIONED'
+            independentRecoveryAuthority='NOT_PROVISIONED'
+            installedSystemLifecycle='NOT_RUN'
+            productionAuthorized=$false
+            files=@($files | ForEach-Object {
+              $p=Join-Path $out $_
+              [ordered]@{name=$_;sha256=(Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant();bytes=(Get-Item $p).Length}
+            })
+          }
+          $receipt|ConvertTo-Json -Depth 5|Set-Content -Encoding utf8 (Join-Path $out 'receipt.json')
+          $receipt|ConvertTo-Json -Depth 5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai01-v8-provider-integration-evidence
+          path: ${{ runner.temp }}/nx01-v8-provider
+          if-no-files-found: error
+          retention-days: 7

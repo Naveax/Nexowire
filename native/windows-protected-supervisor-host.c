@@ -10,6 +10,8 @@
 #include "windows-protected-supervisor-worker-launch.h"
 #include "windows-protected-supervisor-host-owner.h"
 #include "windows-protected-supervisor-host-composition.c"
+#include "windows-protected-supervisor-provider-lifetime.c"
+#include "windows-protected-supervisor-receipt-dispatch.c"
 
 /* The installer/AI03 owner must supply both functions in the same native
  * service composition, not through a public transport or user-controlled
@@ -61,7 +63,9 @@ static void WINAPI nx_host_service_main(DWORD argc,LPWSTR *argv){
   void *authority_context=NULL;
   /* This is the ONLY bootstrap site, before any worker or Node dispatch.
    * No signer/provisioner means a stopped, non-authorizing service. */
-  if(!nx_host_provision_bootstrap(&enrollment,&authority,&authority_context)){
+  NX_HOST_PROVIDER_LIFETIME provider={0};
+  if(!nx_host_provision_bootstrap(&enrollment,&authority,&authority_context)||
+     !nx_host_provider_lifetime_bind(&provider,authority,authority_context)){
     nx_host_report(SERVICE_STOPPED,ERROR_SERVICE_SPECIFIC_ERROR,0x4e580101u);
     return;
   }
@@ -71,7 +75,7 @@ static void WINAPI nx_host_service_main(DWORD argc,LPWSTR *argv){
   if(!owner){
     nx_host_report(SERVICE_STOPPED,ERROR_NOT_ENOUGH_MEMORY,0);return;
   }
-  BOOL admitted=nx_host_owner_prestart(owner,&enrollment,authority,authority_context);
+  BOOL admitted=nx_host_provider_lifetime_prestart(&provider,owner,&enrollment);
   if(!admitted){
     if(nx_host_owner_cancel_unarmed(&owner)){
       nx_host_report(SERVICE_STOPPED,ERROR_SERVICE_SPECIFIC_ERROR,0x4e580102u);
@@ -79,7 +83,8 @@ static void WINAPI nx_host_service_main(DWORD argc,LPWSTR *argv){
     }
     /* Retained ambiguous custody must never be destroyed on failure. */
     nx_host_defer(owner);
-  }else if(!nx_host_provision_dispatch(owner)){
+  }else if(!nx_host_provider_lifetime_owner(&provider,owner)||!nx_host_provision_dispatch(owner)||
+           !nx_host_provider_lifetime_owner(&provider,owner)){
     nx_host_defer(owner);
   }
   /* No silent free or service restart for ambiguous originals. The exact
@@ -89,10 +94,13 @@ static void WINAPI nx_host_service_main(DWORD argc,LPWSTR *argv){
   for(;;){
     if(owner->phase==NX_HOST_TERMINAL&&!nx_host_composition_release_ready(owner))
       nx_host_defer(owner);
-    if(owner->phase==NX_HOST_TERMINAL&&
+    if(!nx_host_provider_lifetime_owner(&provider,owner))nx_host_defer(owner);
+    else if(owner->phase==NX_HOST_TERMINAL&&
        nx_host_composition_release_ready(owner)&&nx_host_owner_release_terminal(&owner))break;
-    if(owner->phase!=NX_HOST_TERMINAL)
+    else if(owner->phase!=NX_HOST_TERMINAL){
       (void)nx_host_provision_reconcile(owner);
+      if(!nx_host_provider_lifetime_owner(&provider,owner))nx_host_defer(owner);
+    }
     Sleep(250);
   }
   nx_host_report(SERVICE_STOPPED,NO_ERROR,0);

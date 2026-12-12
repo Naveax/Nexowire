@@ -40,7 +40,7 @@ static BOOL nx_stage_live(const NX_STAGE_OBJECT *o){
  * protected DACL, no reparse, DELETE rights and deny external write/delete
  * sharing. This API does not reconstruct that provenance from a HANDLE. */
 static BOOL nx_stage_record_original(NX_STAGE_OBJECT *o,HANDLE original,BOOL directory){
-  if(!o||o->recorded||!original||original==INVALID_HANDLE_VALUE)return FALSE;
+  if(!o||o->recorded||(o->original&&o->original!=original)||!original||original==INVALID_HANDLE_VALUE)return FALSE;
   NX_STAGE_OBJECT next={0};next.original=original;next.creation_handle=original;next.directory=directory;
   if(!GetFileInformationByHandleEx(original,FileIdInfo,&next.id,sizeof(next.id))||
      (!directory&&!nx_hash_file(original,next.digest)))return FALSE;
@@ -61,7 +61,7 @@ static BOOL nx_stage_retire_original(NX_STAGE_RETIREMENT *s,void *owner,NX_STAGE
   if(!owner||!fence||!s->root.directory||!nx_stage_live(&s->root)||!fence(owner,s))goto fail;
   for(DWORD i=0;i<NX_STAGE_CHILDREN;i++){
     NX_STAGE_OBJECT *o=&s->children[i];
-    if(!o->recorded)continue;
+    if(!o->recorded){if(o->original||o->guard)goto fail;continue;}
     if(!nx_stage_live(o)||!memcmp(&o->id,&s->root.id,sizeof(o->id)))goto fail;
     for(DWORD j=0;j<i;j++)if(s->children[j].recorded&&
       !memcmp(&o->id,&s->children[j].id,sizeof(o->id)))goto fail;
@@ -88,7 +88,7 @@ fail:
  * not the caller's creation handle. */
 static BOOL nx_stage_release_disposed_guard(NX_STAGE_OBJECT *o){
   if(!o||!o->recorded||!o->disposed||!o->guard)return FALSE;
-  if(!CloseHandle(o->guard))return FALSE;
+  if(o->original||!CloseHandle(o->guard))return FALSE;
   o->guard=NULL;return TRUE;
 }
 /* Original owner must close disposed children and their guards, prove
@@ -99,7 +99,7 @@ static BOOL nx_stage_retire_root(NX_STAGE_RETIREMENT *s,void *owner,NX_STAGE_FEN
   if(!s||s->failed||!s->children_marked||s->root_marked)return FALSE;
   if(!owner||!fence||!nx_stage_live(&s->root)||!fence(owner,s))goto fail;
   for(DWORD i=0;i<NX_STAGE_CHILDREN;i++)if(s->children[i].recorded&&
-    (!s->children[i].disposed||s->children[i].guard))goto fail;
+    (!s->children[i].disposed||s->children[i].guard||s->children[i].original))goto fail;
   if(!SetFileInformationByHandle(s->root.original,FileDispositionInfo,&disposition,sizeof(disposition)))goto fail;
   s->root.disposed=TRUE;s->root_marked=TRUE;return TRUE;
 fail:
