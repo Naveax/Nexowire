@@ -1,3 +1,4 @@
+import {assertRecoveryRuntimeClock,type RuntimeClock} from '../security/recovery-runtime-clock.js';
 import {VerifiedOriginalReceiptHostSession,type OriginalReceiptSessionEnrollment,type OriginalReceiptAuthenticatedExchange} from './original-receipt-host-session.js';
 import {assertTransferReceiptBytesV1} from './transfer-receipt-cap.js';
 import {fstat,read,write,fsync,type BigIntStats} from 'node:fs';
@@ -102,6 +103,12 @@ export class OriginalReceiptWriter {
 /** Protected bootstrap only: exact AI01 verifier, not arbitrary void callbacks.
  * Enrollment and the native addon must come from the independently verified
  * installed runtime/owner. No automatic loading or transport provisioning. */
-export function createVerifiedOriginalReceiptWriter(native:NativeOriginalReceiptWriter,enrollment:OriginalReceiptSessionEnrollment,transport:OriginalReceiptAuthenticatedExchange):OriginalReceiptWriter{
-  return new OriginalReceiptWriter(native,new VerifiedOriginalReceiptHostSession(enrollment,transport));
+const protectedWriters=new WeakSet<OriginalReceiptWriter>();
+export function createVerifiedOriginalReceiptWriter(native:NativeOriginalReceiptWriter,enrollment:OriginalReceiptSessionEnrollment,transport:OriginalReceiptAuthenticatedExchange,clock:RuntimeClock):OriginalReceiptWriter{
+  const verifiedClock=assertRecoveryRuntimeClock(clock);
+  const writer=new OriginalReceiptWriter(native,new VerifiedOriginalReceiptHostSession(enrollment,transport,verifiedClock));
+  protectedWriters.add(writer);return writer;
+}
+export function assertProtectedOriginalReceiptWriter(writer:OriginalReceiptWriter):void{
+  if(!protectedWriters.has(writer))throw Error('TRANSFER_ORIGINAL_WRITER_CLOCK_ENROLLMENT_REQUIRED');
 }

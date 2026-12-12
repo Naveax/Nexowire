@@ -1,12 +1,9 @@
-import {OriginalReceiptWriter,type NativeOriginalReceiptWriter} from './original-receipt-writer.js';
-import {VerifiedOriginalReceiptHostSession,type OriginalReceiptSessionEnrollment,type OriginalReceiptAuthenticatedExchange} from './original-receipt-host-session.js';
+import {createVerifiedOriginalReceiptWriter,type OriginalReceiptWriter,type NativeOriginalReceiptWriter} from './original-receipt-writer.js';
+import type {OriginalReceiptSessionEnrollment,OriginalReceiptAuthenticatedExchange} from './original-receipt-host-session.js';
+import {assertRecoveryRuntimeClock,type RuntimeClock} from '../security/recovery-runtime-clock.js';
 
-/** Private bootstrap composition. The native addon and authenticated exchange
- * must already be enrolled by the signed protected runtime. This factory never
- * loads from a path, creates a signer, or infers authority from a status reply.
- * The existing publisher consumes the returned one-operation writer. */
-export function createProtectedOriginalReceiptWriter(native:NativeOriginalReceiptWriter,enrollment:OriginalReceiptSessionEnrollment,transport:OriginalReceiptAuthenticatedExchange):OriginalReceiptWriter{
+/** Private bootstrap only. No legacy clock fallback or implicit addon load. */
+export function createProtectedOriginalReceiptWriter(native:NativeOriginalReceiptWriter,enrollment:OriginalReceiptSessionEnrollment,transport:OriginalReceiptAuthenticatedExchange,clock:RuntimeClock):OriginalReceiptWriter{
   if(process.platform!=='win32')throw Error('TRANSFER_ORIGINAL_WRITER_REQUIRED');
-  const session=new VerifiedOriginalReceiptHostSession(enrollment,transport);
-  return new OriginalReceiptWriter(native,session);
+  return createVerifiedOriginalReceiptWriter(native,enrollment,transport,assertRecoveryRuntimeClock(clock));
 }

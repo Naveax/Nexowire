@@ -1,14 +1,45 @@
-name: AI07 V9 signed session actual Node custody
+name: AI07 V10 recovered source and reconciled signed writer
 on:
   push:
     branches: [agent/nx-07-transfer-real-custody-review-20261208]
 permissions:
   contents: read
 concurrency:
-  group: ai07-v9-${{ github.sha }}
+  group: ai07-v10-${{ github.sha }}
   cancel-in-progress: false
 jobs:
-  custody:
+  primary-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Actual signed issuer and original descriptor contract tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/nx07-v10"
+          node --import tsx --test test/ai07/protected-receipt-dispatch-v9.test.mjs | tee "$RUNNER_TEMP/nx07-v10/contract.tap"
+          grep -qx '# tests 19' "$RUNNER_TEMP/nx07-v10/contract.tap"
+          grep -qx '# pass 19' "$RUNNER_TEMP/nx07-v10/contract.tap"
+          grep -qx '# fail 0' "$RUNNER_TEMP/nx07-v10/contract.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/nx07-v10/contract.tap"
+          node -e 'const fs=require("fs"),c=require("crypto"),cp=require("child_process"),dir=process.env.RUNNER_TEMP+"/nx07-v10";fs.writeFileSync(dir+"/receipt.json",JSON.stringify({source:cp.execSync("git rev-parse HEAD").toString().trim(),tree:cp.execSync("git rev-parse HEAD^{tree}").toString().trim(),scope:"DISPOSABLE_PRIMARY_CONTRACT_NOT_SQL",cases:19,actualPrimaryPostgreSQL:"NOT_RUN",actualNativeHostDispatcher:"NOT_RUN",productionAuthorized:false,logSha256:c.createHash("sha256").update(fs.readFileSync(dir+"/contract.tap")).digest("hex")},null,2))'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai07-v10-primary-contract
+          path: ${{ runner.temp }}/nx07-v10
+          if-no-files-found: error
+          retention-days: 7
+  windows-precise-writer:
     runs-on: windows-2022
     timeout-minutes: 12
     steps:
@@ -19,36 +50,35 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.16.0'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
-      - name: Build existing native writer and run only V9 signed-session custody
+      - name: Exact native addon and precise clock with signed issuer
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_DRIFT'}
-          $pins=@{'src/agent/original-receipt-host-session.ts'='15492ca16bf00cb6f948a42a8d28e33ce2d22dca';'native/original-receipt-writer/writer.c'='f3fdb5e9538091bb02fbb1241e8d1504ad2c02d2';'src/agent/protected-transfer-receipt-store.ts'='881bf7191e03565daabd6370f840515a5b38bab9'}
+          if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_DRIFT'}
+          $pins=@{'src/agent/original-receipt-host-session.ts'='c5eaecb0753683c77e820143e5d8b34781322c34';'src/security/original-receipt-ack-issuer.ts'='2a31d5049e9c512817719e81085f28813b97e286';'src/security/recovery-runtime-clock.ts'='ebc7a534ecda96428d0b2f726cc1df70e06d674b';'native/original-receipt-writer/writer.c'='f3fdb5e9538091bb02fbb1241e8d1504ad2c02d2';'native/recovery-precise-clock/clock.c'='2d0bdef56fa3a798616de016eb6c81f426a86378'}
           foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "PIN_DRIFT $p"}}
-          $dir=(Resolve-Path 'native/original-receipt-writer').Path
           $gyp=Join-Path (Split-Path (Get-Command node.exe).Source) 'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js'
-          & node $gyp rebuild --directory $dir
-          if($LASTEXITCODE -ne 0){throw 'NODE_WRITER_BUILD_FAILED'}
-          $addon=Join-Path $dir 'build/Release/original_receipt_writer.node'
-          $out=Join-Path $env:RUNNER_TEMP 'nx07-v9'
+          $out=Join-Path $env:RUNNER_TEMP 'nx07-v10'
           New-Item -ItemType Directory -Path $out | Out-Null
-          & python -u test/ai07/v9-signed-writer.py (Resolve-Path test/ai07/v9-signed-writer.mjs).Path $addon | Tee-Object -FilePath (Join-Path $out 'native.tap')
-          if($LASTEXITCODE -ne 0){throw 'V9_CUSTODY_FAILED'}
+          $dir=(Resolve-Path 'native/original-receipt-writer').Path
+          & node $gyp rebuild --directory $dir
+          if($LASTEXITCODE -ne 0){throw 'WRITER_BUILD_FAILED'}
+          Copy-Item (Join-Path $dir 'build/Release/original_receipt_writer.node') $out
+          $dir=(Resolve-Path 'native/recovery-precise-clock').Path
+          & node $gyp rebuild --directory $dir
+          if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
+          Copy-Item (Join-Path $dir 'build/Release/nx_recovery_clock.node') $out
+          node --import tsx test/ai07/protected-receipt-native-v9.mjs (Join-Path $out 'original_receipt_writer.node') (Join-Path $out 'nx_recovery_clock.node') | Tee-Object -FilePath (Join-Path $out 'native.tap')
+          if($LASTEXITCODE -ne 0){throw 'WRITER_CASES_FAILED'}
           $log=Get-Content (Join-Path $out 'native.tap') -Raw
-          if($log -notmatch 'NX07_V9_TOTAL 6' -or ([regex]::Matches($log,'NX07_V9_PASS ')).Count -ne 6){throw 'SCOPE_MISMATCH'}
-          Copy-Item $addon $out
-          $receipt=[ordered]@{source=(git rev-parse HEAD).Trim();tree=(git rev-parse 'HEAD^{tree}').Trim();cases=6;scope='REAL_NODE_KERNEL_AND_EXACT_SIGNED_FIXTURE_SESSION';actualPrimaryTerminal='NOT_RUN';actualNativeHostDispatcher='NOT_RUN';productionAuthorized=$false;addonSha256=(Get-FileHash $addon -Algorithm SHA256).Hash.ToLowerInvariant();logSha256=(Get-FileHash (Join-Path $out 'native.tap') -Algorithm SHA256).Hash.ToLowerInvariant()}
-          $receipt|ConvertTo-Json|Set-Content -Encoding utf8 (Join-Path $out 'receipt.json')
-          $receipt|ConvertTo-Json
+          if($log -notmatch 'NX_V10_NATIVE_TOTAL 6' -or ([regex]::Matches($log,'NX_V10_NATIVE_PASS ')).Count -ne 6){throw 'SCOPE_MISMATCH'}
+          $receipt=[ordered]@{source=(git rev-parse HEAD).Trim();tree=(git rev-parse 'HEAD^{tree}').Trim();cases=6;scope='REAL_NODE_ADDON_PRECISE_CLOCK_AND_SIGNED_FIXTURE_ISSUER';actualPrimaryPostgreSQL='NOT_RUN';actualNativeHostDispatcher='NOT_RUN';productionAuthorized=$false;files=@('original_receipt_writer.node','nx_recovery_clock.node','native.tap' | ForEach-Object { $p=Join-Path $out $_;[ordered]@{name=$_;bytes=(Get-Item $p).Length;sha256=(Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant()} })}
+          $receipt|ConvertTo-Json -Depth 5|Set-Content -Encoding utf8 (Join-Path $out 'receipt.json')
       - uses: actions/upload-artifact@v4
         with:
-          name: ai07-v9-signed-writer-custody
-          path: ${{ runner.temp }}/nx07-v9
+          name: ai07-v10-precise-writer
+          path: ${{ runner.temp }}/nx07-v10
           if-no-files-found: error
           retention-days: 7

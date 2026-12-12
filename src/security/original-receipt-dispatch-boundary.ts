@@ -1,7 +1,5 @@
-import {createHash,createPublicKey,verify} from 'node:crypto';
-import {performance} from 'node:perf_hooks';
-
-import {ORIGINAL_RECEIPT_CONTRACT as DOMAIN} from '../agent/original-receipt-host-session.js';
+import {createHash} from 'node:crypto';
+import {parseOriginalReceiptRequest,type ReceiptRequest,type OriginalReceiptAuthorityBoundary} from './original-receipt-ack-issuer.js';
 import {TRANSFER_RECEIPT_CAP_V1 as LIMIT} from '../agent/transfer-receipt-cap.js';
 const ZERO='0'.repeat(64);
 const digest=(v:Uint8Array)=>createHash('sha256').update(v).digest('hex');
@@ -14,31 +12,24 @@ function canonical(v:unknown):Buffer{
 function exact(v:unknown,keys:string[]):v is Record<string,unknown>{
   return !!v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).sort().join('\0')===keys.sort().join('\0');
 }
-const uint32=(v:unknown,zero=false):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=(zero?0:1)&&v<=0xffffffff;
-const uint64=(v:unknown,zero=false):v is string=>typeof v==='string'&&/^(0|[1-9][0-9]{0,19})$/.test(v)&&BigInt(v)>=(zero?0n:1n)&&BigInt(v)<=0xffffffffffffffffn;
-type Step='CAPTURE'|'ADOPT'|'FINISH';
-type Producer=Readonly<{handle:string;pid:number;creation100ns:string;session:number;volumeSerial:string;fileId:string}>;
-export type ReceiptDispatchRequest=Readonly<{domain:typeof DOMAIN;step:Step;operationSha256:string;sessionBinding:string;bindingSha256:string;intentSha256:string;nonce:string;producer:Producer;receiptBytes:number;receiptBytesSha256:string;receiptLimit:typeof LIMIT}>;
-export type ReceiptDispatchEnrollment=Readonly<{operationSha256:string;sessionBinding:string;bindingSha256:string;intentSha256:string;signerPublicKeyPem:string;signerSpkiSha256:string}>;
-
-/** Only the already authenticated, independently enrolled native host may supply
- * these adapters. No path, PID reopen, remote slot close, signer generation,
- * or public transport is present here. Native status never grants an effect. */
+export type ReceiptDispatchRequest=ReceiptRequest;
 export interface OriginalReceiptNativeDispatch {
   assertPeerAndOwnerLive():void;
   assertOriginalHeld(request:ReceiptDispatchRequest,stage:'BEFORE'|'AFTER'):void;
   dispatch(request:ReceiptDispatchRequest,requestSha256:string,terminalProofSha256:string|null,signal:AbortSignal):Promise<void>;
   markDeliveryUnknown():void;
 }
-export interface EnrolledReceiptAckSigner {
-  assertLive():void;
-  signCustodyAck(payload:Buffer,signal:AbortSignal):Promise<Buffer>;
-}
 export interface PrimaryReceiptTerminalGate {
-  /** Returns the digest of the actual signed proof bytes, not a status or grant. */
   confirm(request:ReceiptDispatchRequest,signal:AbortSignal,assertHeld:()=>void):Promise<string>;
 }
-
+/** Independent existing proof issuer, not the ACK signer. This callback ONLY
+ * authenticates original native custody and signs the per-step evidence. It
+ * must not settle primary again. FINISH supplies the exact proof digest
+ * obtained by the one-shot primary gate, never request-derived evidence. */
+export interface OriginalReceiptEvidenceIssuer {
+  assertLive():void;
+  evidence(raw:Buffer,challenge:string,confirmedTerminalProofSha256:string|null,signal:AbortSignal):Promise<Buffer>;
+}
 /** AI03 V8 primary provider adapter. Source is the independently enrolled host
  * operation, not any fields of the incoming FINISH frame. Never retry a staged
  * primary settlement; ambiguous delivery leaves the operation UNKNOWN. */
@@ -78,57 +69,46 @@ export function bindPrimaryReceiptTerminal<T extends OriginalScope>(provider:Pri
   }});
 }
 
-/** Private dispatcher for AI01's existing canonical request/ACK codec.
- * Signing is independently enrolled; even an ACK is custody only, never
- * native terminal release. No actual runtime enrollment is created here. */
-export class OriginalReceiptDispatchBoundary {
-  #phase:0|1|2|3|'UNKNOWN'=0; #busy=false; #producer=''; #extent=0; #bytesSha=''; #nonces=new Set<string>();
-  readonly #e:ReceiptDispatchEnrollment; readonly #key:ReturnType<typeof createPublicKey>;
-  readonly #native:OriginalReceiptNativeDispatch; readonly #signer:EnrolledReceiptAckSigner; readonly #terminal:PrimaryReceiptTerminalGate;
-  constructor(enrollment:ReceiptDispatchEnrollment,native:OriginalReceiptNativeDispatch,signer:EnrolledReceiptAckSigner,terminal:PrimaryReceiptTerminalGate){
-    const e=Object.freeze({...enrollment});
-    need([e.operationSha256,e.sessionBinding,e.bindingSha256,e.intentSha256,e.signerSpkiSha256].every(hex),'ORIGINAL_DISPATCH_ENROLLMENT');
-    const key=createPublicKey(e.signerPublicKeyPem);need(key.asymmetricKeyType==='ed25519'&&digest(key.export({type:'spki',format:'der'}))===e.signerSpkiSha256,'ORIGINAL_DISPATCH_SIGNER_PIN');
-    this.#e=e;this.#key=key;
-    this.#native=Object.freeze({assertPeerAndOwnerLive:native.assertPeerAndOwnerLive.bind(native),assertOriginalHeld:native.assertOriginalHeld.bind(native),dispatch:native.dispatch.bind(native),markDeliveryUnknown:native.markDeliveryUnknown.bind(native)});
-    this.#signer=Object.freeze({assertLive:signer.assertLive.bind(signer),signCustodyAck:signer.signCustodyAck.bind(signer)});
-    this.#terminal=Object.freeze({confirm:terminal.confirm.bind(terminal)});
-    this.#native.assertPeerAndOwnerLive();this.#signer.assertLive();
-  }
-  #unknown(){if(this.#phase==='UNKNOWN')return;this.#phase='UNKNOWN';try{this.#native.markDeliveryUnknown();}catch{/* never release on failed quarantine */}}
-  invalidate(){this.#unknown();}
-  assertLive(){need(this.#phase!=='UNKNOWN','ORIGINAL_DISPATCH_UNKNOWN');this.#native.assertPeerAndOwnerLive();this.#signer.assertLive();}
-  async exchange(raw:Buffer,signal:AbortSignal):Promise<Buffer>{
-    if(this.#busy||this.#phase==='UNKNOWN'||this.#phase===3){this.#unknown();throw Error('ORIGINAL_DISPATCH_UNKNOWN');}
-    this.#busy=true;const started=performance.now();
-    const lost=()=>this.#unknown();signal.addEventListener('abort',lost,{once:true});
-    try{
-      const live=()=>{signal.throwIfAborted();this.assertLive();need(performance.now()-started<2000,'ORIGINAL_DISPATCH_TIMEOUT');};
-      live();need(Buffer.isBuffer(raw)&&raw.length>0&&raw.length<=32768);
-      const bytes=Buffer.from(raw),v:unknown=JSON.parse(bytes.toString('utf8'));
-      need(exact(v,['domain','step','operationSha256','sessionBinding','bindingSha256','intentSha256','nonce','producer','receiptBytes','receiptBytesSha256','receiptLimit'])&&bytes.equals(canonical(v)));
-      need(v.domain===DOMAIN&&v.step===(['CAPTURE','ADOPT','FINISH'] as const)[this.#phase]&&v.operationSha256===this.#e.operationSha256&&v.sessionBinding===this.#e.sessionBinding&&v.bindingSha256===this.#e.bindingSha256&&v.intentSha256===this.#e.intentSha256&&hex(v.nonce)&&!this.#nonces.has(v.nonce)&&v.receiptLimit===LIMIT);
-      const p=v.producer;
-      need(exact(p,['handle','pid','creation100ns','session','volumeSerial','fileId'])&&uint64(p.handle)&&uint32(p.pid)&&uint64(p.creation100ns)&&uint32(p.session,true)&&uint64(p.volumeSerial,true)&&typeof p.fileId==='string'&&/^[a-f0-9]{32}$/.test(p.fileId));
-      const identity=digest(canonical(p));
-      need(v.step==='CAPTURE'?(v.receiptBytes===0&&v.receiptBytesSha256===ZERO):identity===this.#producer&&typeof v.receiptBytes==='number'&&Number.isSafeInteger(v.receiptBytes)&&v.receiptBytes>=1&&v.receiptBytes<=LIMIT&&hex(v.receiptBytesSha256));
-      if(v.step==='FINISH')need(v.receiptBytes===this.#extent&&v.receiptBytesSha256===this.#bytesSha);
-      const request=Object.freeze({...v,producer:Object.freeze({...p})}) as ReceiptDispatchRequest;
-      const requestSha256=digest(bytes);this.#nonces.add(request.nonce);
-      const held=()=>{live();this.#native.assertOriginalHeld(request,'BEFORE');live();};
-      held();let terminalProofSha256:string|null=null;
-      if(request.step==='FINISH'){terminalProofSha256=await this.#terminal.confirm(request,signal,held);held();need(hex(terminalProofSha256),'ORIGINAL_DISPATCH_TERMINAL_DENIED');}
-      await this.#native.dispatch(request,requestSha256,terminalProofSha256,signal);live();
-      this.#native.assertOriginalHeld(request,'AFTER');live();
-      const issuedMs=Date.now(),payload=canonical({domain:DOMAIN,step:request.step,operationSha256:request.operationSha256,sessionBinding:request.sessionBinding,nonce:request.nonce,requestSha256,signerSpkiSha256:this.#e.signerSpkiSha256,receiptBytes:request.receiptBytes,receiptBytesSha256:request.receiptBytesSha256,receiptLimit:LIMIT,status:'ORIGINAL_CUSTODY_ACK',issuedMs,expiresMs:issuedMs+1500,terminalProofSha256,effectAuthorized:false,releaseAuthorized:false});
-      const signature=await this.#signer.signCustodyAck(Buffer.from(payload),signal);live();
-      need(Buffer.isBuffer(signature)&&signature.length===64&&verify(null,payload,this.#key,signature)&&Date.now()<issuedMs+1500,'ORIGINAL_DISPATCH_SIGNATURE_DENIED');
-      this.#native.assertOriginalHeld(request,'AFTER');live();
-      if(request.step==='CAPTURE')this.#producer=identity;
-      if(request.step==='ADOPT'){this.#extent=request.receiptBytes;this.#bytesSha=request.receiptBytesSha256;}
-      this.#phase=({CAPTURE:1,ADOPT:2,FINISH:3} as const)[request.step];
-      return canonical({payload:payload.toString('base64url'),signature:signature.toString('base64url')});
-    }catch(error){this.#unknown();throw Error('ORIGINAL_DISPATCH_UNKNOWN',{cause:error});}
-    finally{signal.removeEventListener('abort',lost);this.#busy=false;}
-  }
+
+/** AI01 owns the canonical parser, freshness and ACK signing. This adapter
+ * has no signing key, timer tolerance, retry, alternate transport or release
+ * API. The separately enrolled evidence issuer and native dispatcher are
+ * mandatory; their fixture implementations are not runtime provisioning. */
+export function bindPrimaryReceiptAuthorityBoundary(native:OriginalReceiptNativeDispatch,evidence:OriginalReceiptEvidenceIssuer,terminal:PrimaryReceiptTerminalGate):OriginalReceiptAuthorityBoundary{
+  let unknown=false,busy=false,completed=false,stepIndex=0;
+  let pending:Readonly<{requestSha256:string;proofSha256:string|null;step:ReceiptRequest['step']}>|undefined;
+  const owner=Object.freeze({assertPeerAndOwnerLive:native.assertPeerAndOwnerLive.bind(native),assertOriginalHeld:native.assertOriginalHeld.bind(native),dispatch:native.dispatch.bind(native),markDeliveryUnknown:native.markDeliveryUnknown.bind(native)});
+  const provider=Object.freeze({assertLive:evidence.assertLive.bind(evidence),evidence:evidence.evidence.bind(evidence)});
+  const confirm=terminal.confirm.bind(terminal);
+  const invalidate=()=>{if(!unknown){unknown=true;try{owner.markDeliveryUnknown();}catch{/* never release */}}};
+  const live=()=>{need(!unknown,'ORIGINAL_DISPATCH_UNKNOWN');owner.assertPeerAndOwnerLive();provider.assertLive();};
+  const held=(q:ReceiptRequest,signal:AbortSignal,stage:'BEFORE'|'AFTER')=>{signal.throwIfAborted();live();owner.assertOriginalHeld(q,stage);signal.throwIfAborted();live();};
+  live();
+  return Object.freeze({
+    assertLive:live,invalidate,
+    async evidence(raw:Buffer,challenge:string,signal:AbortSignal){
+      try{
+        need(!busy&&!pending&&!completed,'ORIGINAL_DISPATCH_REPLAY');busy=true;
+        const bytes=Buffer.from(raw),q=parseOriginalReceiptRequest(bytes);
+        need(q.step===(['CAPTURE','ADOPT','FINISH'] as const)[stepIndex]&&hex(challenge),'ORIGINAL_DISPATCH_SEQUENCE');
+        held(q,signal,'BEFORE');
+        const proofSha256=q.step==='FINISH'?await confirm(q,signal,()=>held(q,signal,'BEFORE')):null;
+        held(q,signal,'BEFORE');
+        need(q.step!=='FINISH'||hex(proofSha256),'ORIGINAL_DISPATCH_TERMINAL_DENIED');
+        const signed=await provider.evidence(Buffer.from(bytes),challenge,proofSha256,signal);held(q,signal,'BEFORE');
+        need(Buffer.isBuffer(signed)&&signed.length>=1&&signed.length<=32768,'ORIGINAL_DISPATCH_EVIDENCE_DENIED');
+        pending=Object.freeze({requestSha256:digest(bytes),proofSha256,step:q.step});
+        return Buffer.from(signed);
+      }catch(e){invalidate();throw e;}finally{busy=false;}
+    },
+    async dispatch(q:ReceiptRequest,requestSha256:string,proofSha256:string|null,signal:AbortSignal){
+      try{
+        need(!busy&&!completed&&!!pending&&pending.step===q.step&&pending.requestSha256===requestSha256&&digest(canonical(q))===requestSha256&&pending.proofSha256===proofSha256,'ORIGINAL_DISPATCH_EVIDENCE_MISMATCH');
+        busy=true;pending=undefined;held(q,signal,'BEFORE');
+        await owner.dispatch(q,requestSha256,proofSha256,signal);held(q,signal,'AFTER');
+        stepIndex++;completed=q.step==='FINISH';
+        return Object.freeze({requestSha256,status:'LOCAL_CUSTODY_STATUS_ONLY' as const});
+      }catch(e){invalidate();throw e;}finally{busy=false;}
+    },
+  });
 }

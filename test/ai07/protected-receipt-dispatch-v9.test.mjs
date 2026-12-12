@@ -6,7 +6,11 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {OriginalReceiptDispatchBoundary,bindPrimaryReceiptTerminal} from '../../src/security/original-receipt-dispatch-boundary.js';
+// Disposable evidence only; production signer and PostgreSQL trust are external.
+import {OriginalReceiptAckIssuer,ORIGINAL_RECEIPT_EVIDENCE} from '../../src/security/original-receipt-ack-issuer.js';
+import {createRecoveryRuntimeClock} from '../../src/security/recovery-runtime-clock.js';
+import {bindPrimaryReceiptAuthorityBoundary,bindPrimaryReceiptTerminal} from '../../src/security/original-receipt-dispatch-boundary.js';
+
 import {VerifiedOriginalReceiptHostSession,originalReceiptV1Bytes} from '../../src/agent/original-receipt-host-session.js';
 
 // Real Ed25519 verification and a single OS file descriptor. Native Windows
@@ -39,10 +43,17 @@ function fixture(t,opts={}){
     async settlePrimary(o,t,bytes,confirmation){events.push('SETTLE');assert.equal(phase,'prepared');assert.equal(t,terminal);assert.deepEqual(bytes,raw);assert.deepEqual(confirmation,confirm);if(opts.lostSettlement)throw Error('ambiguous primary response');phase='confirmed';if(opts.dieDuringSettlement)peer=false;return {status:opts.badPrimary?'PRIMARY_STAGED':'PRIMARY_CONFIRMED',outcome:'APPLIED',terminalSha256:terminal,commit:{jobId:b.id,requestId:p.requestId,epoch:p.epoch,sha256:b.sha256,commitId:opts.badCommit?'wrong':p.requestId},effectAuthorized:false,releaseAuthorized:false};},
     async verifyTerminalForNativeOwner(input,confirmation){events.push('READBACK');assert.equal(phase,'confirmed');assert.equal(input.signedTerminalSha256,sha(proof));assert.equal(input.receiptBytesSha256,digest);assert.equal(input.requestId,p.requestId);assert.deepEqual(confirmation,confirm);return {status:'NATIVE_TERMINAL_CORRESPONDENCE_MATCHED_ONLY',terminalSha256:opts.badReadback?h('e'):terminal,effectAuthorized:false,releaseAuthorized:false};}};
   const gate=bindPrimaryReceiptTerminal(provider,async()=>opts.badBytes?{...evidence,receiptBytes:Buffer.from('wrong')}:evidence);
-  const signer={assertLive(){},async signCustodyAck(payload){events.push('SIGN_'+JSON.parse(payload).step);return sign(null,payload,opts.badSigner?generateKeyPairSync('ed25519').privateKey:keys.privateKey);}};
-  const dispatch=new OriginalReceiptDispatchBoundary(e,native,signer,gate);
+  const clock=createRecoveryRuntimeClock(),providerKeys=generateKeyPairSync('ed25519');
+  const enrolled={...e,providerPublicKeyPem:providerKeys.publicKey.export({type:'spki',format:'pem'}).toString(),providerSpkiSha256:sha(providerKeys.publicKey.export({type:'spki',format:'der'})),producerPid:identity.pid,producerCreation100ns:String(identity.creation100ns),producerSession:identity.session};
+  const authority=bindPrimaryReceiptAuthorityBoundary(native,{assertLive(){},async evidence(request,challenge,terminalProofSha256){
+    const q=JSON.parse(request),issuedMs=clock.now();
+    const payload=canon({domain:ORIGINAL_RECEIPT_EVIDENCE,step:q.step,operationSha256:q.operationSha256,sessionBinding:q.sessionBinding,requestSha256:sha(request),challenge,producerSha256:sha(canon(q.producer)),receiptBytes:q.receiptBytes,receiptBytesSha256:q.receiptBytesSha256,issuedMs,expiresMs:issuedMs+1500,terminalProofSha256:opts.wrongTerminal&&q.step==='FINISH'?h('f'):terminalProofSha256,effectAuthorized:false,releaseAuthorized:false,status:'ORIGINAL_CUSTODY_EVIDENCE'});
+    return canon({payload:payload.toString('base64url'),signature:sign(null,payload,opts.badSigner?generateKeyPairSync('ed25519').privateKey:providerKeys.privateKey).toString('base64url')});
+  }},gate);
+  const issuer=new OriginalReceiptAckIssuer(enrolled,keys.privateKey,authority,clock);
+  const dispatch={assertLive:()=>authority.assertLive(),invalidate:()=>authority.invalidate(),async exchange(q,s){const reply=await issuer.issue(q,s);events.push('SIGN_'+JSON.parse(q).step);return reply;}};
   const transport={assertLive:()=>dispatch.assertLive(),invalidate:()=>dispatch.invalidate(),async exchange(q,s){const reply=await dispatch.exchange(q,s);lastAck=reply;if(opts.lostAck===JSON.parse(q).step)throw Error('fixture lost delivery');if(opts.timeoutAck===JSON.parse(q).step)await new Promise((_,reject)=>{if(s.aborted)reject(Error('already aborted'));else s.addEventListener('abort',()=>reject(Error('fixture timeout')),{once:true});});if(opts.tamperAck===JSON.parse(q).step){const env=JSON.parse(reply);const body=JSON.parse(Buffer.from(env.payload,'base64url'));body.terminalProofSha256=h('f');return canon({...env,payload:canon(body).toString('base64url')});}return reply;}};
-  const session=new VerifiedOriginalReceiptHostSession(e,transport);
+  const session=new VerifiedOriginalReceiptHostSession(e,transport,clock);
   return {b,p,r,raw,digest,identity,session,dispatch,events,descriptorLive,proof,keys,e,get unknown(){return unknown;},get lastAck(){return lastAck;},killPeer(){peer=false;},write(){assert.equal(writeSync(fd,raw,0,raw.length,0),raw.length);},closeExplicit(){closeSync(fd);closed=true;},async capture(){await session.capture(b,p,identity);},async adopt(){await session.adopt(b,p,identity,r,raw.length,digest);},async finish(){await session.finish(b,p,identity,digest);},async prepare(){await this.capture();this.write();await this.adopt();}};
 }
 const fail=async f=>assert.rejects(f,/ORIGINAL_ACK_UNKNOWN/);
@@ -74,7 +85,9 @@ test('actual child process exit makes peer unavailable and prevents ADOPT',async
 });
 test('different original writer rejected without a second dispatch',async t=>{const f=fixture(t);await f.capture();f.write();await fail(f.session.adopt(f.b,f.p,Object.freeze({...f.identity,handle:f.identity.handle+1n}),f.r,f.raw.length,f.digest));assert.ok(!f.events.includes('ADOPT'));f.descriptorLive();});
 test('wrong signer cannot convert local capture status into ACK',async t=>{const f=fixture(t,{badSigner:true});await fail(f.capture());assert.equal(f.unknown,1);f.descriptorLive();});
-test('malformed frame is sticky, even before native dispatch',async t=>{const f=fixture(t);await assert.rejects(f.dispatch.exchange(Buffer.from('{"a":1,"a":2}'),new AbortController().signal),/ORIGINAL_DISPATCH_UNKNOWN/);assert.deepEqual(f.events,['UNKNOWN']);await fail(f.capture());f.descriptorLive();});
+test('malformed frame is sticky, even before native dispatch',async t=>{const f=fixture(t);await assert.rejects(f.dispatch.exchange(Buffer.from('{"a":1,"a":2}'),new AbortController().signal),/NX09_ACK_UNKNOWN/);assert.deepEqual(f.events,['UNKNOWN']);await fail(f.capture());f.descriptorLive();});
 
 test('actual ACK deadline expires without retry or closing original descriptor',async t=>{const f=fixture(t,{timeoutAck:'FINISH'});await f.prepare();const started=performance.now();await fail(f.finish());assert.ok(performance.now()-started>=1900);assert.equal(f.unknown,1);f.descriptorLive();const before=f.events.slice();await fail(f.finish());assert.deepEqual(f.events,before);});
 test('actual writer factory denies unsupported POSIX before transport or native operations',{skip:process.platform==='win32'},async()=>{const {createProtectedOriginalReceiptWriter}=await import('../../src/agent/protected-original-receipt-factory.js');let calls=0;const trap=new Proxy({},{get(){calls++;throw Error('unexpected adapter access');}});assert.throws(()=>createProtectedOriginalReceiptWriter(trap,trap,trap),/TRANSFER_ORIGINAL_WRITER_REQUIRED/);assert.equal(calls,0);});
+
+test('independent signed FINISH proof differing from confirmed primary digest never dispatches',async t=>{const f=fixture(t,{wrongTerminal:true});await f.prepare();await fail(f.finish());assert.ok(!f.events.includes('FINISH'));assert.equal(f.events.filter(x=>x==='SETTLE').length,1);f.descriptorLive();const before=f.events.slice();await fail(f.finish());assert.deepEqual(f.events,before);});

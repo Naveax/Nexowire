@@ -8,7 +8,7 @@ import {verifyWindowsPrivateAcl,verifyWindowsStackOuterAncestorAcl,protectedWind
 import {inspectProtectedSecretFile,readProtectedSecretFile} from '../security/protected-secret-files.js';
 import {assertNoPrivilegedNodeStartupFlags,assertWindowsPrivilegedRuntimeTrusted} from '../security/windows-privileged-runtime-trust.js';
 import type {LargeTransferBinding} from '../mcp/durable-large-transfer.js';
-import {OriginalReceiptWriter} from './original-receipt-writer.js';
+import {OriginalReceiptWriter,assertProtectedOriginalReceiptWriter} from './original-receipt-writer.js';
 import {ProtectedTransferReceiptStore} from './protected-transfer-receipt-store.js';
 
 const run=promisify(execFile),uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -69,6 +69,7 @@ export async function createWindowsProtectedTransferPublisher(config:Readonly<Wi
   const c=Object.freeze({...config});
   const writer=c.originalReceiptWriter;
   if(!(writer instanceof OriginalReceiptWriter))return deny('WINDOWS_TRANSFER_ORIGINAL_WRITER_REQUIRED');
+  assertProtectedOriginalReceiptWriter(writer);
   OriginalReceiptWriter.prototype.assertReady.call(writer);
   assertNoPrivilegedNodeStartupFlags(process.execArgv);
   assertWindowsPrivilegedRuntimeTrusted({executable:process.execPath,cliEntrypoint:process.argv[1]??'',env:process.env});

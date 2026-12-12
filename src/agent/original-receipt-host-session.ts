@@ -1,5 +1,6 @@
 import {createHash,createPublicKey,randomBytes,verify} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
+import {evidenceClock,type RuntimeClock} from '../security/recovery-runtime-clock.js';
 import {assertTransferReceiptExtentV1,assertTransferReceiptBytesV1,TRANSFER_RECEIPT_CAP_V1} from './transfer-receipt-cap.js';
 import type {LargeTransferBinding,LargeTransferIntent,LargeTransferFinalReceipt} from '../mcp/durable-large-transfer.js';
 import type {OriginalReceiptHostSession,OriginalWriterIdentity} from './original-receipt-writer.js';
@@ -92,10 +93,14 @@ export class VerifiedOriginalReceiptHostSession implements OriginalReceiptHostSe
   readonly #e:Readonly<OriginalReceiptSessionEnrollment>;
   readonly #key:ReturnType<typeof createPublicKey>;
   readonly #transport:OriginalReceiptAuthenticatedExchange;
-  constructor(e:OriginalReceiptSessionEnrollment,transport:OriginalReceiptAuthenticatedExchange){
+  readonly #clock:ReturnType<typeof evidenceClock>;
+  constructor(e:OriginalReceiptSessionEnrollment,transport:OriginalReceiptAuthenticatedExchange,clock?:RuntimeClock){
     if(!e||![e.operationSha256,e.sessionBinding,e.bindingSha256,e.intentSha256,e.signerSpkiSha256].every(hex)||
        !transport||!['assertLive','exchange','invalidate'].every(k=>typeof (transport as unknown as Record<string,unknown>)[k]==='function'))deny('ORIGINAL_ACK_ENROLLMENT');
     this.#e=Object.freeze({...e});
+    /* Compatibility for old standalone V8 test callers only. Protected V9
+     * composition must inject the existing independently enrolled clock. */
+    this.#clock=evidenceClock(clock);
     this.#key=createPublicKey(e.signerPublicKeyPem);
     if(this.#key.asymmetricKeyType!=='ed25519'||sha(this.#key.export({type:'spki',format:'der'}))!==e.signerSpkiSha256)deny('ORIGINAL_ACK_PIN');
     this.#transport=Object.freeze({assertLive:transport.assertLive.bind(transport),exchange:transport.exchange.bind(transport),invalidate:transport.invalidate.bind(transport)});
@@ -124,7 +129,7 @@ export class VerifiedOriginalReceiptHostSession implements OriginalReceiptHostSe
         sessionBinding:this.#e.sessionBinding,bindingSha256:this.#e.bindingSha256,intentSha256:this.#e.intentSha256,
         nonce:randomBytes(32).toString('hex'),producer:identity,receiptBytes:extent,receiptBytesSha256:bytesSha,
         receiptLimit:ORIGINAL_RECEIPT_LIMIT};
-      const raw=canonical(request),started=performance.now(),wall=Date.now();
+      const raw=canonical(request),started=performance.now(),startClock=this.#clock.sample(),wall=startClock.wallMs;
       const reply=await Promise.race([this.#transport.exchange(Buffer.from(raw),ac.signal),new Promise<never>((_,reject)=>{
         timer=setTimeout(()=>{ac.abort();reject(Error('ORIGINAL_ACK_TIMEOUT'));},2000);
       })]);
@@ -133,7 +138,7 @@ export class VerifiedOriginalReceiptHostSession implements OriginalReceiptHostSe
       if(signature.length!==64||!verify(null,payload,this.#key,signature))return this.#unknown('SIGNATURE_DENIED');
       const ack=parse(payload);exact(ack,['domain','step','operationSha256','sessionBinding','nonce','requestSha256','signerSpkiSha256',
         'receiptBytes','receiptBytesSha256','receiptLimit','status','issuedMs','expiresMs','terminalProofSha256','effectAuthorized','releaseAuthorized']);
-      const now=Date.now(),issued=ack.issuedMs,expires=ack.expiresMs;
+      const fresh=this.#clock.checked(startClock),now=fresh.now,issued=ack.issuedMs,expires=ack.expiresMs;
       if(ack.domain!==request.domain||ack.step!==step||ack.operationSha256!==request.operationSha256||
          ack.sessionBinding!==request.sessionBinding||ack.nonce!==request.nonce||ack.requestSha256!==sha(raw)||
          ack.signerSpkiSha256!==this.#e.signerSpkiSha256||ack.receiptBytes!==extent||ack.receiptBytesSha256!==bytesSha||
@@ -141,10 +146,10 @@ export class VerifiedOriginalReceiptHostSession implements OriginalReceiptHostSe
          ack.effectAuthorized!==false||ack.releaseAuthorized!==false||
          (step==='FINISH'?!hex(ack.terminalProofSha256):ack.terminalProofSha256!==null))return this.#unknown('ACK_BINDING_DENIED');
       if(typeof issued!=='number'||typeof expires!=='number'||!Number.isSafeInteger(issued)||!Number.isSafeInteger(expires)||
-         issued<wall||issued>now||expires<=now||expires-issued>2000||now<wall||performance.now()-started>=2000||
+         issued<wall||issued>now||expires<=fresh.expiryNow||expires-issued>2000||now<wall||performance.now()-started>=2000||
          ac.signal.aborted||this.#isUnknown())return this.#unknown('ACK_FRESHNESS_OR_SESSION_DENIED');
       this.#transport.assertLive();
-      if(Date.now()>=expires||performance.now()-started>=2000)return this.#unknown('ACK_EXPIRED_AFTER_LIVE_CHECK');
+      if(this.#clock.checked(startClock).expiryNow>=expires||performance.now()-started>=2000)return this.#unknown('ACK_EXPIRED_AFTER_LIVE_CHECK');
       if(step==='CAPTURE')this.#producerSha=identitySha;
       if(step==='ADOPT'){this.#extent=extent;this.#bytesSha=bytesSha;}
       this.#phase=({CAPTURE:1,ADOPT:2,FINISH:3} as const)[step];
