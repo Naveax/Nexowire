@@ -6,7 +6,8 @@ def api(name,ret,args):
     f=getattr(k,name);f.restype=ret;f.argtypes=args;return f
 H=w.HANDLE; D=w.DWORD; B=w.BOOL
 dup=api('DuplicateHandle',B,[H,H,H,c.POINTER(H),D,B,D])
-compare=api('CompareObjectHandles',B,[H,H])
+compare=c.WinDLL('kernelbase',use_last_error=True).CompareObjectHandles
+compare.restype=B;compare.argtypes=[H,H]
 current=api('GetCurrentProcess',H,[])
 close=api('CloseHandle',B,[H])
 jobcreate=api('CreateJobObjectW',H,[c.c_void_p,w.LPCWSTR])
