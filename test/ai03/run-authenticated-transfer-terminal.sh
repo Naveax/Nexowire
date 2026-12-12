@@ -21,7 +21,7 @@ done
 "${primary[@]}" -c 'CREATE ROLE nx_lifecycle_sql_owner NOLOGIN; CREATE ROLE nx_lifecycle_consume NOLOGIN; CREATE ROLE nx_lifecycle_reconcile NOLOGIN; CREATE ROLE nx_fixture_consume LOGIN; CREATE ROLE nx_fixture_reconcile LOGIN; GRANT nx_lifecycle_consume TO nx_fixture_consume; GRANT nx_lifecycle_reconcile TO nx_fixture_reconcile;' >/dev/null
 "${primary[@]}" -f sql/helper-selection-lifecycle-review.sql >/dev/null
 for f in agent-monotonic-witness agent-witness-delegation agent-witness-lifecycle agent-witness-scheduled-v6 agent-witness-terminal; do "${external[@]}" -f "sql/$f.sql" >/dev/null; done
-NX03_DISPOSABLE_ROOT="$root" "${primary[@]}" -c 'CREATE ROLE nx_lifecycle_ack_observer NOLOGIN; CREATE ROLE nx_fixture_ack LOGIN; GRANT nx_lifecycle_ack_observer TO nx_fixture_ack;' >/dev/null
+"${primary[@]}" -c 'CREATE ROLE nx_lifecycle_ack_observer NOLOGIN; CREATE ROLE nx_fixture_ack LOGIN; GRANT nx_lifecycle_ack_observer TO nx_fixture_ack;' >/dev/null
 "${primary[@]}" -f sql/recovery-ack-issuance-lock-review.sql >/dev/null
 "${primary[@]}" -c 'GRANT USAGE ON SCHEMA helper_selection TO nx_lifecycle_ack_observer; GRANT EXECUTE ON FUNCTION helper_selection.lock_exact_consume_for_ack(jsonb,uuid,bigint,text) TO nx_lifecycle_ack_observer;' >/dev/null
-node --import tsx --test test/ai03/authenticated-transfer-terminal.integration.mjs
+NX03_DISPOSABLE_ROOT="$root" node --import tsx --test test/ai03/authenticated-transfer-terminal.integration.mjs
