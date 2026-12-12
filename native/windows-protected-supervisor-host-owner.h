@@ -42,6 +42,15 @@ typedef struct NX_HOST_AUTHORITY_V1 {
       const BYTE signed_terminal_sha[32]);
 } NX_HOST_AUTHORITY_V1;
 
+/* Snapshot the independently enrolled critical paths before the prestart
+ * provider callback. The signed file contents and actual mapped sections
+ * are separate checks; this structure never attests a loaded image. */
+typedef struct NX_HOST_PATH_CUSTODY {
+  BOOL bound;
+  DWORD indices[7];
+  wchar_t roles[7][PATH_CAP],manifest[PATH_CAP],signature[PATH_CAP];
+} NX_HOST_PATH_CUSTODY;
+
 typedef struct NX_HOST_OWNER {
   DWORD magic;
   NX_HOST_PHASE phase;
@@ -52,6 +61,7 @@ typedef struct NX_HOST_OWNER {
   NX_CLOCK_LOAD_CUSTODY clock;
   NX_HELD_FILE manifest,signature;
   NX_SCM_RUNTIME_OWNER runtime;
+  NX_HOST_PATH_CUSTODY paths;
   NX_WORKER_LAUNCH worker;
   HANDLE original_node_process,original_node_job;
   NX_TRANSFER_TARGET_STAGE_READBACK stage;
@@ -76,6 +86,70 @@ static BOOL nx_host_bind_original_operation(NX_HOST_OWNER *o,const BYTE digest[3
   if(!nx_host_operation_matches(o,digest))return FALSE;
   if(!nx_ordinary_nonzero(o->operation_sha))memcpy(o->operation_sha,digest,32);
   return TRUE;
+}
+/* Verify each retained ancestor's actual normalized path using the
+ * existing HANDLE, not a second path open or a directory listing.
+ * A correct on-disk chain is not a mapped DLL/PE section attestation. */
+static BOOL nx_host_ancestor_path_live(HANDLE h,const wchar_t *expected,ULONGLONG volume){
+  FILE_ATTRIBUTE_TAG_INFO tag={0};FILE_ID_INFO id={0};
+  wchar_t actual[PATH_CAP+4];
+  return nx_noninheritable(h)&&
+    GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag))&&
+    (tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)&&
+    !(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)&&
+    GetFileInformationByHandleEx(h,FileIdInfo,&id,sizeof(id))&&
+    id.VolumeSerialNumber==volume&&
+    nx_scm_held_path(h,actual,(DWORD)(sizeof(actual)/sizeof(actual[0])))&&
+    !_wcsicmp(actual+4,expected);
+}
+static BOOL nx_host_path_chain_live(const NX_HELD_FILE *f,const wchar_t *expected){
+  wchar_t prefix[PATH_CAP],actual[PATH_CAP+4];
+  if(!f||!expected||!nx_canonical_path(expected)||wcslen(expected)>=PATH_CAP||
+     !f->ancestor_count||f->ancestor_count>NX_MAX_ANCESTORS||
+     !nx_noninheritable(f->file)||!nx_no_reparse(f->file)||
+     !nx_clock_same_id(f->file,&f->id)||
+     !nx_scm_held_path(f->file,actual,(DWORD)(sizeof(actual)/sizeof(actual[0])))||
+     _wcsicmp(actual+4,expected)||wcscpy_s(prefix,PATH_CAP,expected))return FALSE;
+  DWORD n=0;wchar_t saved=prefix[3];prefix[3]=0;
+  if(!nx_host_ancestor_path_live(f->ancestors[n++],prefix,f->id.VolumeSerialNumber))return FALSE;
+  prefix[3]=saved;
+  for(wchar_t *c=prefix+3;*c;c++)if(*c==L'\\'){
+    *c=0;
+    if(n>=f->ancestor_count||
+       !nx_host_ancestor_path_live(f->ancestors[n++],prefix,f->id.VolumeSerialNumber))return FALSE;
+    *c=L'\\';
+  }
+  return n==f->ancestor_count&&
+    nx_scm_held_path(f->file,actual,(DWORD)(sizeof(actual)/sizeof(actual[0])))&&
+    !_wcsicmp(actual+4,expected);
+}
+static BOOL nx_host_runtime_paths_live(NX_HOST_OWNER *o,BOOL worker_held){
+  if(!o||!o->paths.bound||o->runtime.inventory!=&o->inventory||
+     !o->inventory.held||!o->inventory.files)return FALSE;
+  for(DWORD n=0;n<7;n++){
+    DWORD index=o->paths.indices[n];
+    if(index>=o->inventory.count||
+       !nx_host_path_chain_live(&o->inventory.files[index],o->paths.roles[n]))return FALSE;
+  }
+  return nx_host_path_chain_live(&o->manifest,o->paths.manifest)&&
+    nx_host_path_chain_live(&o->signature,o->paths.signature)&&
+    nx_host_path_chain_live(&o->clock.module,o->paths.roles[4])&&
+    (!worker_held||(!_wcsicmp(o->worker.path,o->paths.roles[3])&&
+      nx_host_path_chain_live(&o->worker.image,o->paths.roles[3])));
+}
+static BOOL nx_host_bind_runtime_paths(NX_HOST_OWNER *o,const NX_HOST_PRESTART_ENROLLMENT *e){
+  if(!o||!e||!e->pins||o->paths.bound||
+     !e->manifest_path||!e->signature_path||
+     wcscpy_s(o->paths.manifest,PATH_CAP,e->manifest_path)||
+     wcscpy_s(o->paths.signature,PATH_CAP,e->signature_path))return FALSE;
+  for(DWORD n=0;n<7;n++){
+    DWORD j=e->indices[n];
+    if(j>=e->count||j>=o->inventory.count||!e->pins[j].path||
+       wcscpy_s(o->paths.roles[n],PATH_CAP,e->pins[j].path))return FALSE;
+    o->paths.indices[n]=j;
+  }
+  o->paths.bound=TRUE;
+  return nx_host_runtime_paths_live(o,FALSE);
 }
 static NX_HOST_OWNER *nx_host_owner_create(void){
   NX_HOST_OWNER *o=(NX_HOST_OWNER*)HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(NX_HOST_OWNER));
@@ -145,12 +219,13 @@ static BOOL nx_host_owner_prestart(NX_HOST_OWNER *o,
        &o->manifest,&o->signature,e->pins,e->indices,e->publishers))
     goto denied;
   NX_SCM_RUNTIME_MEASUREMENT measured={0};
-  if(!nx_scm_runtime_owner_measure(&o->runtime,&measured)||
+  if(!nx_host_bind_runtime_paths(o,e)||
+     !nx_scm_runtime_owner_measure(&o->runtime,&measured)||
      !authority->prestart(authority_opaque,&measured,e->manifest_sha,e->signature_sha)||
-     !nx_scm_runtime_owner_live(&o->runtime)||
+     !nx_scm_runtime_owner_live(&o->runtime)||!nx_host_runtime_paths_live(o,FALSE)||
      !nx_worker_attach_scm_owner(&o->worker,&o->runtime)||
      !nx_worker_hold_signed_image(&o->worker,e->worker_path,&e->worker)||
-     !nx_worker_image_live(&o->worker))goto denied;
+     !nx_worker_image_live(&o->worker)||!nx_host_runtime_paths_live(o,TRUE))goto denied;
   o->phase=NX_HOST_ADMITTED;return TRUE;
 denied:
   /* A launch helper may have attempted a guarded cleanup internally.
@@ -165,11 +240,11 @@ static BOOL nx_host_dispatch_ordinary(NX_HOST_OWNER *o,NX_SUPERVISOR_WRITER role
   if(!nx_host_address_live(o)||o->phase!=NX_HOST_ADMITTED||!o->authority||
      !o->authority->dispatch||!binding||!enrolled||
      !nx_host_operation_matches(o,operation_sha)||!nx_scm_runtime_owner_live(&o->runtime)||
-     !nx_worker_image_live(&o->worker))return FALSE;
+     !nx_worker_image_live(&o->worker)||!nx_host_runtime_paths_live(o,TRUE))return FALSE;
   BYTE original[32];memcpy(original,operation_sha,32);
   if(!o->authority->dispatch(o->authority_opaque,binding,enrolled))return FALSE;
-  if(o->phase!=NX_HOST_ADMITTED||!nx_host_bind_original_operation(o,original))
-    return nx_host_defer(o);
+  if(o->phase!=NX_HOST_ADMITTED||!nx_host_bind_original_operation(o,original)||
+     !nx_host_runtime_paths_live(o,TRUE))return nx_host_defer(o);
   o->worker_touched=TRUE;
   if(!nx_worker_start_ordinary(&o->worker,role,descriptor,enrolled,binding))
     return nx_host_defer(o);
@@ -183,10 +258,11 @@ static BOOL nx_host_relay(NX_HOST_OWNER *o,HANDLE from_python,HANDLE to_python,
     HANDLE authenticated_python){
   if(!nx_host_address_live(o)||o->phase!=NX_HOST_LAUNCHED||
      !nx_scm_runtime_owner_live(&o->runtime)||!nx_worker_process_live(&o->worker)||
-     !o->authority||!o->authority->peer||
+     !nx_host_runtime_paths_live(o,TRUE)||!o->authority||!o->authority->peer||
      !o->authority->peer(o->authority_opaque,authenticated_python,o->runtime.manifest_sha))
     return FALSE;
   /* FALSE may mean retirement quarantine. Do not lose the original owner. */
+  if(!nx_host_runtime_paths_live(o,TRUE))return nx_host_defer(o);
   BOOL result=nx_worker_serve_relay(&o->worker,from_python,to_python,authenticated_python);
   if(!result||o->worker.observer_cleanup_pending||o->worker.retirement_quarantined)
     return nx_host_defer(o);
@@ -206,12 +282,13 @@ static BOOL nx_host_transfer_stage_adopt(NX_HOST_OWNER *o,HANDLE *process,HANDLE
      !*process||!*job||!readback||!file_id||!parent||
      !nx_host_operation_matches(o,operation_sha)||!o->authority||!o->authority->receiver||
      o->stage_touched||o->original_node_process||o->original_node_job||
-     !nx_scm_runtime_owner_live(&o->runtime))return FALSE;
+     !nx_scm_runtime_owner_live(&o->runtime)||!nx_host_runtime_paths_live(o,TRUE))return FALSE;
   BYTE original[32];memcpy(original,operation_sha,32);
   if(!o->authority->receiver(o->authority_opaque,original,file_id,NULL))return FALSE;
   if((o->phase!=NX_HOST_ADMITTED&&o->phase!=NX_HOST_LAUNCHED)||
      o->stage_touched||o->original_node_process||o->original_node_job||
-     !nx_host_bind_original_operation(o,original))return nx_host_defer(o);
+     !nx_host_bind_original_operation(o,original)||
+     !nx_host_runtime_paths_live(o,TRUE))return nx_host_defer(o);
   o->original_node_process=*process;o->original_node_job=*job;
   *process=NULL;*job=NULL;o->transfer_original_owned=TRUE;o->stage_touched=TRUE;
   if(!nx_transfer_target_stage_readback_open(&o->stage,&o->runtime,

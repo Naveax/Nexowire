@@ -14,6 +14,40 @@ static BOOL test_terminal(void *ctx,const BYTE operation[32],const BYTE signed_s
   const BYTE *expected=(const BYTE*)ctx;
   return operation[0]==0xa5&&signed_sha[0]==expected[0];
 }
+/* Actual disposable NTFS HANDLE chain; no production image, signer, or
+ * provider is supplied and no process is launched. */
+static BOOL test_retained_path_chain(void){
+  wchar_t tmp[PATH_CAP]={0},created[PATH_CAP]={0},actual[PATH_CAP+4]={0},wrong[PATH_CAP]={0};
+  NX_HELD_FILE held={0};
+  HANDLE f=INVALID_HANDLE_VALUE;
+  const BYTE bytes[]={0x4e,0x58,0x30,0x34};
+  BYTE digest[32]={0};DWORD written=0;BOOL ok=FALSE;
+  DWORD n=GetTempPathW(PATH_CAP,tmp);
+  if(!n||n>=PATH_CAP||!GetTempFileNameW(tmp,L"n4p",0,created))goto done;
+  f=CreateFileW(created,GENERIC_READ|GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+  if(f==INVALID_HANDLE_VALUE||!WriteFile(f,bytes,sizeof(bytes),&written,NULL)||
+     written!=sizeof(bytes)||
+     !nx_scm_held_path(f,actual,(DWORD)(sizeof(actual)/sizeof(actual[0])))||
+     !nx_installer_sha256(bytes,(DWORD)sizeof(bytes),digest))goto done;
+  CloseHandle(f);f=INVALID_HANDLE_VALUE;
+  if(!nx_v6_hold_file(actual+4,digest,&held)||held.ancestor_count<2||
+     wcscpy_s(wrong,PATH_CAP,actual+4)||wcscat_s(wrong,PATH_CAP,L".wrong"))goto done;
+  if(!check(nx_host_path_chain_live(&held,actual+4),"actual_held_file_and_ancestor_chain_match"))goto done;
+  if(!check(!nx_host_path_chain_live(&held,wrong),"expected_file_path_mismatch_denied"))goto done;
+  NX_HELD_FILE altered=held;
+  altered.ancestor_count--;
+  if(!check(!nx_host_path_chain_live(&altered,actual+4),"truncated_ancestor_chain_denied"))goto done;
+  altered=held;
+  HANDLE first=altered.ancestors[0];
+  altered.ancestors[0]=altered.ancestors[1];altered.ancestors[1]=first;
+  if(!check(!nx_host_path_chain_live(&altered,actual+4),"reordered_actual_ancestor_handles_denied"))goto done;
+  ok=TRUE;
+done:
+  if(f!=INVALID_HANDLE_VALUE)CloseHandle(f);
+  nx_v6_close_file(&held);
+  if(created[0]&&!DeleteFileW(created))ok=FALSE;
+  return ok;
+}
 int wmain(void){
   NX_HOST_OWNER *owner=nx_host_owner_create();
   BYTE op[32]={0},terminal[32]={0},sha[32]={0};
@@ -123,6 +157,7 @@ int wmain(void){
       !memcmp(owner->operation_sha,first,32),"different_operation_cannot_replace_terminal_identity"))return 31;
   if(!check(nx_host_owner_cancel_unarmed(&owner)&&owner==NULL,
       "unarmed_binding_fixture_released"))return 32;
+  if(!test_retained_path_chain())return 33;
   printf("NX_HOST_TOTAL %d\n",checks);
-  return checks==24?0:18;
+  return checks==28?0:18;
 }
