@@ -244,6 +244,14 @@ BOOL nx_os_enrollment_signature(const NX_OS_IMAGE_ENROLLMENT *e,const NX_OS_IMAG
      BCryptVerifySignature(k,NULL,hash,32,(PUCHAR)e->signature,NX_OS_SIGNATURE_BYTES,0)>=0)ok=TRUE;
   if(k)BCryptDestroyKey(k);if(a)BCryptCloseAlgorithmProvider(a,0);return ok;
 }
+static BOOL nx_os_same_object(HANDLE a,HANDLE b){
+  typedef BOOL (WINAPI *NX_COMPARE)(HANDLE,HANDLE);
+  HMODULE kernel=GetModuleHandleW(L"kernelbase.dll");
+  FARPROC address=kernel?GetProcAddress(kernel,"CompareObjectHandles"):NULL;
+  NX_COMPARE compare=NULL;
+  if(!address||sizeof(address)!=sizeof(compare))return FALSE;
+  memcpy(&compare,&address,sizeof(compare));return compare(a,b);
+}
 NX_OS_RESULT nx_os_mapped_image_verify(HMODULE module,const NX_MAPPED_IMAGE_PIN *pin,
     const NX_OS_IMAGE_ENROLLMENT *enrollment,const NX_OS_IMAGE_TRUST *trust){
   if(!module||!pin||!enrollment||!trust)return NX_OS_INPUT_DENIED;
@@ -257,7 +265,7 @@ NX_OS_RESULT nx_os_mapped_image_verify(HMODULE module,const NX_MAPPED_IMAGE_PIN 
   if(memcmp(&current,&e.record,sizeof(current))){result=NX_OS_SIGNATURE_DENIED;goto done;}
   if(nx_mapped_image_verify_internal(module,&p,2)!=NX_MAPPED_MATCH){result=NX_OS_MAPPED_DENIED;goto done;}
   result=nx_os_collect(&p,t.generation,&after,&recheck);
-  if(result==NX_OS_MATCH&&(!CompareObjectHandles(p.original_file,guard)||memcmp(&after,&e.record,sizeof(after))))result=NX_OS_FILE_DENIED;
+  if(result==NX_OS_MATCH&&(!nx_os_same_object(p.original_file,guard)||memcmp(&after,&e.record,sizeof(after))))result=NX_OS_FILE_DENIED;
 done:
   nx_os_release(&recheck);nx_os_release(&held);if(guard)CloseHandle(guard);return result;
 }

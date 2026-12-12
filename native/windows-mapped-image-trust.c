@@ -264,4 +264,6 @@ done:
 NX_MAPPED_RESULT nx_mapped_image_verify(HMODULE module,const NX_MAPPED_IMAGE_PIN *pin){
   return nx_mapped_image_verify_internal(module,pin,1);
 }
+#ifdef NX_OS_ENROLLMENT_LAB
 #include "windows-os-image-enrollment.inc"
+#endif
