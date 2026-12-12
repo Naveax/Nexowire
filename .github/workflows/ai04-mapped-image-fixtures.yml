@@ -1,0 +1,113 @@
+name: AI04 isolated mapped image and R6 R8 fixtures
+on:
+  push:
+    branches: ['agent/nx-04-mapped-image-trust-20261212']
+    paths: ['.github/workflows/ai04-mapped-image-fixtures.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ai04-mapped-image-fixtures-f2b80698
+  cancel-in-progress: false
+jobs:
+  exact:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f2b8069803caa3f92d921c665bcbd3b82ccfb52c
+          persist-credentials: false
+      - name: Exact source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse HEAD).Trim() -cne 'f2b8069803caa3f92d921c665bcbd3b82ccfb52c' -or (git rev-parse 'HEAD^{tree}').Trim() -cne '62656c8df738a00ab3e108fc7138a1c85565c43c'){throw 'SOURCE_MISMATCH'}
+          $pins=@{
+            'native/windows-mapped-image-trust.c'='3971926094c39fc89ca4e5fae99d2fd8fbc40843'
+            'native/windows-mapped-image-trust.h'='d041def8ca5dd23c108421d19e426be7d93863ee'
+            'test/ai04/mapped-image-fixture-dll.c'='d8e14685d54ae19b810ea5cd7b0d3cf5328d3773'
+            'test/ai04/mapped-image-trust-native.c'='091cae8be0704320a39206ff0a208145ac8faafa'
+            'test/ai02/r6-runtime-mode-barrier.test.cjs'='7c5681ecc8eb884fd0c396dabfbf991dfba401ff'
+            'test/ai02/r8-clock-composition.test.cjs'='52359920b559b3ec4dcf11a39b82d5d155611940'
+            'native/recovery-precise-clock/clock.c'='2d0bdef56fa3a798616de016eb6c81f426a86378'
+            'src/security/recovery-runtime-clock.ts'='ebc7a534ecda96428d0b2f726cc1df70e06d674b'
+          }
+          foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p] -or (git hash-object "--path=$p" $p).Trim() -cne $pins[$p]){throw "BLOB_MISMATCH $p"}}
+          $out=Join-Path $env:RUNNER_TEMP 'nx04-mapped-evidence'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          "NX04_EVIDENCE=$out" >> $env:GITHUB_ENV
+          [ordered]@{source=(git rev-parse HEAD).Trim();tree=(git rev-parse 'HEAD^{tree}').Trim();workflow=$env:GITHUB_WORKFLOW_SHA;run=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;os=$env:RUNNER_OS;productionAuthorized=$false;signedProvider=$false} | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $out 'provenance.json')
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.13'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - name: Build exact existing native clock (unsigned fixture)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm exec --yes --package=node-gyp@11.5.0 -- node-gyp rebuild --directory native/recovery-precise-clock
+          if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
+          $clock=(Resolve-Path 'native/recovery-precise-clock/build/Release/nx_recovery_clock.node').Path
+          "NX_TEST_PRECISE_CLOCK_PATH=$clock" >> $env:GITHUB_ENV
+          "C:\Program Files\Git\usr\bin" >> $env:GITHUB_PATH
+          [ordered]@{sha256=(Get-FileHash -LiteralPath $clock -Algorithm SHA256).Hash.ToLowerInvariant();bytes=(Get-Item $clock).Length;source='2d0bdef56fa3a798616de016eb6c81f426a86378';signed=$false} | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $env:NX04_EVIDENCE 'clock.json')
+      - name: Run exact existing five R6 R8 tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          node --test --test-reporter=tap test/ai02/r6-runtime-mode-barrier.test.cjs test/ai02/r8-clock-composition.test.cjs | Tee-Object -FilePath (Join-Path $env:NX04_EVIDENCE 'r6-r8.tap')
+          if($LASTEXITCODE -ne 0){throw 'FIXTURE_TEST_FAILED'}
+          $tap=Get-Content -LiteralPath (Join-Path $env:NX04_EVIDENCE 'r6-r8.tap') -Raw
+          if($tap -notmatch '(?m)^# pass 5\r?$' -or $tap -notmatch '(?m)^# fail 0\r?$' -or $tap -notmatch '(?m)^# skipped 0\r?$'){throw 'FIXTURE_COUNT'}
+      - name: Actual MSVC mapped PE and DLL test binaries
+        if: always() && runner.os == 'Windows' && env.NX04_EVIDENCE != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=$env:NX04_EVIDENCE
+          $vswhere=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(-not $vs){throw 'MSVC_MISSING'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $flags='/nologo /W4 /WX /MT /O2 /utf-8 /GS /guard:cf'
+          $link='/link /GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA'
+          $batch=Join-Path $out 'build.cmd'
+          $cmds=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /LD /Fo:"'+(Join-Path $out 'dll.obj')+'" /Fe:"'+(Join-Path $out 'fixture.dll')+'" "test\ai04\mapped-image-fixture-dll.c" '+$link),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fe:"'+(Join-Path $out 'mapped.exe')+'" "native\windows-mapped-image-trust.c" "test\ai04\mapped-image-trust-native.c" bcrypt.lib '+$link),
+            'exit /b %errorlevel%')
+          [IO.File]::WriteAllLines($batch,[string[]]$cmds,[Text.Encoding]::ASCII)
+          & cmd.exe /d /c $batch
+          if($LASTEXITCODE -ne 0){throw 'NATIVE_LINK_FAILED'}
+          & (Join-Path $out 'mapped.exe') (Join-Path $out 'fixture.dll') (Join-Path $out 'identical-copy.dll') | Tee-Object -FilePath (Join-Path $out 'mapped.tap')
+          if($LASTEXITCODE -ne 0){throw 'NATIVE_MAPPED_TEST_FAILED'}
+          $tap=Get-Content -LiteralPath (Join-Path $out 'mapped.tap') -Raw
+          if(([regex]::Matches($tap,'(?m)^NX_MAPPED_PASS ')).Count -ne 10 -or $tap -notmatch 'NX_MAPPED_TOTAL 10' -or $tap -match 'NX_MAPPED_FAIL'){throw 'MAPPED_COUNT'}
+      - name: Evidence manifest
+        if: always()
+        shell: pwsh
+        run: |
+          if($env:NX04_EVIDENCE -and (Test-Path $env:NX04_EVIDENCE)){
+            Get-ChildItem $env:NX04_EVIDENCE -File | Where-Object {$_.Extension -in '.tap','.json','.exe','.dll'} | ForEach-Object {[ordered]@{name=$_.Name;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant();bytes=$_.Length}} | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $env:NX04_EVIDENCE 'manifest.json')
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai04-mapped-r6-r8-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/nx04-mapped-evidence/*.tap
+            ${{ runner.temp }}/nx04-mapped-evidence/*.json
+            ${{ runner.temp }}/nx04-mapped-evidence/*.exe
+            ${{ runner.temp }}/nx04-mapped-evidence/*.dll
+          if-no-files-found: warn
+          retention-days: 7
