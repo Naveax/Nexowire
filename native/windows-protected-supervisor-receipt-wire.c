@@ -100,6 +100,9 @@ typedef struct NX_HOST_RECEIPT_WIRE_OWNER {
   DWORD thread;
   NX_HOST_RECEIPT_DISPATCHER *dispatcher;
   BYTE binding[32],intent[32];
+  BYTE terminal_proof[8192],terminal_proof_sha[32];
+  DWORD terminal_proof_bytes;
+  BOOL delivery_unknown;
 } NX_HOST_RECEIPT_WIRE_OWNER;
 static NX_HOST_RECEIPT_WIRE_OWNER nx_host_service_receipt_wire={0};
 /* Called only by independently enrolled private composition, never by a
@@ -113,18 +116,58 @@ static BOOL nx_host_receipt_wire_bind(NX_HOST_RECEIPT_WIRE_OWNER *w,
   w->self=w;w->thread=GetCurrentThreadId();w->dispatcher=d;
   memcpy(w->binding,binding,32);memcpy(w->intent,intent,32);return TRUE;
 }
+/* Raw proof is the original independently verified terminal signature or
+ * envelope, not a semantic terminal hash or separate confirmation proof.
+ * The common owner still authenticates its terminal callback, operation,
+ * original stage and HANDLE custody. This helper alone is not authority. */
+static BOOL nx_host_receipt_wire_proof(NX_HOST_RECEIPT_STEP step,
+    const BYTE *proof,DWORD bytes,const BYTE expected[32],BYTE digest[32]){
+  if(!digest)return FALSE;
+  SecureZeroMemory(digest,32);
+  if(step==NX_HOST_RECEIPT_CAPTURE||step==NX_HOST_RECEIPT_ADOPT)
+    return !proof&&!bytes&&!expected;
+  return step==NX_HOST_RECEIPT_FINISH&&proof&&bytes>=32&&bytes<=8192&&
+    expected&&nx_ordinary_nonzero(expected)&&nx_installer_sha256(proof,bytes,digest)&&!memcmp(digest,expected,32);
+}
+/* No digest-only FINISH API. Original proof bytes are retained BEFORE any
+ * native action, including an ambiguous local completion or lost ACK. */
 static BOOL nx_host_receipt_wire_dispatch(NX_HOST_RECEIPT_WIRE_OWNER *w,const BYTE *raw,DWORD bytes,
-    const BYTE verified_request_sha[32],const BYTE independently_verified_terminal[32]){
+    const BYTE verified_request_sha[32],const BYTE *terminal_proof,DWORD terminal_proof_bytes,
+    const BYTE independently_verified_terminal[32]){
   if(w!=&nx_host_service_receipt_wire||w->self!=w||w->thread!=GetCurrentThreadId()||
-     !nx_host_receipt_dispatch_live(w->dispatcher))return FALSE;
-  NX_HOST_RECEIPT_REQUEST r={0};
-  if(!verified_request_sha||!nx_host_receipt_parse_canonical(raw,bytes,&r)||
-     memcmp(r.request_sha,verified_request_sha,32)||memcmp(r.binding,w->binding,32)||
-     memcmp(r.intent,w->intent,32))
+     w->delivery_unknown||!nx_host_receipt_dispatch_live(w->dispatcher))return FALSE;
+  NX_HOST_RECEIPT_REQUEST r={0};BYTE exact_raw[2048],digest[32],post[32],request_post[32];
+  if(!raw||bytes<1||bytes>sizeof(exact_raw)||!verified_request_sha)
     return nx_host_receipt_dispatch_unknown(w->dispatcher);
-  /* Existing owner callbacks still independently authenticate the original
-   * writer/receiver and terminal fence under AI02's callback guard.
-   * TRUE is local status only; issuer must separately verify provider proof. */
-  return nx_host_receipt_dispatch(w->dispatcher,1,r.step,r.operation,r.session,r.nonce,r.request_sha,
-    r.remote,r.pid,r.creation,r.session_id,&r.id,r.extent,r.bytes_sha,independently_verified_terminal);
+  memcpy(exact_raw,raw,bytes);
+  if(!nx_host_receipt_parse_canonical(exact_raw,bytes,&r)||
+     memcmp(r.request_sha,verified_request_sha,32)||memcmp(r.binding,w->binding,32)||
+     memcmp(r.intent,w->intent,32)||w->terminal_proof_bytes||
+     !nx_host_receipt_wire_proof(r.step,terminal_proof,terminal_proof_bytes,independently_verified_terminal,digest))
+    return nx_host_receipt_dispatch_unknown(w->dispatcher);
+  const BYTE *terminal=NULL;
+  if(r.step==NX_HOST_RECEIPT_FINISH){
+    memcpy(w->terminal_proof,terminal_proof,terminal_proof_bytes);
+    memcpy(w->terminal_proof_sha,digest,32);w->terminal_proof_bytes=terminal_proof_bytes;
+    if(!nx_host_receipt_wire_proof(r.step,w->terminal_proof,w->terminal_proof_bytes,w->terminal_proof_sha,post)||
+       memcmp(digest,post,32))return nx_host_receipt_dispatch_unknown(w->dispatcher);
+    terminal=w->terminal_proof_sha;
+  }
+  BOOL local=nx_host_receipt_dispatch(w->dispatcher,1,r.step,r.operation,r.session,r.nonce,r.request_sha,
+    r.remote,r.pid,r.creation,r.session_id,&r.id,r.extent,r.bytes_sha,terminal);
+  if(!local||w->delivery_unknown||!nx_installer_sha256(raw,bytes,request_post)||
+     memcmp(request_post,r.request_sha,32)||memcmp(r.request_sha,verified_request_sha,32)||
+     (terminal&&(!nx_host_receipt_wire_proof(r.step,w->terminal_proof,w->terminal_proof_bytes,digest,post)||
+      memcmp(w->terminal_proof_sha,digest,32)||memcmp(terminal_proof,w->terminal_proof,terminal_proof_bytes)||
+      memcmp(independently_verified_terminal,digest,32)))){
+    w->delivery_unknown=TRUE;return nx_host_receipt_dispatch_unknown(w->dispatcher);
+  }
+  return TRUE; /* Local custody correspondence only, not ACK. */
+}
+/* Called by the authenticated transport on missing, invalid or ambiguous
+ * delivery. No release, handle close, replay or proof erasure. */
+static void nx_host_receipt_wire_delivery_lost(NX_HOST_RECEIPT_WIRE_OWNER *w){
+  if(w==&nx_host_service_receipt_wire&&w->self==w&&w->thread==GetCurrentThreadId()){
+    w->delivery_unknown=TRUE;nx_host_receipt_dispatch_delivery_lost(w->dispatcher);
+  }
 }

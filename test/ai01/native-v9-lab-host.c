@@ -46,7 +46,7 @@ int wmain(int argc,wchar_t **argv){
     while(fgets(line,sizeof(line),stdin)){
       NX_HOST_RECEIPT_REQUEST r={0};DWORD n=line_bytes(line);
       if(n&&nx_host_receipt_parse_canonical((const BYTE*)line,n,&r)){
-        if(nx_host_receipt_wire_dispatch(&nx_host_service_receipt_wire,(const BYTE*)line,n,r.request_sha,NULL))return 9;
+        if(nx_host_receipt_wire_dispatch(&nx_host_service_receipt_wire,(const BYTE*)line,n,r.request_sha,NULL,0,NULL))return 9;
         digest_hex(r.request_sha,request);printf("PARSED %s UNBOUND_DENIED\n",request);
       }else puts("DENIED");
       fflush(stdout);

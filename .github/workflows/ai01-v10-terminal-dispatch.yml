@@ -1,0 +1,133 @@
+name: AI01 V10 exact terminal proof and native loss quarantine
+on:
+  push:
+    branches: ['agent/nx-01-v10-terminal-dispatch-20261213']
+    paths:
+      - 'native/windows-protected-supervisor-receipt-wire.c'
+      - 'src/security/original-terminal-continuation.ts'
+      - 'src/security/exact-original-receipt-ack-issuer.ts'
+      - 'test/ai01/native-v10-terminal-proof.c'
+      - 'test/ai01/v10-terminal-proof.mjs'
+      - '.github/workflows/ai01-v10-terminal-dispatch.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai01-v10-terminal-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  isolated:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Exact source and unchanged common dependencies
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_DRIFT'}
+          $pins=@{
+            'native/windows-protected-supervisor-host-owner.h'='6f4ce3765cd8022f2f5931ec3b0a5a8d449d80b3'
+            'native/windows-protected-supervisor-host.c'='93969b7f4f3fb89d6ccbbd18005d4df74e72a6c1'
+            'native/windows-protected-supervisor-receipt-dispatch.c'='a6641d34230fbdd919bff8d83880ba0e5bf86780'
+            'src/agent/original-receipt-host-session.ts'='c5eaecb0753683c77e820143e5d8b34781322c34'
+            'src/security/original-receipt-ack-issuer.ts'='2a31d5049e9c512817719e81085f28813b97e286'
+            'src/security/recovery-runtime-clock.ts'='ebc7a534ecda96428d0b2f726cc1df70e06d674b'
+            'native/recovery-precise-clock/clock.c'='2d0bdef56fa3a798616de016eb6c81f426a86378'
+            'native/recovery-precise-clock/binding.gyp'='17d76ca763efd11e9dc75d1e178da2596382839b'
+          }
+          foreach($p in $pins.Keys){
+            if ((git rev-parse "HEAD:$p").Trim() -cne $pins[$p] -or (git hash-object "--path=$p" $p).Trim() -cne $pins[$p]){throw "PIN_DRIFT $p"}
+          }
+      - name: Link product host/installer and separate V10 native proof test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-v10-terminal'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(-not $vs){throw 'MSVC_TOOLCHAIN_MISSING'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $hostExe=Join-Path $out 'windows-protected-supervisor-host.exe'
+          $testExe=Join-Path $out 'native-v10-terminal-proof.exe'
+          $installerExe=Join-Path $out 'windows-native-installer.exe'
+          $batch=Join-Path $out 'build.cmd'
+          $flags='/nologo /W4 /WX /wd4505 /MT /O2 /utf-8 /GS /guard:cf'
+          $link='/link /GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA'
+          $commands=@(
+            '@echo off',
+            ('call "'+$vc+'" >nul'),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fo:"'+(Join-Path $out 'host.obj')+'" /Fe:"'+$hostExe+'" "native\windows-protected-supervisor-host.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib '+$link),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fo:"'+(Join-Path $out 'test.obj')+'" /Fe:"'+$testExe+'" "test\ai01\native-v10-terminal-proof.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib '+$link),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fo:"'+(Join-Path $out 'installer.obj')+'" /Fe:"'+$installerExe+'" "native\windows-native-installer.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib '+$link),
+            'exit /b %errorlevel%'
+          )
+          [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
+          & cmd.exe /d /c $batch
+          if($LASTEXITCODE -ne 0){throw "MSVC_NATIVE_LINK_FAILED $LASTEXITCODE"}
+          if(-not(Test-Path $hostExe) -or -not(Test-Path $testExe) -or -not(Test-Path $installerExe)){throw 'NATIVE_EXECUTABLE_MISSING'}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Strict scoped TypeScript and exact enrolled clock build
+        shell: pwsh
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          if($LASTEXITCODE -ne 0){throw 'NPM_FAILED'}
+          & node node_modules/typescript/bin/tsc --noEmit --target ES2022 --module NodeNext --moduleResolution NodeNext --strict --noUncheckedIndexedAccess --skipLibCheck src/security/original-terminal-continuation.ts src/security/exact-original-receipt-ack-issuer.ts
+          if($LASTEXITCODE -ne 0){throw 'TYPECHECK_FAILED'}
+          $dir=(Resolve-Path 'native/recovery-precise-clock').Path
+          $gyp=Join-Path (Split-Path (Get-Command node.exe).Source) 'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js'
+          & node $gyp rebuild --directory $dir
+          if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
+          Copy-Item (Join-Path $dir 'build/Release/nx_recovery_clock.node') (Join-Path $env:RUNNER_TEMP 'nx01-v10-terminal')
+      - name: Actual Ed25519 terminal proof, issuer and fixture provider boundary
+        shell: pwsh
+        run: |
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-v10-terminal'
+          $clock=Join-Path $out 'nx_recovery_clock.node'
+          $pin=(Get-FileHash $clock -Algorithm SHA256).Hash.ToLowerInvariant()
+          node --import tsx test/ai01/v10-terminal-proof.mjs $clock $pin $out | Tee-Object -FilePath (Join-Path $out 'terminal.tap')
+          if($LASTEXITCODE -ne 0){throw 'TERMINAL_GATE_FAILED'}
+          $log=Get-Content (Join-Path $out 'terminal.tap') -Raw
+          if($log -notmatch 'NX10_TOTAL 19' -or ([regex]::Matches($log,'NX10_PASS ')).Count -ne 19){throw 'TERMINAL_SCOPE_MISMATCH'}
+      - name: Actual native raw proof hash and retained kernel object on loss
+        shell: pwsh
+        run: |
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-v10-terminal'
+          & (Join-Path $out 'native-v10-terminal-proof.exe') (Join-Path $out 'original-terminal-proof.bin') (Join-Path $out 'original-terminal-proof.sha256') | Tee-Object -FilePath (Join-Path $out 'native.tap')
+          if($LASTEXITCODE -ne 0){throw 'NATIVE_GATE_FAILED'}
+          $log=Get-Content (Join-Path $out 'native.tap') -Raw
+          if($log -notmatch 'NX10_NATIVE_TOTAL 14' -or ([regex]::Matches($log,'NX10_NATIVE_PASS ')).Count -ne 14){throw 'NATIVE_SCOPE_MISMATCH'}
+          & (Join-Path $out 'windows-protected-supervisor-host.exe') *> $null
+          if($LASTEXITCODE -ne 65){throw 'UNSIGNED_HOST_DID_NOT_DENY'}
+          $files=@('windows-protected-supervisor-host.exe','windows-native-installer.exe','native-v10-terminal-proof.exe','nx_recovery_clock.node','original-terminal-proof.bin','original-terminal-proof.sha256','terminal.tap','native.tap')
+          $receipt=[ordered]@{
+            source=(git rev-parse HEAD).Trim()
+            tree=(git rev-parse 'HEAD^{tree}').Trim()
+            scope='EXACT_TERMINAL_BYTES_AND_LOSS_QUARANTINE_ONLY'
+            uniqueCases=33
+            realEd25519='PASS'
+            nativeRawProofGate='PASS'
+            actualPrimaryPgSettlement='BLOCKED_AI03_SQL_TRUST_BOUNDARY'
+            nativeWireDispatcherPositive='NOT_RUN'
+            installedSystem='NOT_RUN'
+            productionAuthorized=$false
+            files=@($files | ForEach-Object {
+              $p=Join-Path $out $_
+              [ordered]@{name=$_;sha256=(Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant();bytes=(Get-Item $p).Length}
+            })
+          }
+          $receipt|ConvertTo-Json -Depth 5|Set-Content -Encoding utf8 (Join-Path $out 'receipt.json')
+          $receipt|ConvertTo-Json -Depth 5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai01-v10-terminal-proof-evidence
+          path: ${{ runner.temp }}/nx01-v10-terminal
+          if-no-files-found: error
+          retention-days: 7
