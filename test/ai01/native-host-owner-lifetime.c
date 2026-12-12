@@ -109,6 +109,20 @@ int wmain(void){
   if(!check(nx_host_owner_release_terminal(&owner)&&owner==NULL,
       "stage_only_terminal_frees_after_checked_close"))return 26;
 
+  owner=nx_host_owner_create();
+  if(!owner)return 27;
+  BYTE first[32]={0xa1},different[32]={0xa2},zero[32]={0};
+  if(!check(!nx_host_operation_matches(owner,zero)&&
+      !nx_host_bind_original_operation(owner,zero),"zero_operation_rejected"))return 28;
+  if(!check(nx_host_bind_original_operation(owner,first)&&
+      nx_host_operation_matches(owner,first),"first_original_operation_bound"))return 29;
+  if(!check(nx_host_bind_original_operation(owner,first)&&
+      !memcmp(owner->operation_sha,first,32),"same_operation_join_retains_binding"))return 30;
+  if(!check(!nx_host_operation_matches(owner,different)&&
+      !nx_host_bind_original_operation(owner,different)&&
+      !memcmp(owner->operation_sha,first,32),"different_operation_cannot_replace_terminal_identity"))return 31;
+  if(!check(nx_host_owner_cancel_unarmed(&owner)&&owner==NULL,
+      "unarmed_binding_fixture_released"))return 32;
   printf("NX_HOST_TOTAL %d\n",checks);
-  return checks==19?0:18;
+  return checks==24?0:18;
 }

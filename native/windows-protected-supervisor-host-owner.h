@@ -65,6 +65,18 @@ typedef struct NX_HOST_OWNER {
 static BOOL nx_host_address_live(const NX_HOST_OWNER *o){
   return o&&o->magic==NX_HOST_MAGIC&&o->phase!=NX_HOST_RELEASED;
 }
+/* One enclosing owner is bound to one original operation for its lifetime.
+ * Stage adoption and ordinary dispatch may join only the same operation.
+ * An unrelated signed request cannot replace the terminal/custody binding. */
+static BOOL nx_host_operation_matches(const NX_HOST_OWNER *o,const BYTE digest[32]){
+  return nx_host_address_live(o)&&digest&&nx_ordinary_nonzero(digest)&&
+    (!nx_ordinary_nonzero(o->operation_sha)||!memcmp(o->operation_sha,digest,32));
+}
+static BOOL nx_host_bind_original_operation(NX_HOST_OWNER *o,const BYTE digest[32]){
+  if(!nx_host_operation_matches(o,digest))return FALSE;
+  if(!nx_ordinary_nonzero(o->operation_sha))memcpy(o->operation_sha,digest,32);
+  return TRUE;
+}
 static NX_HOST_OWNER *nx_host_owner_create(void){
   NX_HOST_OWNER *o=(NX_HOST_OWNER*)HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(NX_HOST_OWNER));
   if(o){o->magic=NX_HOST_MAGIC;o->phase=NX_HOST_EMPTY;}
@@ -151,13 +163,14 @@ static BOOL nx_host_dispatch_ordinary(NX_HOST_OWNER *o,NX_SUPERVISOR_WRITER role
     const wchar_t *descriptor,const NX_SUPERVISOR_ENROLLED_FILE *enrolled,
     const NX_ORDINARY_BINDING *binding,const BYTE operation_sha[32]){
   if(!nx_host_address_live(o)||o->phase!=NX_HOST_ADMITTED||!o->authority||
-     !o->authority->dispatch||!binding||!enrolled||!operation_sha||
-     !nx_ordinary_nonzero(operation_sha)||!nx_scm_runtime_owner_live(&o->runtime)||
-     !nx_worker_image_live(&o->worker)||
-     !o->authority->dispatch(o->authority_opaque,binding,enrolled))
-    return FALSE;
+     !o->authority->dispatch||!binding||!enrolled||
+     !nx_host_operation_matches(o,operation_sha)||!nx_scm_runtime_owner_live(&o->runtime)||
+     !nx_worker_image_live(&o->worker))return FALSE;
+  BYTE original[32];memcpy(original,operation_sha,32);
+  if(!o->authority->dispatch(o->authority_opaque,binding,enrolled))return FALSE;
+  if(o->phase!=NX_HOST_ADMITTED||!nx_host_bind_original_operation(o,original))
+    return nx_host_defer(o);
   o->worker_touched=TRUE;
-  memcpy(o->operation_sha,operation_sha,32);
   if(!nx_worker_start_ordinary(&o->worker,role,descriptor,enrolled,binding))
     return nx_host_defer(o);
   o->phase=NX_HOST_LAUNCHED;return TRUE;
@@ -190,14 +203,17 @@ static BOOL nx_host_transfer_stage_adopt(NX_HOST_OWNER *o,HANDLE *process,HANDLE
   if(readback)*readback=NULL;
   if(!nx_host_address_live(o)||
      (o->phase!=NX_HOST_ADMITTED&&o->phase!=NX_HOST_LAUNCHED)||!process||!job||
-     !*process||!*job||!readback||!file_id||!parent||!operation_sha||
-     !nx_ordinary_nonzero(operation_sha)||!o->authority||!o->authority->receiver||
+     !*process||!*job||!readback||!file_id||!parent||
+     !nx_host_operation_matches(o,operation_sha)||!o->authority||!o->authority->receiver||
      o->stage_touched||o->original_node_process||o->original_node_job||
-     !nx_scm_runtime_owner_live(&o->runtime)||
-     !o->authority->receiver(o->authority_opaque,operation_sha,file_id,NULL))return FALSE;
+     !nx_scm_runtime_owner_live(&o->runtime))return FALSE;
+  BYTE original[32];memcpy(original,operation_sha,32);
+  if(!o->authority->receiver(o->authority_opaque,original,file_id,NULL))return FALSE;
+  if((o->phase!=NX_HOST_ADMITTED&&o->phase!=NX_HOST_LAUNCHED)||
+     o->stage_touched||o->original_node_process||o->original_node_job||
+     !nx_host_bind_original_operation(o,original))return nx_host_defer(o);
   o->original_node_process=*process;o->original_node_job=*job;
   *process=NULL;*job=NULL;o->transfer_original_owned=TRUE;o->stage_touched=TRUE;
-  memcpy(o->operation_sha,operation_sha,32);
   if(!nx_transfer_target_stage_readback_open(&o->stage,&o->runtime,
        &o->original_node_process,&o->original_node_job,stage,file_id,parent,
        extent,policy,until,readback))return nx_host_defer(o);
