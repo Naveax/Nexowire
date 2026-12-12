@@ -3,7 +3,7 @@ import {createServer,type ServerOptions} from 'node:https';
 import type {TLSSocket} from 'node:tls';
 import type {IndependentProvenanceCheck} from '../agent/postgres-monotonic-witness.js';
 import type {DispatchStorePool,DispatchStoreConnection} from '../agent/postgres-broker-dispatch-authority.js';
-import type {Scope,Transition} from './recovery-authority-contract.js';
+import type {Scope,Transition,Head} from './recovery-authority-contract.js';
 import type {OrdinaryWriterSettlement} from './recovery-provider-runtime-admission.js';
 import type {ScheduledAgentV6UseLedger} from '../agent/windows-scheduled-v6-use-ledger.js';
 import {reviewScheduledAgentV6ForwardEvidence,reviewScheduledAgentV6Evidence,type ScheduledAgentV6Binding,type ScheduledAgentV6SignerPins} from '../agent/windows-scheduled-v6-evidence.js';
@@ -31,6 +31,7 @@ export type LifecycleWitnessConfig=Readonly<{
  // using independent evidence, current registration and original native fence.
  // It runs under the witness lock, has no effect API, and must bound its I/O.
  // No default or boolean supplied by request. Missing enrollment is a denial.
+ verifyFrozenHistoryLocked?:(db:DispatchStoreConnection,t:Transition,local:Head,operatorEvidence:Uint8Array,peerSpki:string,signal:AbortSignal)=>Promise<void>;
  verifyTransitionLocked:(db:DispatchStoreConnection,t:Transition,peerSpki:string,signal:AbortSignal)=>Promise<void>;
 }>;
 /** Existing V3 witness server persistence, not a new grant issuer.
@@ -55,13 +56,21 @@ export class PostgresLifecycleWitness {
   const r=JSON.parse(raw.toString('utf8'));
   if(!r||typeof r!=='object'||Array.isArray(r)||!raw.equals(Buffer.from(json(r)))||typeof r.nonce!=='string'||!hex.test(r.nonce)||
      r.authorityId!==this.#c.authorityId||r.storeId!==this.#c.storeId)deny('WITNESS_REQUEST_DENIED');
-  const read=r.action==='READBACK';
-  if(read){exactKeys(r,['authorityId','storeId','action','nonce','domain']);if(r.domain!=='nexowire.lifecycle.witness.readback.v1')deny('WITNESS_DOMAIN_DENIED');}
+  const history=r.action==='READ_FROZEN', read=r.action==='READBACK';
+  let evidence:Buffer|undefined;
+  if(history){
+   exactKeys(r,['authorityId','storeId','action','nonce','domain','local','operatorEvidence']);
+   if(r.domain!=='nexowire.lifecycle.witness.transition.v1'||typeof r.operatorEvidence!=='string'||r.operatorEvidence.length>10923||!r.local||typeof r.local!=='object')deny('WITNESS_HISTORY_REQUEST_DENIED');
+   exactKeys(r.local,['sequence','hash']);
+   if(typeof r.local.sequence!=='string'||! /^(0|[1-9][0-9]{0,18})$/.test(r.local.sequence)||typeof r.local.hash!=='string'||!hex.test(r.local.hash))deny('WITNESS_HISTORY_HEAD_DENIED');
+   evidence=Buffer.from(r.operatorEvidence,'base64url');if(evidence.length<32||evidence.length>8192||evidence.toString('base64url')!==r.operatorEvidence)deny('WITNESS_HISTORY_EVIDENCE_DENIED');
+  }
+  if(history){}else if(read){exactKeys(r,['authorityId','storeId','action','nonce','domain']);if(r.domain!=='nexowire.lifecycle.witness.readback.v1')deny('WITNESS_DOMAIN_DENIED');}
   else{if(!['PREPARE_PENDING','COMPARE_APPEND','FREEZE_UNKNOWN'].includes(r.action)||r.domain!=='nexowire.lifecycle.witness.transition.v1')deny('WITNESS_ACTION_DENIED');
    exactKeys(r,['authorityId','storeId','action','nonce','domain','transition','transitionSha256',...(r.action==='FREEZE_UNKNOWN'?['reason']:[])]);
    if(r.action==='FREEZE_UNKNOWN'&&(typeof r.reason!=='string'||! /^[A-Z][A-Z0-9_]{0,95}$/.test(r.reason)))deny('WITNESS_REASON_DENIED');
   }
-  const t=read?undefined:validateWitnessTransition(r.transition,this.#c);
+  const t=read||history?undefined:validateWitnessTransition(r.transition,this.#c);
   if(t){strictScope(t.scope);exactKeys(t,t.kind==='CONSUME'?['kind','scope','leaseId','previous','next']:['kind','scope','leaseId','previous','next','originalConsume','terminal','operator']);
    if(t.kind==='TERMINAL'){exactKeys(t.operator!,['ownerAccountId','ownerEpoch','directoryHead']);exactKeys(t.terminal!,['outcome','evidenceSha256']);}
    if(pendingHash(t)!==r.transitionSha256)deny('WITNESS_DIGEST_DENIED');
@@ -91,6 +100,17 @@ export class PostgresLifecycleWitness {
     const d=(await db.query('SELECT * FROM witness_devices WHERE device_id=$1 FOR UPDATE',[s.deviceId])).rows[0];
     const g=(await db.query('SELECT * FROM witness_delegations WHERE device_id=$1 FOR UPDATE',[s.deviceId])).rows[0];
     if(!d||!g||d.state!=='active'||d.owner_id!==s.ownerAccountId||g.owner_id!==s.ownerAccountId||d.epoch!==g.epoch||String(g.generation)!==s.generation||g.session_epoch!==s.sessionEpoch||a.owner_account_id!==s.ownerAccountId||String(a.owner_epoch)!==s.ownerEpoch||a.directory_head!==s.directoryHead)deny('WITNESS_CURRENT_CONSUME_REVOKED');
+   }
+   let historical:Transition|undefined;
+   if(history){
+    const verifier=this.#c.verifyFrozenHistoryLocked;
+    if(!verifier||!evidence||state!=='FROZEN'||!a.transition)deny('WITNESS_HISTORY_NOT_AVAILABLE');
+    historical=validateWitnessTransition(a.transition as Transition,this.#c);strictScope(historical.scope);
+    if(!same(head,historical.next)||digest!==pendingHash(historical)||(!same(r.local,historical.previous)&&!same(r.local,historical.next)))deny('WITNESS_HISTORY_DIVERGED');
+    const use=(await db.query('SELECT * FROM witness_lifecycle_uses WHERE authority_id=$1 AND lease_id=$2 FOR UPDATE',[r.authorityId,historical.leaseId])).rows[0];
+    if(!use||(historical.kind==='CONSUME'?use.state!=='CONSUMED'||!same(use.original_transition,historical):use.state!=='TERMINAL'||!same(use.terminal_transition,historical)))deny('WITNESS_HISTORY_TOMBSTONE_DENIED');
+    await verifier(db,historical,r.local,evidence,peerSpki,signal);signal.throwIfAborted();
+    const checked=await readNow();if(!Number.isSafeInteger(checked)||checked<now)deny('WITNESS_CLOCK_REWIND');now=checked;
    }
    if(t){
     const s=t.scope, action=r.action, freeze=action==='FREEZE_UNKNOWN';
@@ -134,13 +154,13 @@ export class PostgresLifecycleWitness {
    committing=true;await db.query('COMMIT');begun=false;committing=false;
    // Even a lost response leaves durable PENDING/CONSUMED/FROZEN. No retry.
    signal.throwIfAborted();
-   return {domain:r.domain,nonce:r.nonce,requestSha256:sha(raw),snapshot:{authorityId:r.authorityId,storeId:r.storeId,head:next,state,transitionSha256:digest,ownerAccountId:a.owner_account_id,ownerEpoch:String(a.owner_epoch),directoryHead:a.directory_head,issuedMs:now,expiresMs:Math.min(now+2500,p.validUntil)}};
+   return {domain:r.domain,nonce:r.nonce,requestSha256:sha(raw),...(historical?{transition:historical}:{}),snapshot:{authorityId:r.authorityId,storeId:r.storeId,head:next,state,transitionSha256:digest,ownerAccountId:a.owner_account_id,ownerEpoch:String(a.owner_epoch),directoryHead:a.directory_head,issuedMs:now,expiresMs:Math.min(now+2500,p.validUntil)}};
   }catch(e){if(committing)destroy=true;else if(begun){try{await db.query('ROLLBACK')}catch{destroy=true;}}throw e;}finally{db.release(destroy);}
  }
 }
 /** Existing readback/transition wire. Key is operator-provisioned, not generated.
- * mTLS peer pin is configured out of band. READ_FROZEN is deliberately denied
- * until independent current operator/native history verification is installed.
+ * mTLS peer pin is configured out of band. READ_FROZEN requires an enrolled
+ * independent operator/native history verifier and a committed frozen tombstone.
  */
 export function createLifecycleWitnessServer(witness:PostgresLifecycleWitness,config:{tls:ServerOptions;peerSpkiSha256:string;signer:KeyObject;signerSpkiSha256:string}){
  const {signer,peerSpkiSha256,signerSpkiSha256}=config;
