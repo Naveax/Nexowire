@@ -1,0 +1,49 @@
+name: AI05 V8 isolated five-image intake
+on:
+  push:
+    branches: ['agent/nx-05-combined-intake-v8-20261212']
+    paths: ['.github/workflows/ai05-combined-intake-v8.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ai05-v8-intake-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  intake:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Verify exact four source blobs
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          check(){ test "$(git rev-parse "HEAD:$1")" = "$2"; test "$(git hash-object "$1")" = "$2"; }
+          check scripts/assert-windows-release-pe.ts 1b686237198981d07edae15e96fc9a1d5470e428
+          check scripts/installer-signing-byte-correspondence.ts 96c82e9d7ee7e2baeb7ee026f083868fee966200
+          check scripts/prepare-windows-installer-signing.ts f915af194a5c7bac6e3ea19d540765888bff37d8
+          check test/ai05/installer-combined-signing-intake.test.ts 2254aa866c03f8bcd51eb7301b38a74c7239c015
+      - name: Exact locked dependencies without lifecycle scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Three isolated synthetic intake tests only
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nx05-intake"
+          git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/nx05-intake/exact.txt"
+          node --version >> "$RUNNER_TEMP/nx05-intake/exact.txt"
+          node --import tsx --test test/ai05/installer-combined-signing-intake.test.ts | tee "$RUNNER_TEMP/nx05-intake/intake.tap"
+          grep -Fx '# tests 3' "$RUNNER_TEMP/nx05-intake/intake.tap"
+          grep -Fx '# pass 3' "$RUNNER_TEMP/nx05-intake/intake.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/nx05-intake/intake.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx05-intake/intake.tap"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai05-v8-intake-evidence
+          path: ${{ runner.temp }}/nx05-intake
+          if-no-files-found: warn
