@@ -70,6 +70,7 @@ assert.equal(packageJson.bin?.nexowire, 'dist/src/cli.js');
 assert.deepEqual(packageJson.files, [
   'dist/src',
   '!dist/src/**/recovery-anchored-authority-review.*',
+  '!dist/src/**/postgres-lifecycle-witness.*',
   '!dist/src/**/windows-prelogin-native-drain-review.*',
   '!dist/src/**/windows-scheduled-v6-provider-review.*',
   '!dist/src/**/helper-selection-lifecycle-review.*',
