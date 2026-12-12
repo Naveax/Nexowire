@@ -69,7 +69,7 @@ export async function createWindowsProtectedTransferPublisher(config:Readonly<Wi
   const c=Object.freeze({...config});
   const writer=c.originalReceiptWriter;
   if(!(writer instanceof OriginalReceiptWriter))return deny('WINDOWS_TRANSFER_ORIGINAL_WRITER_REQUIRED');
-  writer.assertReady();
+  OriginalReceiptWriter.prototype.assertReady.call(writer);
   assertNoPrivilegedNodeStartupFlags(process.execArgv);
   assertWindowsPrivilegedRuntimeTrusted({executable:process.execPath,cliEntrypoint:process.argv[1]??'',env:process.env});
   await c.assertInstalledRuntime();
@@ -102,7 +102,7 @@ export async function createWindowsProtectedTransferPublisher(config:Readonly<Wi
     async admit(b,l,p,effect,contentBase64){
       // A finished/quarantined one-operation receiver cannot admit a new
       // publication before the original writer is independently replaced.
-      if(p.kind==='publish')writer.assertReady();
+      if(p.kind==='publish')writer.reservePublication(b,p);
       try{await c.authority.admit(b,l,p,effect,contentBase64);if(p.kind==='publish')writer.assertFinished(b,p);}
       catch(e){if(p.kind==='publish')writer.quarantine();throw e;}
     },

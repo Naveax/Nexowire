@@ -1,17 +1,16 @@
-name: AI07 receipt regression and cap v1
+name: AI07 V9 signed session actual Node custody
 on:
   push:
     branches: [agent/nx-07-transfer-real-custody-review-20261208]
 permissions:
   contents: read
+concurrency:
+  group: ai07-v9-${{ github.sha }}
+  cancel-in-progress: false
 jobs:
-  receipt:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2022, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+  custody:
+    runs-on: windows-2022
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,24 +19,36 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.16.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
-      - name: Only new adoption bytes and missing writer checks
+      - name: Build existing native writer and run only V9 signed-session custody
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
           if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_DRIFT'}
-          $out=Join-Path $env:RUNNER_TEMP 'nx07-adoption-v8'
+          $pins=@{'src/agent/original-receipt-host-session.ts'='15492ca16bf00cb6f948a42a8d28e33ce2d22dca';'native/original-receipt-writer/writer.c'='f3fdb5e9538091bb02fbb1241e8d1504ad2c02d2';'src/agent/protected-transfer-receipt-store.ts'='881bf7191e03565daabd6370f840515a5b38bab9'}
+          foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "PIN_DRIFT $p"}}
+          $dir=(Resolve-Path 'native/original-receipt-writer').Path
+          $gyp=Join-Path (Split-Path (Get-Command node.exe).Source) 'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js'
+          & node $gyp rebuild --directory $dir
+          if($LASTEXITCODE -ne 0){throw 'NODE_WRITER_BUILD_FAILED'}
+          $addon=Join-Path $dir 'build/Release/original_receipt_writer.node'
+          $out=Join-Path $env:RUNNER_TEMP 'nx07-v9'
           New-Item -ItemType Directory -Path $out | Out-Null
-          node --import tsx --test test/ai07/transfer-receipt-adoption-cap.test.cjs | Tee-Object -FilePath (Join-Path $out 'receipt.tap')
-          if($LASTEXITCODE -ne 0){throw 'RECEIPT_TEST_FAILED'}
-          $log=Get-Content (Join-Path $out 'receipt.tap') -Raw
-          if($log -notmatch '(?m)^# tests 2\r?$' -or $log -notmatch '(?m)^# pass 2\r?$' -or $log -notmatch '(?m)^# fail 0\r?$' -or $log -notmatch '(?m)^# skipped 0\r?$'){throw 'SCOPE_MISMATCH'}
-          $receipt=[ordered]@{source=(git rev-parse HEAD).Trim();tree=(git rev-parse 'HEAD^{tree}').Trim();platform=$env:RUNNER_OS;tests=2;cap=8192;scope='ADOPTION_BYTE_GATE_AND_NEGATIVE_FACTORY_ONLY';productionVolumeFlush='NOT_RUN';authenticatedProvider='NOT_PROVISIONED';logSha256=(Get-FileHash (Join-Path $out 'receipt.tap') -Algorithm SHA256).Hash.ToLowerInvariant()}
+          & python -u test/ai07/v9-signed-writer.py (Resolve-Path test/ai07/v9-signed-writer.mjs).Path $addon | Tee-Object -FilePath (Join-Path $out 'native.tap')
+          if($LASTEXITCODE -ne 0){throw 'V9_CUSTODY_FAILED'}
+          $log=Get-Content (Join-Path $out 'native.tap') -Raw
+          if($log -notmatch 'NX07_V9_TOTAL 6' -or ([regex]::Matches($log,'NX07_V9_PASS ')).Count -ne 6){throw 'SCOPE_MISMATCH'}
+          Copy-Item $addon $out
+          $receipt=[ordered]@{source=(git rev-parse HEAD).Trim();tree=(git rev-parse 'HEAD^{tree}').Trim();cases=6;scope='REAL_NODE_KERNEL_AND_EXACT_SIGNED_FIXTURE_SESSION';actualPrimaryTerminal='NOT_RUN';actualNativeHostDispatcher='NOT_RUN';productionAuthorized=$false;addonSha256=(Get-FileHash $addon -Algorithm SHA256).Hash.ToLowerInvariant();logSha256=(Get-FileHash (Join-Path $out 'native.tap') -Algorithm SHA256).Hash.ToLowerInvariant()}
           $receipt|ConvertTo-Json|Set-Content -Encoding utf8 (Join-Path $out 'receipt.json')
+          $receipt|ConvertTo-Json
       - uses: actions/upload-artifact@v4
         with:
-          name: ai07-adoption-v8-${{ matrix.os }}
-          path: ${{ runner.temp }}/nx07-adoption-v8
+          name: ai07-v9-signed-writer-custody
+          path: ${{ runner.temp }}/nx07-v9
           if-no-files-found: error
           retention-days: 7
