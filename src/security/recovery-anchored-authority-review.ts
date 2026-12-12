@@ -275,3 +275,7 @@ void stageConsume;void stageTerminal;void signFreshConsume;void verifyExactAck;v
 export function independentRecoveryUnavailable():never {
   throw Error('RECOVERY_INDEPENDENT_PROVIDER_NOT_PROVISIONED');
 }
+
+// Isolated owner integration: expose only existing durable status transactions.
+// No ACK signer export, native effect, prelogin gate or release inclusion.
+export {stageConsume,stageTerminal};

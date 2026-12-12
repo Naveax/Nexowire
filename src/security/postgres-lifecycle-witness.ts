@@ -1,0 +1,287 @@
+import {createHash,createPublicKey,sign,type KeyObject,X509Certificate} from 'node:crypto';
+import {createServer,type ServerOptions} from 'node:https';
+import type {TLSSocket} from 'node:tls';
+import type {IndependentProvenanceCheck} from '../agent/postgres-monotonic-witness.js';
+import type {DispatchStorePool,DispatchStoreConnection} from '../agent/postgres-broker-dispatch-authority.js';
+import type {Scope,Transition} from './recovery-authority-contract.js';
+import type {OrdinaryWriterSettlement} from './recovery-provider-runtime-admission.js';
+import type {ScheduledAgentV6UseLedger} from '../agent/windows-scheduled-v6-use-ledger.js';
+import {reviewScheduledAgentV6ForwardEvidence,reviewScheduledAgentV6Evidence,type ScheduledAgentV6Binding,type ScheduledAgentV6SignerPins} from '../agent/windows-scheduled-v6-evidence.js';
+import {validateWitnessTransition,witnessCanonicalJson as json} from './recovery-provider-readback.js';
+
+const sha=(v:Uint8Array|string)=>createHash('sha256').update(v).digest('hex');
+const hex=/^[0-9a-f]{64}$/;
+const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const pos=/^[1-9][0-9]{0,18}$/;
+function deny(s:string):never{throw Error(s)}
+const same=(a:unknown,b:unknown)=>json(a)===json(b);
+const pendingHash=(t:Transition)=>sha(json(['nexowire.lifecycle.pending.v1',t]));
+const scopeIds=['authorityId','storeId','ownerAccountId','deviceId','installationLineageId','resourceId','bootId','sessionEpoch','authorizationId','attemptId','requestId'] as const;
+const scopeHashes=['directoryHead','transactionSha256','challenge','requestSha256','bindingSha256','envelopeSha256','signerSpkiSha256'] as const;
+function exactKeys(v:object,names:readonly string[]){if(!same(Object.keys(v).sort(),[...names].sort()))deny('WITNESS_FIELDS_DENIED');}
+function strictScope(s:Scope){
+ exactKeys(s,[...scopeIds,...scopeHashes,'ownerEpoch','generation','purpose','deadlineMs']);
+ if(!scopeIds.every(k=>typeof s[k]==='string'&&uuid.test(s[k]))||!scopeHashes.every(k=>typeof s[k]==='string'&&hex.test(s[k]))||
+    typeof s.ownerEpoch!=='string'||typeof s.generation!=='string'||!pos.test(s.ownerEpoch)||!pos.test(s.generation)||BigInt(s.ownerEpoch)>9223372036854775807n||BigInt(s.generation)>9223372036854775807n||
+    !['rollback','coordinated-uninstall'].includes(s.purpose)||!Number.isSafeInteger(s.deadlineMs))deny('WITNESS_SCOPE_DENIED');
+}
+export type LifecycleWitnessConfig=Readonly<{
+ pool:DispatchStorePool;authorityId:string;storeId:string;verifyProvenance:IndependentProvenanceCheck;
+ // Existing directory/native verifier must authenticate the exact transition
+ // using independent evidence, current registration and original native fence.
+ // It runs under the witness lock, has no effect API, and must bound its I/O.
+ // No default or boolean supplied by request. Missing enrollment is a denial.
+ verifyTransitionLocked:(db:DispatchStoreConnection,t:Transition,peerSpki:string,signal:AbortSignal)=>Promise<void>;
+}>;
+/** Existing V3 witness server persistence, not a new grant issuer.
+ * The pool must be separately operated and restored from neither Agent nor
+ * primary authority backups. SQL durability is not proof of physical separation.
+ * Uses existing witness device/delegation locks; no cached permits.
+ */
+export class PostgresLifecycleWitness {
+ readonly #c:LifecycleWitnessConfig;
+ constructor(c:LifecycleWitnessConfig){
+  if(!uuid.test(c.authorityId)||!uuid.test(c.storeId)||typeof c.verifyProvenance!=='function'||typeof c.verifyTransitionLocked!=='function')deny('WITNESS_CONFIG_DENIED');
+  this.#c=Object.freeze({...c});
+ }
+ /** Private provider-side methods, no additional wire or signing endpoint.
+  * Reuse the same witness DB, provenance and authority lock.
+  */
+ bindScheduledV6(enrollment:ScheduledWitnessEnrollment,native:ScheduledWitnessNativeBoundary){
+  return bindScheduledWitness(this.#c,enrollment,native);
+ }
+ async exchange(raw:Buffer,peerSpki:string,signal:AbortSignal){
+  if(raw.length<1||raw.length>32768||!hex.test(peerSpki))deny('WITNESS_REQUEST_DENIED');
+  const r=JSON.parse(raw.toString('utf8'));
+  if(!r||typeof r!=='object'||Array.isArray(r)||!raw.equals(Buffer.from(json(r)))||typeof r.nonce!=='string'||!hex.test(r.nonce)||
+     r.authorityId!==this.#c.authorityId||r.storeId!==this.#c.storeId)deny('WITNESS_REQUEST_DENIED');
+  const read=r.action==='READBACK';
+  if(read){exactKeys(r,['authorityId','storeId','action','nonce','domain']);if(r.domain!=='nexowire.lifecycle.witness.readback.v1')deny('WITNESS_DOMAIN_DENIED');}
+  else{if(!['PREPARE_PENDING','COMPARE_APPEND','FREEZE_UNKNOWN'].includes(r.action)||r.domain!=='nexowire.lifecycle.witness.transition.v1')deny('WITNESS_ACTION_DENIED');
+   exactKeys(r,['authorityId','storeId','action','nonce','domain','transition','transitionSha256',...(r.action==='FREEZE_UNKNOWN'?['reason']:[])]);
+   if(r.action==='FREEZE_UNKNOWN'&&(typeof r.reason!=='string'||! /^[A-Z][A-Z0-9_]{0,95}$/.test(r.reason)))deny('WITNESS_REASON_DENIED');
+  }
+  const t=read?undefined:validateWitnessTransition(r.transition,this.#c);
+  if(t){strictScope(t.scope);exactKeys(t,t.kind==='CONSUME'?['kind','scope','leaseId','previous','next']:['kind','scope','leaseId','previous','next','originalConsume','terminal','operator']);
+   if(t.kind==='TERMINAL'){exactKeys(t.operator!,['ownerAccountId','ownerEpoch','directoryHead']);exactKeys(t.terminal!,['outcome','evidenceSha256']);}
+   if(pendingHash(t)!==r.transitionSha256)deny('WITNESS_DIGEST_DENIED');
+  }
+  signal.throwIfAborted();const p=await this.#c.verifyProvenance(signal);
+  if(p?.verified!==true||p.authorityId!==this.#c.authorityId||!Number.isSafeInteger(p.validUntil)||p.validUntil<=Date.now())deny('WITNESS_PROVENANCE_DENIED');
+  const db=await this.#c.pool.connect();let begun=false,committing=false,destroy=false;
+  try{
+   signal.throwIfAborted();await db.query('BEGIN');begun=true;
+   await db.query("SET LOCAL synchronous_commit='on'");await db.query("SET LOCAL statement_timeout='2500ms'");await db.query("SET LOCAL lock_timeout='1500ms'");await db.query("SET LOCAL idle_in_transaction_session_timeout='3000ms'");await db.query('SET LOCAL search_path=pg_catalog,public');
+   const a=(await db.query('SELECT * FROM witness_lifecycle WHERE authority_id=$1 AND store_id=$2 FOR UPDATE',[r.authorityId,r.storeId])).rows[0];
+   if(!a)deny('WITNESS_NOT_ENROLLED');
+   // A missing migration also denies. Scheduled and V3 recovery share the
+   // same authority row; neither may pass an unresolved other operation.
+   if((read||r.action!=='FREEZE_UNKNOWN')&&(await db.query("SELECT attempt_id FROM witness_scheduled_v6_uses WHERE authority_id=$1 AND state<>'TERMINAL' LIMIT 1",[r.authorityId])).rows.length)
+    deny('WITNESS_SCHEDULED_OPERATION_UNRESOLVED');
+   const readNow=async()=>Number((await db.query('SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint AS ms')).rows[0]?.ms);
+   let now=await readNow();
+   if(!Number.isSafeInteger(now)||now<Number(a.max_seen_ms))deny('WITNESS_CLOCK_REWIND');
+   if(typeof a.head!=='string'||!hex.test(a.head)||typeof a.directory_head!=='string'||!hex.test(a.directory_head))deny('WITNESS_CORRUPT');
+   const head={sequence:String(a.sequence),hash:a.head};
+   let state=a.state, next=head, digest=a.transition_sha256;
+   // An unresolved consume must not yield a valid current snapshot after a
+   // revoke or generation change. Lock the same device/delegation rows.
+   if(read&&state==='COMMITTED'&&a.transition&&(a.transition as Transition).kind==='CONSUME'){
+    const s=(a.transition as Transition).scope;
+    const d=(await db.query('SELECT * FROM witness_devices WHERE device_id=$1 FOR UPDATE',[s.deviceId])).rows[0];
+    const g=(await db.query('SELECT * FROM witness_delegations WHERE device_id=$1 FOR UPDATE',[s.deviceId])).rows[0];
+    if(!d||!g||d.state!=='active'||d.owner_id!==s.ownerAccountId||g.owner_id!==s.ownerAccountId||d.epoch!==g.epoch||String(g.generation)!==s.generation||g.session_epoch!==s.sessionEpoch||a.owner_account_id!==s.ownerAccountId||String(a.owner_epoch)!==s.ownerEpoch||a.directory_head!==s.directoryHead)deny('WITNESS_CURRENT_CONSUME_REVOKED');
+   }
+   if(t){
+    const s=t.scope, action=r.action, freeze=action==='FREEZE_UNKNOWN';
+    const op=t.kind==='CONSUME'?s:t.operator!;
+    const d=(await db.query('SELECT * FROM witness_devices WHERE device_id=$1 FOR UPDATE',[s.deviceId])).rows[0];
+    const g=(await db.query('SELECT * FROM witness_delegations WHERE device_id=$1 FOR UPDATE',[s.deviceId])).rows[0];
+    if(!d||!g)deny('WITNESS_DEVICE_NOT_ENROLLED');
+    if(!freeze&&(a.owner_account_id!==op.ownerAccountId||String(a.owner_epoch)!==op.ownerEpoch||a.directory_head!==op.directoryHead||
+       d.state!=='active'||d.owner_id!==op.ownerAccountId||g.owner_id!==op.ownerAccountId||d.epoch!==g.epoch||String(g.generation)!==s.generation||
+       (t.kind==='CONSUME'&&(g.session_epoch!==s.sessionEpoch||s.deadlineMs<=now||s.deadlineMs-now>30000))))deny('WITNESS_STALE_GENERATION_OR_OWNER');
+    await this.#c.verifyTransitionLocked(db,t,peerSpki,signal);
+    signal.throwIfAborted();const checkedNow=await readNow();if(!Number.isSafeInteger(checkedNow)||checkedNow<now)deny('WITNESS_CLOCK_REWIND');now=checkedNow;
+    if(!freeze&&t.kind==='CONSUME'&&s.deadlineMs<=now)deny('WITNESS_LEASE_EXPIRED');
+    const use=(await db.query('SELECT * FROM witness_lifecycle_uses WHERE authority_id=$1 AND lease_id=$2 FOR UPDATE',[s.authorityId,t.leaseId])).rows[0];
+    if(action==='PREPARE_PENDING'){
+     if(state!=='COMMITTED'||!same(head,t.previous))deny('WITNESS_HEAD_OR_PENDING_DENIED');
+     if(t.kind==='CONSUME'){
+      if(use)deny('WITNESS_DUPLICATE_CONSUMPTION');
+      if((await db.query("SELECT lease_id FROM witness_lifecycle_uses WHERE authority_id=$1 AND state<>'TERMINAL' LIMIT 1",[s.authorityId])).rows.length)deny('WITNESS_UNRESOLVED_CONSUMPTION');
+      const inserted=await db.query("INSERT INTO witness_lifecycle_uses(authority_id,lease_id,device_id,installation_lineage_id,resource_id,generation,transaction_sha256,authorization_id,request_id,attempt_id,original_transition,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,'PENDING') ON CONFLICT DO NOTHING RETURNING lease_id",[s.authorityId,t.leaseId,s.deviceId,s.installationLineageId,s.resourceId,s.generation,s.transactionSha256,s.authorizationId,s.requestId,s.attemptId,json(t)]);
+      if(inserted.rows.length!==1)deny('WITNESS_DUPLICATE_CONSUMPTION');
+     }else if(!use||use.state!=='CONSUMED'||!same((use.original_transition as Transition).scope,s)||!same((use.original_transition as Transition).next,t.originalConsume))deny('WITNESS_TERMINAL_ORIGINAL_DENIED');
+     state='PENDING';digest=r.transitionSha256;
+    }else if(action==='COMPARE_APPEND'){
+     if(state!=='PENDING'||digest!==r.transitionSha256||!same(a.transition,t)||!same(head,t.previous)||!use)deny('WITNESS_PENDING_MISMATCH');
+     const consumed=t.kind==='CONSUME';
+     const changed=await db.query("UPDATE witness_lifecycle_uses SET state=$3,terminal_transition=$4::jsonb WHERE authority_id=$1 AND lease_id=$2 AND state=$5 RETURNING lease_id",[s.authorityId,t.leaseId,consumed?'CONSUMED':'TERMINAL',consumed?null:json(t),consumed?'PENDING':'CONSUMED']);
+     if(changed.rows.length!==1)deny('WITNESS_CONSUMPTION_DENIED');
+     state='COMMITTED';next=t.next;
+    }else{
+     // Never overwrite another pending/frozen transition. A freeze arriving
+     // before PREPARE also blocks the late mutation at this exact head.
+     if(!same(head,t.previous)&&!same(head,t.next))deny('WITNESS_FREEZE_HEAD_DENIED');
+     if((state!=='COMMITTED'&&digest!==r.transitionSha256)||(same(head,t.next)&&digest!==r.transitionSha256))deny('WITNESS_FREEZE_CONFLICT');
+     state='FROZEN';digest=r.transitionSha256;
+    }
+    await db.query('UPDATE witness_lifecycle SET sequence=$3,head=$4,state=$5,transition_sha256=$6,transition=$7::jsonb,max_seen_ms=$8 WHERE authority_id=$1 AND store_id=$2',[r.authorityId,r.storeId,next.sequence,next.hash,state,digest,json(t),now]);
+   }else await db.query('UPDATE witness_lifecycle SET max_seen_ms=$3 WHERE authority_id=$1 AND store_id=$2',[r.authorityId,r.storeId,now]);
+   signal.throwIfAborted();if(p.validUntil<=Date.now())deny('WITNESS_PROVENANCE_EXPIRED');
+   if(t&&r.action!=='FREEZE_UNKNOWN'&&t.kind==='CONSUME'&&t.scope.deadlineMs<=Date.now())deny('WITNESS_LEASE_EXPIRED');
+   committing=true;await db.query('COMMIT');begun=false;committing=false;
+   // Even a lost response leaves durable PENDING/CONSUMED/FROZEN. No retry.
+   signal.throwIfAborted();
+   return {domain:r.domain,nonce:r.nonce,requestSha256:sha(raw),snapshot:{authorityId:r.authorityId,storeId:r.storeId,head:next,state,transitionSha256:digest,ownerAccountId:a.owner_account_id,ownerEpoch:String(a.owner_epoch),directoryHead:a.directory_head,issuedMs:now,expiresMs:Math.min(now+2500,p.validUntil)}};
+  }catch(e){if(committing)destroy=true;else if(begun){try{await db.query('ROLLBACK')}catch{destroy=true;}}throw e;}finally{db.release(destroy);}
+ }
+}
+/** Existing readback/transition wire. Key is operator-provisioned, not generated.
+ * mTLS peer pin is configured out of band. READ_FROZEN is deliberately denied
+ * until independent current operator/native history verification is installed.
+ */
+export function createLifecycleWitnessServer(witness:PostgresLifecycleWitness,config:{tls:ServerOptions;peerSpkiSha256:string;signer:KeyObject;signerSpkiSha256:string}){
+ const {signer,peerSpkiSha256,signerSpkiSha256}=config;
+ if(signer.type!=='private'||signer.asymmetricKeyType!=='ed25519'||sha(createPublicKey(signer).export({type:'spki',format:'der'}))!==signerSpkiSha256||!hex.test(peerSpkiSha256))deny('WITNESS_SIGNER_DENIED');
+ return createServer({...config.tls,requestCert:true,rejectUnauthorized:true,minVersion:'TLSv1.3',maxVersion:'TLSv1.3'},async(req,res)=>{
+  const ac=new AbortController(),timer=setTimeout(()=>{ac.abort();req.destroy();},3000);
+  res.once('close',()=>ac.abort());
+  try{
+   const sock=req.socket as TLSSocket,cert=sock.getPeerCertificate();
+   if(!sock.authorized||!cert.raw||sha(new X509Certificate(cert.raw).publicKey.export({type:'spki',format:'der'}))!==peerSpkiSha256||
+      req.method!=='POST'||req.headers['content-type']!=='application/json'||req.headers['transfer-encoding']||req.headers['content-encoding'])deny('WITNESS_PEER_DENIED');
+   const n=Number(req.headers['content-length']);if(!Number.isSafeInteger(n)||n<1||n>32768)deny('WITNESS_SIZE_DENIED');
+   const parts:Buffer[]=[];let size=0;for await(const c of req){const b=Buffer.from(c);size+=b.length;if(size>n)deny('WITNESS_SIZE_DENIED');parts.push(b);}
+   if(!req.complete||size!==n)deny('WITNESS_SIZE_DENIED');
+   const raw=Buffer.concat(parts),r=JSON.parse(raw.toString('utf8'));
+   if(req.url!==(r.action==='READBACK'?'/v1/lifecycle/readback':'/v1/lifecycle/transition'))deny('WITNESS_ROUTE_DENIED');
+   const payload=Buffer.from(json(await witness.exchange(raw,peerSpkiSha256,ac.signal)));
+   ac.signal.throwIfAborted();const body=Buffer.from(JSON.stringify({payload:payload.toString('base64url'),signature:sign(null,payload,signer).toString('base64url')}));
+   if(body.length>32768)deny('WITNESS_REPLY_SIZE_DENIED');
+   res.writeHead(200,{'content-type':'application/json','content-length':body.length,connection:'close'});res.end(body);
+  }catch{if(!res.destroyed&&!res.headersSent){res.writeHead(403,{'content-length':0,connection:'close'});res.end();}}finally{clearTimeout(timer);}
+ });
+}
+
+type ScheduledForwardInput=Parameters<ScheduledAgentV6UseLedger['consumeForward']>[0];
+type ScheduledReleaseInput=Parameters<ScheduledAgentV6UseLedger['consumeRelease']>[0];
+type RegisteredTask=Readonly<Omit<ScheduledAgentV6Binding,'attemptId'|'fenceGeneration'|'fenceSha256'>>;
+type CurrentOwner=Readonly<{ownerAccountId:string;ownerEpoch:string;directoryHead:string;deviceEpoch:string;sessionEpoch:string;delegationGeneration:string}>;
+export type ScheduledWitnessEnrollment=Readonly<CurrentOwner&{task:RegisteredTask;pins:ScheduledAgentV6SignerPins}>;
+type ScheduledNativeReceipt=Readonly<{reservationSha256:string;nativeEvidenceSha256:string}>;
+export type ScheduledWitnessNativeBoundary=Readonly<{
+ // Resolve the existing R4 reservation from independently authenticated
+ // native evidence; no request-supplied pin, reservation, or Boolean permit.
+ verifyForwardLocked:(db:DispatchStoreConnection,input:ScheduledForwardInput,signal:AbortSignal)=>Promise<ScheduledNativeReceipt>;
+ verifyReleaseLocked:(db:DispatchStoreConnection,input:ScheduledReleaseInput,original:Readonly<Record<string,unknown>>,signal:AbortSignal)=>Promise<ScheduledNativeReceipt>;
+ // Exact existing ordinary-writer settlement, authenticated current operator,
+ // archived original native receipt and independently permanent old-op fence.
+ verifyTerminalLocked:(db:DispatchStoreConnection,original:Readonly<Record<string,unknown>>,settlement:OrdinaryWriterSettlement,operatorEvidence:Uint8Array,signal:AbortSignal)=>Promise<CurrentOwner&{terminalEvidenceSha256:string}>;
+}>;
+const registeredTaskFields=['deviceId','installationId','bootEpoch','sourceCommit','taskName','taskDefinitionSha256','principalSid','sessionId','runtimeManifestSha256','launcherSha256','helperSha256','launcherIdentity','helperIdentity'] as const;
+const nonzeroHash=(x:unknown):x is string=>typeof x==='string'&&hex.test(x)&&x!=='0'.repeat(64);
+const exactTask=(b:ScheduledAgentV6Binding)=>b.taskName==='Nexowire Prelogin Agent'||b.taskName==='Nexowire Native Agent'?b.taskName.toLowerCase():deny('SCHEDULED_TASK_SCOPE_DENIED');
+const bindingHash=(b:unknown)=>sha(JSON.stringify(b)); // existing NWJOB6 ledger codec
+function checkNativeReceipt(v:ScheduledNativeReceipt){
+ if(!v||!nonzeroHash(v.reservationSha256)||!nonzeroHash(v.nativeEvidenceSha256))deny('SCHEDULED_NATIVE_RECEIPT_DENIED');
+}
+function bindScheduledWitness(c:LifecycleWitnessConfig,input:ScheduledWitnessEnrollment,native:ScheduledWitnessNativeBoundary){
+ const e=Object.freeze(structuredClone(input)),proof=Object.freeze({...native});
+ exactKeys(e.task,registeredTaskFields);
+ if(!uuid.test(e.ownerAccountId)||!uuid.test(e.deviceEpoch)||!uuid.test(e.sessionEpoch)||!pos.test(e.ownerEpoch)||!pos.test(e.delegationGeneration)||!nonzeroHash(e.directoryHead)||
+    !uuid.test(e.task.deviceId)||!uuid.test(e.task.installationId)||!uuid.test(e.task.bootEpoch)||!['Nexowire Prelogin Agent','Nexowire Native Agent'].includes(e.task.taskName)||
+    !proof||typeof proof.verifyForwardLocked!=='function'||typeof proof.verifyReleaseLocked!=='function'||typeof proof.verifyTerminalLocked!=='function')deny('SCHEDULED_PROVIDER_ENROLLMENT_DENIED');
+ const taskMatch=(b:ScheduledAgentV6Binding)=>{if(!registeredTaskFields.every(k=>b[k]===e.task[k]))deny('SCHEDULED_REGISTERED_TASK_DENIED');};
+ async function currentOwner(db:DispatchStoreConnection,a:Record<string,unknown>,deviceId:string,op:CurrentOwner,terminal=false){
+  const d=(await db.query('SELECT * FROM witness_devices WHERE device_id=$1 FOR UPDATE',[deviceId])).rows[0];
+  const g=(await db.query('SELECT * FROM witness_delegations WHERE device_id=$1 FOR UPDATE',[deviceId])).rows[0];
+  if(!d||!g||(!terminal&&d.state!=='active')||a.owner_account_id!==op.ownerAccountId||String(a.owner_epoch)!==op.ownerEpoch||a.directory_head!==op.directoryHead||
+     d.owner_id!==op.ownerAccountId||g.owner_id!==op.ownerAccountId||d.epoch!==op.deviceEpoch||g.epoch!==op.deviceEpoch||g.session_epoch!==op.sessionEpoch||String(g.generation)!==op.delegationGeneration)
+   deny('SCHEDULED_OWNER_GENERATION_DENIED');
+ }
+ async function sequence(db:DispatchStoreConnection){
+  const row=(await db.query('UPDATE witness_clock SET last_sequence=last_sequence+1 WHERE id=1 RETURNING last_sequence')).rows[0];
+  if(!row||!pos.test(String(row.last_sequence)))return deny('SCHEDULED_WITNESS_CLOCK_DENIED');
+  return String(row.last_sequence);
+ }
+ async function tx<T>(signal:AbortSignal,work:(db:DispatchStoreConnection,a:Record<string,unknown>,now:number)=>Promise<{result:T;deadline:number}>):Promise<T>{
+  signal.throwIfAborted();const p=await c.verifyProvenance(signal);
+  if(p?.verified!==true||p.authorityId!==c.authorityId||!Number.isSafeInteger(p.validUntil)||p.validUntil<=Date.now())deny('SCHEDULED_PROVENANCE_DENIED');
+  const db=await c.pool.connect();let active=false,committing=false,destroy=false;
+  try{
+   signal.throwIfAborted();await db.query('BEGIN');active=true;
+   await db.query("SET LOCAL synchronous_commit='on'");await db.query("SET LOCAL statement_timeout='2500ms'");await db.query("SET LOCAL lock_timeout='1500ms'");await db.query("SET LOCAL idle_in_transaction_session_timeout='3000ms'");await db.query('SET LOCAL search_path=pg_catalog,public');
+   const a=(await db.query('SELECT * FROM witness_lifecycle WHERE authority_id=$1 AND store_id=$2 FOR UPDATE',[c.authorityId,c.storeId])).rows[0];
+   if(!a||a.state!=='COMMITTED'||(await db.query("SELECT lease_id FROM witness_lifecycle_uses WHERE authority_id=$1 AND state<>'TERMINAL' LIMIT 1",[c.authorityId])).rows.length)
+    deny('SCHEDULED_RECOVERY_WITNESS_OCCUPIED');
+   const clock=async()=>Number((await db.query('SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint AS ms')).rows[0]?.ms);
+   const now=await clock();if(!Number.isSafeInteger(now)||now<Number(a.max_seen_ms))deny('SCHEDULED_CLOCK_REWIND');
+   const {result,deadline}=await work(db,a,now);signal.throwIfAborted();
+   const after=await clock();if(!Number.isSafeInteger(after)||after<now||after>=deadline||p.validUntil<=after)deny('SCHEDULED_CLOCK_OR_DEADLINE_CHANGED');
+   await db.query('UPDATE witness_lifecycle SET max_seen_ms=$3 WHERE authority_id=$1 AND store_id=$2',[c.authorityId,c.storeId,after]);
+   signal.throwIfAborted();committing=true;await db.query('COMMIT');active=false;committing=false;
+   // No successful status after an ambiguous delivery or expired commit.
+   signal.throwIfAborted();if(Date.now()>=Math.min(deadline,p.validUntil)||Date.now()<after)deny('SCHEDULED_COMMITTED_STATUS_UNKNOWN');
+   return result;
+  }catch(error){if(committing)destroy=true;else if(active){try{await db.query('ROLLBACK')}catch{destroy=true;}}throw error;}finally{db.release(destroy);}
+ }
+ return Object.freeze({
+  async consumeForward(raw:ScheduledForwardInput,signal:AbortSignal){
+   const input=structuredClone(raw);
+   return tx(signal,async(db,a,now)=>{
+    const r=reviewScheduledAgentV6ForwardEvidence({...input,...e.pins,nowMs:now}),b=r.verifiedBinding,task=exactTask(b);
+    taskMatch(b);await currentOwner(db,a,b.deviceId,e);
+    if((await db.query("SELECT attempt_id FROM witness_scheduled_v6_uses WHERE authority_id=$1 AND state<>'TERMINAL' LIMIT 1",[c.authorityId])).rows.length)deny('SCHEDULED_UNRESOLVED_OPERATION');
+    const old=(await db.query('SELECT MAX(fence_generation) AS generation FROM witness_scheduled_v6_uses WHERE authority_id=$1 AND device_id=$2 AND installation_id=$3 AND task_key=$4',[c.authorityId,b.deviceId,b.installationId,task])).rows[0];
+    if(!old||(old.generation!==null&&BigInt(String(old.generation))>=BigInt(b.fenceGeneration)))deny('SCHEDULED_FENCE_REPLAY_OR_STALE');
+    const native=Object.freeze({...await proof.verifyForwardLocked(db,structuredClone(input),signal)});checkNativeReceipt(native);
+    signal.throwIfAborted();const seq=await sequence(db);
+    const result=await db.query("INSERT INTO witness_scheduled_v6_uses(authority_id,attempt_id,device_id,installation_id,task_key,fence_generation,boot_epoch,binding_sha256,forward_sha256,forward_consumed_at_ms,forward_expires_at_ms,reservation_sha256,forward_evidence_sha256,forward_sequence,delegation_generation,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'FORWARD_CONSUMED') ON CONFLICT DO NOTHING RETURNING attempt_id",[c.authorityId,b.attemptId,b.deviceId,b.installationId,task,b.fenceGeneration,b.bootEpoch,bindingHash(b),r.forwardSha256,now,r.forwardExpiresAtMs,native.reservationSha256,native.nativeEvidenceSha256,seq,e.delegationGeneration]);
+    if(result.rows.length!==1)deny('SCHEDULED_FORWARD_REPLAY');
+    return {deadline:r.forwardExpiresAtMs,result:Object.freeze({attemptId:b.attemptId,forwardSha256:r.forwardSha256,reservationSha256:native.reservationSha256,forwardConsumed:true as const,releaseConsumed:false as const,activationAuthorized:false as const,releaseAuthorized:false as const})};
+   });
+  },
+  async consumeRelease(raw:ScheduledReleaseInput,signal:AbortSignal){
+   const input=structuredClone(raw);
+   return tx(signal,async(db,a,now)=>{
+    const r=reviewScheduledAgentV6Evidence({...input,...e.pins,nowMs:now}),b=r.verifiedBinding,task=exactTask(b);
+    taskMatch(b);await currentOwner(db,a,b.deviceId,e);
+    const row=(await db.query('SELECT * FROM witness_scheduled_v6_uses WHERE authority_id=$1 AND attempt_id=$2 FOR UPDATE',[c.authorityId,b.attemptId])).rows[0];
+    if(!row||row.state!=='FORWARD_CONSUMED'||row.device_id!==b.deviceId||row.installation_id!==b.installationId||row.task_key!==task||String(row.fence_generation)!==String(b.fenceGeneration)||row.boot_epoch!==b.bootEpoch||
+       String(row.delegation_generation)!==e.delegationGeneration||row.binding_sha256!==bindingHash(b)||row.forward_sha256!==r.forwardSha256||Number(row.forward_expires_at_ms)!==r.forwardExpiresAtMs||Number(row.forward_consumed_at_ms)>r.releaseIssuedAtMs||now>=r.forwardExpiresAtMs)
+     deny('SCHEDULED_ORIGINAL_FORWARD_DENIED');
+    const native=Object.freeze({...await proof.verifyReleaseLocked(db,structuredClone(input),Object.freeze(structuredClone(row)),signal)});checkNativeReceipt(native);
+    if(native.reservationSha256!==row.reservation_sha256)deny('SCHEDULED_RESERVATION_DIVERGED');
+    signal.throwIfAborted();const seq=await sequence(db);
+    const result=await db.query("UPDATE witness_scheduled_v6_uses SET state='RELEASE_CONSUMED',release_sha256=$3,assignment_sha256=$4,release_consumed_at_ms=$5,release_evidence_sha256=$6,release_sequence=$7 WHERE authority_id=$1 AND attempt_id=$2 AND state='FORWARD_CONSUMED' RETURNING attempt_id",[c.authorityId,b.attemptId,r.releaseSha256,bindingHash(r.verifiedAssignment),now,native.nativeEvidenceSha256,seq]);
+    if(result.rows.length!==1)deny('SCHEDULED_RELEASE_REPLAY');
+    return {deadline:Math.min(r.forwardExpiresAtMs,r.releaseExpiresAtMs),result:Object.freeze({attemptId:b.attemptId,forwardSha256:r.forwardSha256,releaseSha256:r.releaseSha256,reservationSha256:native.reservationSha256,forwardConsumed:true as const,releaseConsumed:true as const,activationAuthorized:false as const,releaseAuthorized:false as const})};
+   });
+  },
+  async settleTerminal(attemptId:string,raw:OrdinaryWriterSettlement,operatorEvidence:Uint8Array,signal:AbortSignal){
+   const settlement=Object.freeze(structuredClone(raw)),evidence=Buffer.from(operatorEvidence);
+   exactKeys(settlement,['reservationSha256','outcome','terminalEvidenceSha256']);
+   if(!uuid.test(attemptId)||!nonzeroHash(settlement.reservationSha256)||!nonzeroHash(settlement.terminalEvidenceSha256)||!['APPLIED','NO_EFFECT'].includes(settlement.outcome)||evidence.length<32||evidence.length>8192)
+    deny('SCHEDULED_TERMINAL_INPUT_DENIED');
+   return tx(signal,async(db,a,now)=>{
+    const row=(await db.query('SELECT * FROM witness_scheduled_v6_uses WHERE authority_id=$1 AND attempt_id=$2 FOR UPDATE',[c.authorityId,attemptId])).rows[0];
+    if(!row||!['FORWARD_CONSUMED','RELEASE_CONSUMED'].includes(String(row.state))||row.reservation_sha256!==settlement.reservationSha256||
+       (settlement.outcome==='APPLIED'&&row.state!=='RELEASE_CONSUMED')||typeof row.device_id!=='string')deny('SCHEDULED_TERMINAL_ORIGINAL_DENIED');
+    // First lock device in the common order; verifier may inspect original
+    // signed evidence but must not mutate the lock or start another tx.
+    await db.query('SELECT device_id FROM witness_devices WHERE device_id=$1 FOR UPDATE',[row.device_id]);
+    await db.query('SELECT device_id FROM witness_delegations WHERE device_id=$1 FOR UPDATE',[row.device_id]);
+    const op=Object.freeze({...await proof.verifyTerminalLocked(db,Object.freeze(structuredClone(row)),settlement,evidence,signal)});
+    if(op.terminalEvidenceSha256!==settlement.terminalEvidenceSha256)deny('SCHEDULED_TERMINAL_EVIDENCE_DENIED');
+    await currentOwner(db,a,row.device_id,op,true);
+    if(BigInt(op.delegationGeneration)<BigInt(String(row.delegation_generation)))deny('SCHEDULED_TERMINAL_GENERATION_REWIND');
+    signal.throwIfAborted();const seq=await sequence(db);
+    const result=await db.query("UPDATE witness_scheduled_v6_uses SET state='TERMINAL',terminal_outcome=$3,terminal_evidence_sha256=$4,terminal_sequence=$5 WHERE authority_id=$1 AND attempt_id=$2 AND state=$6 RETURNING attempt_id",[c.authorityId,attemptId,settlement.outcome,settlement.terminalEvidenceSha256,seq,row.state]);
+    if(result.rows.length!==1)deny('SCHEDULED_TERMINAL_REPLAY');
+    return {deadline:now+2500,result:Object.freeze({status:'SETTLED' as const,reservationSha256:settlement.reservationSha256,effectAuthorized:false as const})};
+   });
+  }
+ });
+}

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import ts from 'typescript';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
@@ -169,10 +170,14 @@ test('CLI routes prelogin lifecycle separately from interactive Agent',()=>{
 
 test('task shell is fixed Windows PowerShell with bounded noninteractive execution',()=>{
   const source=readFileSync(new URL('../src/agent/windows-prelogin-lifecycle.ts',import.meta.url),'utf8');
-  const start=source.indexOf('function taskShell(script:string):unknown{');
-  const end=source.indexOf('interface TaskProbe',start);
-  const shell=source.slice(start,end);
-  assert.ok(start>0&&end>start);
+  const ast=ts.createSourceFile('windows-prelogin-lifecycle.ts',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);
+  const functions=ast.statements.filter((node):node is ts.FunctionDeclaration=>ts.isFunctionDeclaration(node)&&node.name?.text==='taskShell');
+  assert.equal(functions.length,1);
+  const body=functions[0]?.body;
+  assert.ok(body,'taskShell must have a function body');
+  const shell=body.getText(ast);
+  assert.match(source,/const SYSTEM32='C:\\\\Windows\\\\System32';/);
+  assert.match(source,/const POWERSHELL=SYSTEM32\+'\\\\WindowsPowerShell\\\\v1\.0\\\\powershell\.exe';/);
   assert.match(shell,/spawnSync\(POWERSHELL/);
   assert.match(shell,/NonInteractive/);
   assert.match(shell,/EncodedCommand/);

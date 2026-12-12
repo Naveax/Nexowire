@@ -26,6 +26,7 @@
 #include "windows-ordinary-writer-r6-history.h"
 #include "windows-ordinary-writer-r6-archive.h"
 #include "windows-installer-lifecycle-custody.h"
+#include "windows-installer-stage-retirement.h"
 #include "windows-protected-supervisor.h"
 #include "windows-installer-supervisor-binding.h"
 #pragma comment(lib,"advapi32.lib")
@@ -199,6 +200,44 @@ done:
     return ok&&active()&&stable(f)&&hash_matches(f,p.sha);
 }
 static int deny(const char *code,int status){fputs(code,stderr);fputc('\n',stderr);return status;}
+/* Five-image post-signing readback only. The protected caller independently
+ * pins the signed inventory, host path, build correspondence and signer
+ * policy. This is not a new release-set or a manifest parser. */
+static int review_signed_images(int argc,wchar_t **argv){
+    NX_HELD_FILE originals[5]={0};held_file f[5]={0};
+    publisher_pin pins[5];wchar_t self[PATH_CAP];DWORD n;int rc=4;
+    const wchar_t *names[4]={L"windows-native-installer.exe",
+      L"windows-protected-supervisor-worker.exe",L"nx_recovery_clock.node",L"windows-job-owner.exe"};
+    if(argc!=27)return deny("NATIVE_INSTALLER_SIGNING_INPUT_INVALID",2);
+    n=GetModuleFileNameW(NULL,self,PATH_CAP);
+    if(!n||n>=PATH_CAP||_wcsicmp(self,argv[2]))return deny("NATIVE_INSTALLER_SIGNING_SELF_DENIED",2);
+    deadline=GetTickCount64()+60000;
+    if(!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)||!SetConsoleCtrlHandler(on_ctrl,TRUE))
+        return deny("NATIVE_INSTALLER_PLATFORM_UNVERIFIED",2);
+    for(int i=0;i<5;i++){
+        const wchar_t *p=argv[2+i*5],*name=wcsrchr(p,L'\\');BYTE digest[32];
+        pins[i]=(publisher_pin){argv[3+i*5],argv[4+i*5],argv[5+i*5],argv[6+i*5]};
+        if(!name||!valid_pin(pins[i])||(i<4&&wcscmp(name+1,names[i])))goto done;
+        if(i==4&&wcscmp(name+1,L"windows-protected-supervisor-host.exe"))goto done;
+        for(int j=0;j<32;j++){
+            wchar_t a=pins[i].sha[j*2],b=pins[i].sha[j*2+1];
+            digest[j]=(BYTE)(((a<=L'9'?a-L'0':a-L'a'+10)<<4)|(b<=L'9'?b-L'0':b-L'a'+10));
+        }
+        if(!active()||!nx_v6_hold_file(p,digest,&originals[i]))goto done;
+        f[i].file=originals[i].file;f[i].path=p;f[i].max_bytes=LIMIT;
+        if(!GetFileInformationByHandle(f[i].file,&f[i].id)||!hash_matches(&f[i],pins[i].sha))goto done;
+        for(int j=0;j<i;j++)if(same_id(&f[i].id,&f[j].id)||!wcscmp(pins[i].sha,pins[j].sha))goto done;
+    }
+    for(int i=0;i<5;i++)if(!trusted_signature(&f[i],pins[i]))goto done;
+    for(int i=0;i<5;i++)if(!active()||!nx_v6_recheck_file(&originals[i])||!hash_matches(&f[i],pins[i].sha))goto done;
+    puts("{\"status\":\"five_signed_images_reviewed_status_only\",\"publisherAndTimestampMatched\":true,\"releaseAuthorized\":false,\"executionSafe\":false,\"productionApproved\":false}");
+    rc=0;
+done:
+    for(int i=0;i<5;i++)nx_v6_close_file(&originals[i]);
+    if(rc)return deny("NATIVE_INSTALLER_SIGNING_INTAKE_DENIED",rc);
+    return rc;
+}
+
 /* --review takes explicit independent pins for self, target and rollback.
  * Signed release manifests are checked by the existing-contract review
  * bridge; these native checks do not confer an operating permission.
@@ -209,6 +248,7 @@ int wmain(int argc,wchar_t **argv){
     const ULONGLONG limits[13]={LIMIT,LIMIT,LIMIT,32768,1024,NX_MAX_FILE_BYTES,32768,1024,NX_MAX_FILE_BYTES,8388608,1024,8388608,1024};
     /* No mutation operation has a positive provider in frozen canonical.
      * Never silently substitute Setup.cmd, MSI, PowerShell or an old runtime. */
+    if(argc>=2&&wcscmp(argv[1],L"--review-signed-images")==0)return review_signed_images(argc,argv);
     if(argc==2){
         if(wcscmp(argv[1],L"--install")==0||wcscmp(argv[1],L"--update")==0)
             return deny("NATIVE_INSTALLER_FORWARD_AUTHORITY_REQUIRED",20);

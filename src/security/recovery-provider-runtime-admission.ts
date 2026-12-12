@@ -703,6 +703,23 @@ export class ProtectedRecoveryRuntimeAdmission {
     signal?.throwIfAborted();if(expiry<=this.#clock.checked(operationStart).expiryNow)deny('ISSUANCE_ACK_EXPIRED');
     return Object.freeze({status:'ACK_ISSUED_ONCE_AUDIT_ONLY' as const,issuanceSha256:v.issuanceSha256,effectAuthorized:false as const});
   }
+  /** Bind the existing authenticated client to the existing lifecycle
+   * transaction contract. Exact original bytes are captured once. This
+   * does not expose a signer, permit, terminal authority or prelogin gate.
+   * The separately enrolled native terminal verifier is still required.
+   */
+  bindLifecycleWitnessTransactions(pool:DispatchStorePool,raw:Uint8Array):Pick<IndependentRecoveryBoundary,'admit'|'verifyLocked'|'preparePending'|'compareAndAppend'|'freezeUnknown'|'readback'>{
+    const bytes=Buffer.from(raw),scope=this.#scope(bytes),w=this.#w;
+    const check=(t:Transition)=>{if(!same(t.scope,scope)||t.kind!=='CONSUME')deny('LIFECYCLE_CONSUME_SCOPE_DENIED');};
+    return Object.freeze({
+      admit:async(input:Uint8Array)=>{if(!Buffer.from(input).equals(bytes))return deny('AUTHORIZATION_SCOPE_DENIED');return this.admit(bytes);},
+      verifyLocked:(db:DispatchStoreConnection,s:Scope,h:Head)=>this.verifyLocked(db,bytes,s,h),
+      preparePending:(t:Transition)=>{check(t);return w.preparePending(t);},
+      compareAndAppend:(t:Transition)=>{check(t);return w.compareAndAppend(t);},
+      freezeUnknown:(t:Transition,reason:string)=>{check(t);return w.freezeUnknown(t,reason);},
+      readback:(t:Transition)=>{check(t);return createRecoveryCommitReadback(pool,w).readback(t);}
+    });
+  }
   /** Observe the original committed CONSUME using a fresh service-owned PG
    * transaction and the existing authenticated witness readback. This is
    * status, not a reservation or signed consent. The future issuer must

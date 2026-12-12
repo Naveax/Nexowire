@@ -10,7 +10,7 @@ import {isWindowsProcessElevated} from './privileged-broker.js';
 import {hubBootLifecycleStatus} from '../hub/hub-boot-lifecycle.js';
 import {assertNoPrivilegedNodeStartupFlags,assertWindowsPrivilegedRuntimeTrusted,validatePrivilegedRuntimePaths} from '../security/windows-privileged-runtime-trust.js';
 import {hardenWindowsProgramDataAcl,verifyWindowsPrivateAcl} from '../security/windows-programdata-acl.js';
-import {capturePreloginStageObject,removeFailedPreloginStage} from './windows-prelogin-stage-cleanup.js';
+import {capturePreloginStageObject} from './windows-prelogin-stage-cleanup.js';
 import {inspectProtectedSecretFile,readProtectedSecretFile,writeProtectedSecretFile} from '../security/protected-secret-files.js';
 import {
   WINDOWS_PRELOGIN_AGENT_ROOT,WINDOWS_PRELOGIN_AGENT_STATE_ROOT,
@@ -491,15 +491,16 @@ export async function stageSystemAgentPrelogin():Promise<SystemAgentPreloginStat
     return await systemAgentPreloginStatus();
   }catch(error){
     if(created){
-      try{
-        if(!original)throw Error('PRELOGIN_AGENT_STAGE_CREATION_IDENTITY_UNKNOWN');
-        removeFailedPreloginStage(plan.root,original,recorded,()=>{
-          const observed=queryTaskState();
-          if(observed.installed||observed.state!=='not-installed')throw Error('PRELOGIN_AGENT_TASK_VISIBILITY_UNVERIFIED');
-        },verifyWindowsPrivateAcl);
-      }catch(cleanupError){
-        throw new AggregateError([error,cleanupError],'PRELOGIN_AGENT_STAGING_NEEDS_MANUAL_RECOVERY');
-      }
+      // A pathname snapshot cannot confer deletion custody on Windows.
+      // The protected native owner must have retained the actual creation
+      // HANDLEs and a continuous independent Scheduler/terminal fence.
+      // The original JS creation path has neither; quarantine rather than
+      // invoking pathname unlink/rmdir (even after a successful readback).
+      const reason=original
+        ? 'PRELOGIN_AGENT_ORIGINAL_NATIVE_STAGE_HANDLE_CUSTODY_REQUIRED'
+        : 'PRELOGIN_AGENT_STAGE_CREATION_IDENTITY_UNKNOWN';
+      throw new AggregateError([error,Error(reason)],
+        'PRELOGIN_AGENT_STAGING_NEEDS_MANUAL_RECOVERY');
     }
     throw error;
   }
