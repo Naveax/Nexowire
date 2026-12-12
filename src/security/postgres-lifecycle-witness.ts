@@ -1,9 +1,9 @@
-import {createHash,createPublicKey,sign,type KeyObject,X509Certificate} from 'node:crypto';
+import {createHash,createPublicKey,sign,verify,type KeyObject,X509Certificate} from 'node:crypto';
 import {createServer,type ServerOptions} from 'node:https';
 import type {TLSSocket} from 'node:tls';
 import type {IndependentProvenanceCheck} from '../agent/postgres-monotonic-witness.js';
 import type {DispatchStorePool,DispatchStoreConnection} from '../agent/postgres-broker-dispatch-authority.js';
-import type {Scope,Transition,Head} from './recovery-authority-contract.js';
+import type {Scope,Transition,Head,EffectAck,RecoveryAckBoundary} from './recovery-authority-contract.js';
 import type {OrdinaryWriterSettlement} from './recovery-provider-runtime-admission.js';
 import type {ScheduledAgentV6UseLedger} from '../agent/windows-scheduled-v6-use-ledger.js';
 import {reviewScheduledAgentV6ForwardEvidence,reviewScheduledAgentV6Evidence,type ScheduledAgentV6Binding,type ScheduledAgentV6SignerPins} from '../agent/windows-scheduled-v6-evidence.js';
@@ -53,6 +53,9 @@ export class PostgresLifecycleWitness {
   */
  bindScheduledV6(enrollment:ScheduledWitnessEnrollment,native:ScheduledWitnessNativeBoundary){
   return bindScheduledWitness(this.#c,enrollment,native);
+ }
+ bindRecoveryAck(config:RecoveryAckSignerConfig):RecoveryAckBoundary{
+  return bindRecoveryAck(this.#c,config);
  }
  bindTransferPublication(config:TransferPublicationConfig){
   return bindTransferPublication(this.#c,config);
@@ -424,5 +427,76 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
    return Object.freeze({status:'SETTLED' as const,terminalSha256,effectAuthorized:false as const});
   });
  }
+ });
+}
+
+export type RecoveryAckSignerConfig=Readonly<{
+ primary:DispatchStorePool;signer:KeyObject;signerSpkiSha256:string;
+ // Independently enrolled witness/authorization/native pins must differ.
+ witnessSpkiSha256:string;originalAuthorizationSpkiSha256:string;
+ // Must authenticate live native fence + signer enrollment, on both issuance
+ // and verification. Production composition must supply real verifier.
+ verifyNativeLocked:(db:DispatchStoreConnection,ack:EffectAck,phase:'ISSUE'|'VERIFY')=>Promise<void>;
+}>;
+function bindRecoveryAck(c:LifecycleWitnessConfig,config:RecoveryAckSignerConfig):RecoveryAckBoundary{
+ const cfg=Object.freeze({...config}),pub=createPublicKey(cfg.signer);
+ if(cfg.signer.type!=='private'||cfg.signer.asymmetricKeyType!=='ed25519'||sha(pub.export({format:'der',type:'spki'}))!==cfg.signerSpkiSha256||
+ ![cfg.signerSpkiSha256,cfg.witnessSpkiSha256,cfg.originalAuthorizationSpkiSha256].every(nonzeroHash)||
+ new Set([cfg.signerSpkiSha256,cfg.witnessSpkiSha256,cfg.originalAuthorizationSpkiSha256]).size!==3||
+ cfg.primary===c.pool||typeof cfg.verifyNativeLocked!=='function')deny('ACK_SIGNER_ENROLLMENT_DENIED');
+ function checked(raw:EffectAck){
+  const a=structuredClone(raw);exactKeys(a,['domain','scope','leaseId','head','state','issuedMs','expiresMs']);strictScope(a.scope);exactKeys(a.head,['sequence','hash']);
+  const now=Date.now();
+  if(a.domain!=='nexowire.recovery.consume-ack.v1'||a.state!=='CONSUMED'||a.scope.authorityId!==c.authorityId||a.scope.storeId!==c.storeId||a.scope.signerSpkiSha256!==cfg.originalAuthorizationSpkiSha256||
+   !uuid.test(a.leaseId)||!pos.test(a.head.sequence)||!nonzeroHash(a.head.hash)||!Number.isSafeInteger(a.issuedMs)||!Number.isSafeInteger(a.expiresMs)||a.issuedMs>now||a.expiresMs<=now||a.expiresMs>a.scope.deadlineMs||a.expiresMs-a.issuedMs>30000)deny('ACK_SCOPE_DENIED');
+  return a;
+ }
+ async function locked(a:EffectAck,phase:'ISSUE'|'VERIFY'){
+  const p=await c.verifyProvenance();if(p?.verified!==true||p.authorityId!==c.authorityId||!Number.isSafeInteger(p.validUntil)||p.validUntil<=Date.now())deny('ACK_PROVENANCE_DENIED');
+  const primary=await cfg.primary.connect();let pa=false,pdestroy=false;
+  try{
+   await primary.query('BEGIN');pa=true;
+   await primary.query("SET LOCAL statement_timeout='2500ms'");await primary.query("SET LOCAL idle_in_transaction_session_timeout='3000ms'");
+   const original=(await primary.query('SELECT helper_selection.lock_exact_consume_for_ack($1::jsonb,$2,$3,$4) AS original',[json(a.scope),a.leaseId,a.head.sequence,a.head.hash])).rows[0]?.original;
+   if(!same(original,{leaseId:a.leaseId,state:'ACTIVE',scope:a.scope,head:a.head}))deny('ACK_PRIMARY_DIVERGED');
+   const db=await c.pool.connect();let active=false,committing=false,destroy=false;
+   try{
+    await db.query('BEGIN');active=true;await db.query("SET LOCAL synchronous_commit='on'");await db.query("SET LOCAL statement_timeout='2500ms'");await db.query("SET LOCAL lock_timeout='1500ms'");await db.query("SET LOCAL idle_in_transaction_session_timeout='3000ms'");await db.query('SET LOCAL search_path=pg_catalog,public');
+    const w=(await db.query('SELECT * FROM witness_lifecycle WHERE authority_id=$1 AND store_id=$2 FOR UPDATE',[c.authorityId,c.storeId])).rows[0];
+    if(!w||w.state!=='COMMITTED'||!same(a.head,{sequence:String(w.sequence),hash:w.head})||w.owner_account_id!==a.scope.ownerAccountId||String(w.owner_epoch)!==a.scope.ownerEpoch||w.directory_head!==a.scope.directoryHead)deny('ACK_WITNESS_DIVERGED');
+    const d=(await db.query('SELECT * FROM witness_devices WHERE device_id=$1 FOR UPDATE',[a.scope.deviceId])).rows[0];
+    const g=(await db.query('SELECT * FROM witness_delegations WHERE device_id=$1 FOR UPDATE',[a.scope.deviceId])).rows[0];
+    if(!d||!g||d.state!=='active'||d.owner_id!==a.scope.ownerAccountId||g.owner_id!==a.scope.ownerAccountId||d.epoch!==g.epoch||g.session_epoch!==a.scope.sessionEpoch||String(g.generation)!==a.scope.generation)deny('ACK_GENERATION_DENIED');
+    const use=(await db.query("SELECT * FROM witness_lifecycle_uses WHERE authority_id=$1 AND lease_id=$2 AND operation_kind='V3' FOR UPDATE",[c.authorityId,a.leaseId])).rows[0];
+    if(!use||use.state!=='CONSUMED')deny('ACK_ORIGINAL_DENIED');
+    const t=validateWitnessTransition(use.original_transition as Transition,c);
+    if(t.kind!=='CONSUME'||!same(t.scope,a.scope)||!same(t.next,a.head)||w.transition_sha256!==pendingHash(t)||!same(w.transition,t))deny('ACK_ORIGINAL_DENIED');
+    await cfg.verifyNativeLocked(db,structuredClone(a),phase);checked(a);
+    if(p.validUntil<=Date.now())deny('ACK_PROVENANCE_EXPIRED');
+    const digest=sha(json(a));
+    if(phase==='ISSUE'){
+     const changed=await db.query("UPDATE witness_lifecycle_uses SET ack_issuance_sha256=$3 WHERE authority_id=$1 AND lease_id=$2 AND operation_kind='V3' AND state='CONSUMED' AND ack_issuance_sha256 IS NULL RETURNING lease_id",[c.authorityId,a.leaseId,digest]);
+     if(changed.rows.length!==1)deny('ACK_ALREADY_ISSUED_OR_UNKNOWN');
+    }else if(use.ack_issuance_sha256!==digest)deny('ACK_ISSUANCE_DIVERGED');
+    committing=true;await db.query('COMMIT');active=false;committing=false;
+    // Primary transaction stays locked until the external burn is durable.
+    checked(a);if(p.validUntil<=Date.now())deny('ACK_COMMITTED_UNKNOWN');
+    if(phase==='ISSUE'){
+     const payload=Buffer.from(json(a)),signature=sign(null,payload,cfg.signer);
+     return Buffer.from(json({payload:payload.toString('base64url'),signature:signature.toString('base64url')}));
+    }
+   }catch(e){if(committing)destroy=true;else if(active)try{await db.query('ROLLBACK')}catch{destroy=true;}throw e;}finally{db.release(destroy);}
+  }finally{if(pa)try{await primary.query('ROLLBACK')}catch{pdestroy=true;}primary.release(pdestroy);}
+ }
+ return Object.freeze({
+  async signCommitted(raw:EffectAck){const result=await locked(checked(raw),'ISSUE');if(!result)deny('ACK_SIGNER_DENIED');return result;},
+  async verifyForNativeEffect(bytes:Uint8Array,raw:EffectAck){
+   const a=checked(raw),b=Buffer.from(bytes);if(b.length<1||b.length>32768)deny('ACK_ENVELOPE_DENIED');
+   const env=JSON.parse(b.toString('utf8'));exactKeys(env,['payload','signature']);
+   if(typeof env.payload!=='string'||typeof env.signature!=='string'||!b.equals(Buffer.from(json(env))))deny('ACK_ENVELOPE_DENIED');
+   const payload=Buffer.from(env.payload,'base64url'),sig=Buffer.from(env.signature,'base64url');
+   if(payload.toString('base64url')!==env.payload||sig.toString('base64url')!==env.signature||sig.length!==64||!payload.equals(Buffer.from(json(a)))||!verify(null,payload,pub,sig))deny('ACK_SIGNATURE_DENIED');
+   await locked(a,'VERIFY');
+  }
  });
 }
