@@ -651,10 +651,10 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
     if(mutate){
      if(typeof cfg.authorizePrimaryMutation!=='function'||j.state!=='ACTIVE'||j.pending_id!==p.requestId||Number(j.confirmed_offset)!==p.offset||!['ACTIVE','SETTLED','UNKNOWN','SEALED'].includes(String(claim.state)))deny('TRANSFER_PRIMARY_PENDING_DIVERGED');
      args=[c.authorityId,b.id,p.requestId,b,p,o.target.claim.claimId,sha(l.token),outcome,receipt,publish?commit:null];
-     const issued=(await db.query('SELECT * FROM transfer_authority.challenge_v10_terminal($1::jsonb,$2,$3,$4)',[JSON.stringify(args),terminalSha256,terminal.signedTerminalSha256,o.nativeOperationSha256])).rows[0];
+     const issued=(await db.query('SELECT * FROM transfer_authority.challenge_v11_terminal($1::jsonb,$2,$3,$4,$5)',[JSON.stringify(args),terminalSha256,terminal.signedTerminalSha256,o.nativeOperationSha256,sha(proof)])).rows[0];
      if(typeof issued?.challenge!=='string'||Buffer.byteLength(issued.challenge)>32768||typeof issued.challenge_mac!=='string'||!nonzeroHash(issued.challenge_mac))deny('TRANSFER_PRIMARY_CHALLENGE_DENIED');
      const x=JSON.parse(issued.challenge);
-     if(x.domain!=='nexowire.transfer.primary-mutation.v1'||x.authorityId!==c.authorityId||x.storeId!==c.storeId||x.headSequence!==o.operation.head.sequence||x.headHash!==o.operation.head.hash||!same(x.args,args)||x.terminalSha256!==terminalSha256||x.signedTerminalSha256!==terminal.signedTerminalSha256||x.nativeOperationSha256!==o.nativeOperationSha256||!nonzeroHash(x.nonce)||!Number.isSafeInteger(x.issuedAtMs)||!Number.isSafeInteger(x.expiresAtMs)||x.expiresAtMs-x.issuedAtMs!==2000)deny('TRANSFER_PRIMARY_CHALLENGE_DIVERGED');
+     if(x.domain!=='nexowire.transfer.primary-mutation.v2'||x.authorityId!==c.authorityId||x.storeId!==c.storeId||x.headSequence!==o.operation.head.sequence||x.headHash!==o.operation.head.hash||!same(x.args,args)||x.terminalSha256!==terminalSha256||x.signedTerminalSha256!==terminal.signedTerminalSha256||x.nativeOperationSha256!==o.nativeOperationSha256||x.confirmationProofSha256!==sha(proof)||!nonzeroHash(x.nonce)||!Number.isSafeInteger(x.issuedAtMs)||!Number.isSafeInteger(x.expiresAtMs)||x.expiresAtMs-x.issuedAtMs!==2000)deny('TRANSFER_PRIMARY_CHALLENGE_DIVERGED');
      challenge=issued.challenge;challengeMac=issued.challenge_mac;
     }else{
      if(claim.state!==outcome||j.pending_id!==null||Number(j.confirmed_offset)!==expectedOffset||(publish?(j.state!=='COMPLETE'||!same(j.final_receipt,receipt)||!same(j.final_commit,commit)):(j.state!=='ACTIVE'||j.final_receipt!==null||j.final_commit!==null||(outcome==='APPLIED'&&j.stage_created!==true))))deny('TRANSFER_PRIMARY_READBACK_DIVERGED');
@@ -687,7 +687,7 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
     if(changed.length!==1)deny('TRANSFER_PRIMARY_AUTHORIZATION_REPLAY');
     return mac;
    });
-   signal.throwIfAborted();const changed=(await db.query('SELECT transfer_authority.stage_v10_terminal($1,$2) AS applied',[challenge,permit])).rows[0];
+   signal.throwIfAborted();const changed=(await db.query('SELECT transfer_authority.stage_v11_terminal($1,$2) AS applied',[challenge,permit])).rows[0];
    if(changed?.applied!==true)deny('TRANSFER_PRIMARY_JOB_CAS');
   });
   const result=await primaryTx(db=>external(db,false));
