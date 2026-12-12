@@ -10,7 +10,7 @@ import {request} from 'node:https';
 import {checkServerIdentity} from 'node:tls';
 import {scheduledAgentV6ForwardSigningBytes} from '../../src/agent/windows-scheduled-v6-evidence.js';
 import {finalTransferSigningBytes} from '../../src/agent/native-transfer-publisher.js';
-import {reviewTransferOperationLocked} from '../../src/security/transfer-operation-intent.js';
+import {reviewTransferOperationLocked,reviewTransferDiscoveryLocked} from '../../src/security/transfer-operation-intent.js';
 import {transferNativeClaimDigest} from '../../src/security/protected-transfer-authority.js';
 import {PostgresLifecycleWitness,createLifecycleWitnessServer,decodeTransferReceiptCompositionV1} from '../../src/security/postgres-lifecycle-witness.js';
 import {ProtectedRecoveryWitnessReadback,createRecoveryCommitReadback,witnessCanonicalJson as json} from '../../src/security/recovery-provider-readback.js';
@@ -106,7 +106,9 @@ test('real PG witness, existing CAS and restore divergence',async()=>{
   o.operation=original.operationCandidate;target.operationIntentSha256=o.operation.intentSha256;
   const originalSig=sign(null,Buffer.from(json(o)),evidence.privateKey);
   let terminalProof,confirmProof;
-  const provider=f.backend.bindTransferPublication({primarySettlement:settlementPool,targetSigner:signer(tk),receiptSigner:signer(rk),
+  const discoveryProofs=new Map();
+  const authorizeDiscovery=(o,i)=>discoveryProofs.set(sha(json([o,i])),sign(null,Buffer.from(json([o,i])),evidence.privateKey));
+  const provider=f.backend.bindTransferPublication({primarySettlement:settlementPool,discovery:{sourceSigner:signer(evidence),verifyOriginalLocked:async(_db,o,i)=>{const proof=discoveryProofs.get(sha(json([o,i])));if(!proof||!verify(null,Buffer.from(json([o,i])),evidence.publicKey,proof))throw Error('LAB_DISCOVERY_ORIGINAL_DENIED');}},targetSigner:signer(tk),receiptSigner:signer(rk),
     verifyOriginalLocked:async(_db,original)=>{if(!verify(null,Buffer.from(json(original)),evidence.publicKey,originalSig))throw Error('LAB_ORIGINAL_DENIED');},
     verifyTerminalLocked:async(_db,_original,terminal,proof)=>{if(!verify(null,Buffer.from(json(terminal)),evidence.publicKey,proof))throw Error('LAB_TERMINAL_DENIED');},
     confirmTerminalLocked:async(_db,_original,terminal,proof)=>{if(!verify(null,Buffer.from(json(['CONFIRM',terminal])),evidence.publicKey,proof))throw Error('LAB_CONFIRM_DENIED');}
@@ -134,7 +136,7 @@ test('real PG witness, existing CAS and restore divergence',async()=>{
    const proof=proofsFor({outcome,...terminalBase,stageIdentitySha256:stageAfterSha256,writeEvidenceSha256:e?sha(e.payload):null});
    const result=await provider.prepareWriteOrNoEffect(o,outcome,e?.pub??null,stageAfterSha256,proof.terminalProof,signal());assert.equal(result.terminalSha256,proof.terminalSha256);return {...proof,bytes:null};
   }
-  return {f,b,p,o,provider,review,primary,prepare,reserve:()=>primary(db=>provider.reserveReviewed(db,review,o,signal())),rows:async()=>({claim:(await admin.query('SELECT * FROM transfer_authority.claims WHERE request_id=$1',[p.requestId])).rows[0],job:(await admin.query('SELECT * FROM transfer_authority.jobs WHERE id=$1',[b.id])).rows[0]}),settle:q=>provider.settlePrimary(o,q.terminalSha256,q.bytes,q.confirmProof,signal()),confirm:q=>provider.confirmPrimary(o,q.terminalSha256,q.bytes,q.confirmProof,signal())};
+  return {f,b,p,o,provider,review,primary,prepare,authorizeDiscovery,reserve:()=>primary(db=>provider.reserveReviewed(db,review,o,signal())),rows:async()=>({claim:(await admin.query('SELECT * FROM transfer_authority.claims WHERE request_id=$1',[p.requestId])).rows[0],job:(await admin.query('SELECT * FROM transfer_authority.jobs WHERE id=$1',[b.id])).rows[0]}),settle:q=>provider.settlePrimary(o,q.terminalSha256,q.bytes,q.confirmProof,signal()),confirm:q=>provider.confirmPrimary(o,q.terminalSha256,q.bytes,q.confirmProof,signal())};
   }
   const a=await fixture();
   await a.reserve();const ap=await a.prepare();
@@ -178,6 +180,33 @@ test('real PG witness, existing CAS and restore divergence',async()=>{
   assert.throws(()=>decodeTransferReceiptCompositionV1(malformed));
   assert.throws(()=>decodeTransferReceiptCompositionV1(Buffer.from(JSON.stringify(sample,null,2))));
   assert.throws(()=>decodeTransferReceiptCompositionV1(Buffer.from(JSON.stringify(sample).replace('"epoch":1','"epoch":1,"epoch":1'))));ok('noncanonical and lossy UTF8 receipts denied');
-  assert.equal(passed,12);console.log('NX03_V8_NEW 12 PASS; LAB_EVIDENCE_ONLY');
+  const z=await fixture(),zr=z.review.source.registration;
+  await ext.query("INSERT INTO witness_devices(device_id,owner_id,epoch,generation,state) VALUES($1,$2,$3,1,'active')",[zr.deviceId,zr.ownerAccountId,zr.deviceEpoch]);
+  await ext.query("INSERT INTO witness_delegations(device_id,owner_id,epoch,session_epoch,generation,max_seen_ms) VALUES($1,$2,$3,$4,1,0)",[zr.deviceId,zr.ownerAccountId,zr.deviceEpoch,zr.sessionEpoch]);
+  const i={authorityId:z.review.authorityId,storeId:z.review.storeId,tenantId:z.review.tenantId,head:z.review.head,source:z.review.source,target:z.review.target,actorDeviceId:zr.deviceId,actorPrincipalSha256:z.review.source.principalSha256,actorNativeIdentitySha256:z.review.source.nativeIdentitySha256,targetReceiptSignerSpkiSha256:z.review.targetReceiptSignerSpkiSha256,scope:{ownerId:z.b.ownerId,projectId:z.b.projectId,sourceDeviceId:z.b.sourceDeviceId,targetDeviceId:z.b.targetDeviceId},sourcePath:z.b.sourcePath,targetPath:z.b.targetPath,operationId:uid(),operationNonce:sha(uid()),maxHashBytes:4096};
+  const op=await z.primary(db=>reviewTransferDiscoveryLocked(db,i));
+  const original={operation:op.operationCandidate,installationId:zr.installationId,installationLineageId:zr.installationLineageId,nativeOwnerSha256:i.actorNativeIdentitySha256,nativeOperationSha256:sha(uid()),reservationSha256:sha(uid())};
+  z.authorizeDiscovery(original,i);
+  const counts=async()=> (await admin.query('SELECT (SELECT count(*) FROM transfer_authority.jobs) AS jobs,(SELECT count(*) FROM transfer_authority.claims) AS claims')).rows[0];
+  const before=await counts();
+  await assert.rejects(z.primary(db=>z.provider.reserveDiscoveryReviewed(db,i,{...original,nativeOperationSha256:sha(uid())},signal())),/LAB_DISCOVERY_ORIGINAL_DENIED/);
+  await z.primary(db=>z.provider.reserveDiscoveryReviewed(db,i,original,signal()));
+  await assert.rejects(z.reserve(),/OCCUPIED/);await assert.rejects(z.f.w.current());
+  assert.deepEqual(await counts(),before);ok('pre-job discovery reserves original source scope and excludes other writers without new job');
+  const x={scope:{authorityId:i.authorityId,storeId:i.storeId,tenantId:i.tenantId,deviceId:zr.deviceId,registrationSha256:zr.registrationSha256,principalSha256:i.actorPrincipalSha256,nativeIdentitySha256:i.actorNativeIdentitySha256,participantSignerSpkiSha256:pin(evidence.publicKey),head:i.head},operationId:i.operationId,operationNonce:i.operationNonce,operationIntentSha256:original.operation.intentSha256,kind:'DISCOVERY',sourcePath:i.sourcePath,jobId:null,epoch:null,leaseSha256:null,versionSha256:sha(uid()),size:0,offset:0,length:0,sha256:sha(''),prefixSha256:null,pendingSha256:null,extent:null,maxHashBytes:i.maxHashBytes};
+  const sv=[x.scope.authorityId,x.scope.storeId,x.scope.tenantId,x.scope.deviceId,x.scope.registrationSha256,x.scope.principalSha256,x.scope.nativeIdentitySha256,x.scope.participantSignerSpkiSha256,x.scope.head.sequence,x.scope.head.hash];
+  const nowD=Date.now(),payload=Buffer.from(JSON.stringify(['nexowire.transfer.source-evidence.v1','TRANSFER_SOURCE',sv,pin(evidence.publicKey),x.kind,x.operationId,x.operationNonce,x.operationIntentSha256,x.sourcePath,x.jobId,x.epoch,x.leaseSha256,x.versionSha256,x.size,x.offset,x.length,x.sha256,x.prefixSha256,x.pendingSha256,x.extent,x.maxHashBytes,nowD,nowD+2000]));
+  const env={payload:payload.toString('base64url'),signature:sign(null,payload,evidence.privateKey).toString('base64url')};
+  const terminal={outcome:'NO_EFFECT',reservationSha256:original.reservationSha256,operationSha256:original.operation.intentSha256,nativeOwnerSha256:original.nativeOwnerSha256,nativeOperationSha256:original.nativeOperationSha256,discoveryEvidenceSha256:sha(payload),sourceVersionSha256:x.versionSha256,size:x.size,sha256:x.sha256};
+  const proof=sign(null,Buffer.from(json(terminal)),evidence.privateKey);
+  const settle=(expected,pr)=>z.primary(db=>z.provider.settleDiscoveryReviewed(db,i,original,expected,env,pr,signal()));
+  await assert.rejects(settle({...x,operationNonce:sha(uid())},proof));
+  await assert.rejects(settle(x,Buffer.alloc(64)),/LAB_TERMINAL_DENIED/);
+  assert.equal((await z.f.uses())[0].state,'PENDING');ok('discovery wrong original and terminal proof retain pending');
+  const result=await settle(x,proof);
+  assert.equal(result.jobAuthorized,false);assert.equal(result.releaseAuthorized,false);assert.equal(result.effectAuthorized,false);
+  assert.equal((await z.f.uses())[0].state,'TERMINAL');assert.deepEqual(await counts(),before);
+  await assert.rejects(settle(x,proof));ok('authenticated discovery terminal is status only; no job or claim fabricated');
+  assert.equal(passed,15);console.log('NX03_V8_NEW 15 PASS; LAB_EVIDENCE_ONLY');
  }finally{for(const s of servers){s.closeAllConnections();await new Promise(r=>s.close(r));}for(const p of pools)await p.end();}
 });
