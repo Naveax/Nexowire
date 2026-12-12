@@ -1,0 +1,77 @@
+name: AI04 mapped executable page coverage delta
+on:
+  push:
+    branches: ['agent/nx-04-mapped-image-trust-20261212']
+    paths: ['.github/workflows/ai04-mapped-image-page-coverage.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ai04-mapped-page-coverage-8298d174
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 8298d1746bd190e19d7e429fe562a4dbe6119d23
+          persist-credentials: false
+      - name: Exact mapped-image source and MSVC build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse HEAD).Trim() -cne '8298d1746bd190e19d7e429fe562a4dbe6119d23' -or (git rev-parse 'HEAD^{tree}').Trim() -cne '65b2a7bbb7a576cf7a188b32450d0b920c2682a4'){throw 'SOURCE_MISMATCH'}
+          $pins=@{
+            'native/windows-mapped-image-trust.c'='8fa8e0976e46e5fe14888d20a5e303d5850a95a9'
+            'native/windows-mapped-image-trust.h'='d041def8ca5dd23c108421d19e426be7d93863ee'
+            'test/ai04/mapped-image-fixture-dll.c'='911227058c5e9698c6f6362a555fc8ae11f87328'
+            'test/ai04/mapped-image-trust-native.c'='b4cf17a0ddbcd09f150ce8f05db3a12351d413e9'
+          }
+          foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p] -or (git hash-object "--path=$p" $p).Trim() -cne $pins[$p]){throw "BLOB_MISMATCH $p"}}
+          $out=Join-Path $env:RUNNER_TEMP 'nx04-mapped-page-evidence'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          "NX04_EVIDENCE=$out" >> $env:GITHUB_ENV
+          [ordered]@{source=(git rev-parse HEAD).Trim();tree=(git rev-parse 'HEAD^{tree}').Trim();workflow=$env:GITHUB_WORKFLOW_SHA;run=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;productionAuthorized=$false;signedProvider=$false} | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $out 'provenance.json')
+          $vswhere=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(-not $vs){throw 'MSVC_MISSING'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $flags='/nologo /W4 /WX /MT /O2 /utf-8 /GS /guard:cf'
+          $link='/link /GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA'
+          $batch=Join-Path $out 'build.cmd'
+          $cmds=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /LD /Fo:"'+(Join-Path $out 'dll.obj')+'" /Fe:"'+(Join-Path $out 'fixture.dll')+'" "test\ai04\mapped-image-fixture-dll.c" '+$link),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fe:"'+(Join-Path $out 'mapped.exe')+'" "native\windows-mapped-image-trust.c" "test\ai04\mapped-image-trust-native.c" bcrypt.lib '+$link),
+            'exit /b %errorlevel%')
+          [IO.File]::WriteAllLines($batch,[string[]]$cmds,[Text.Encoding]::ASCII)
+          & cmd.exe /d /c $batch
+          if($LASTEXITCODE -ne 0){throw 'NATIVE_LINK_FAILED'}
+      - name: Actual mapped executable page cases
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=$env:NX04_EVIDENCE
+          & (Join-Path $out 'mapped.exe') (Join-Path $out 'fixture.dll') (Join-Path $out 'identical-copy.dll') | Tee-Object -FilePath (Join-Path $out 'mapped.tap')
+          if($LASTEXITCODE -ne 0){throw 'NATIVE_MAPPED_TEST_FAILED'}
+          $tap=Get-Content -LiteralPath (Join-Path $out 'mapped.tap') -Raw
+          if(([regex]::Matches($tap,'(?m)^NX_MAPPED_PASS ')).Count -ne 13 -or $tap -notmatch 'NX_MAPPED_TOTAL 13' -or $tap -match 'NX_MAPPED_FAIL'){throw 'MAPPED_COUNT'}
+      - name: Evidence manifest
+        if: always()
+        shell: pwsh
+        run: |
+          if($env:NX04_EVIDENCE -and (Test-Path $env:NX04_EVIDENCE)){
+            Get-ChildItem $env:NX04_EVIDENCE -File | Where-Object {$_.Extension -in '.tap','.json','.exe','.dll'} | ForEach-Object {[ordered]@{name=$_.Name;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant();bytes=$_.Length}} | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $env:NX04_EVIDENCE 'manifest.json')
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai04-mapped-page-coverage-windows
+          path: |
+            ${{ runner.temp }}/nx04-mapped-page-evidence/*.tap
+            ${{ runner.temp }}/nx04-mapped-page-evidence/*.json
+            ${{ runner.temp }}/nx04-mapped-page-evidence/*.exe
+            ${{ runner.temp }}/nx04-mapped-page-evidence/*.dll
+          if-no-files-found: warn
+          retention-days: 7
