@@ -359,6 +359,9 @@ export type TransferPublicationConfig=Readonly<{
  // V8 primary settlement is explicitly provisioned separately; the V7
  // historical adapter cannot confirm a V8 reservation.
  primarySettlement?:DispatchStorePool;
+ // Independent issuer owns the channel key, never the SQL settlement login.
+ // It authenticates the SQL challenge and the existing signed terminal proof.
+ authorizePrimaryMutation?:(db:DispatchStoreConnection,request:Readonly<{challenge:string;challengeMac:string;args:readonly unknown[];original:Readonly<Record<string,unknown>>;terminal:Readonly<Record<string,unknown>>;confirmationProof:Uint8Array}>,signal:AbortSignal)=>Promise<string>;
  // Resolve against actual original locked primary grant/job/claim + existing
  // reviewTransferOperationLocked and independently registered native owner.
  // The trusted caller owns that primary transaction; no request-derived enrollment.
@@ -635,7 +638,7 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
     if(row.primary_settlement_required!==true||row.state!=='CONSUMED'||!same(row.original_transition,v)||!terminal||sha(json(terminal))!==terminalSha256)deny('TRANSFER_PRIMARY_TERMINAL_DIVERGED');
     await cfg.confirmTerminalLocked(wdb,Object.freeze(structuredClone(v)),Object.freeze(structuredClone(terminal)),proof,signal);signal.throwIfAborted();
     if(mutate&&row.primary_stage_started===true)deny('TRANSFER_PRIMARY_STAGE_UNKNOWN_RECONCILE_ONLY');
-    if(!mutate&&row.primary_stage_started!==true)deny('TRANSFER_PRIMARY_STAGE_NOT_STARTED');
+    if(!mutate&&(row.primary_stage_started!==true||!nonzeroHash(row.primary_authorization_sha256)))deny('TRANSFER_PRIMARY_AUTHORIZATION_NOT_STARTED');
     const {j,claim}=await lockedRows(db);
     const outcome=terminal.outcome,publish=p.kind==='publish'&&outcome==='APPLIED';
     if(!['APPLIED','NO_EFFECT'].includes(String(outcome))||(publish?(bytes===null||sha(bytes)!==terminal.receiptBytesSha256):bytes!==null))deny('TRANSFER_PRIMARY_RECEIPT_DIVERGED');
@@ -644,11 +647,15 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
     // No new random commit identity can be minted on a retry/readback.
     const commit:LargeTransferCommit={jobId:b.id,requestId:p.requestId,epoch:p.epoch,sha256:b.sha256,commitId:p.requestId};
     const expectedOffset=p.kind==='write'&&outcome==='APPLIED'?p.offset+p.length:p.offset;
-    if(mutate&&claim.state!==outcome){
-     if(j.state!=='ACTIVE'||j.pending_id!==p.requestId||Number(j.confirmed_offset)!==p.offset||!['ACTIVE','SETTLED','UNKNOWN','SEALED'].includes(String(claim.state)))deny('TRANSFER_PRIMARY_PENDING_DIVERGED');
-     // Dedicated EXECUTE-only primary role, not the legacy writer path.
-     const changed=(await db.query('SELECT transfer_authority.stage_v8_terminal($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9::jsonb,$10::jsonb) AS applied',[c.authorityId,b.id,p.requestId,JSON.stringify(b),JSON.stringify(p),o.target.claim.claimId,sha(l.token),outcome,JSON.stringify(receipt),JSON.stringify(publish?commit:null)])).rows[0];
-     if(changed?.applied!==true)deny('TRANSFER_PRIMARY_JOB_CAS');
+    let challenge:string|null=null,challengeMac:string|null=null,args:readonly unknown[]|null=null;
+    if(mutate){
+     if(typeof cfg.authorizePrimaryMutation!=='function'||j.state!=='ACTIVE'||j.pending_id!==p.requestId||Number(j.confirmed_offset)!==p.offset||!['ACTIVE','SETTLED','UNKNOWN','SEALED'].includes(String(claim.state)))deny('TRANSFER_PRIMARY_PENDING_DIVERGED');
+     args=[c.authorityId,b.id,p.requestId,b,p,o.target.claim.claimId,sha(l.token),outcome,receipt,publish?commit:null];
+     const issued=(await db.query('SELECT * FROM transfer_authority.challenge_v10_terminal($1::jsonb,$2,$3,$4)',[JSON.stringify(args),terminalSha256,terminal.signedTerminalSha256,o.nativeOperationSha256])).rows[0];
+     if(typeof issued?.challenge!=='string'||Buffer.byteLength(issued.challenge)>32768||typeof issued.challenge_mac!=='string'||!nonzeroHash(issued.challenge_mac))deny('TRANSFER_PRIMARY_CHALLENGE_DENIED');
+     const x=JSON.parse(issued.challenge);
+     if(x.domain!=='nexowire.transfer.primary-mutation.v1'||x.authorityId!==c.authorityId||x.storeId!==c.storeId||x.headSequence!==o.operation.head.sequence||x.headHash!==o.operation.head.hash||!same(x.args,args)||x.terminalSha256!==terminalSha256||x.signedTerminalSha256!==terminal.signedTerminalSha256||x.nativeOperationSha256!==o.nativeOperationSha256||!nonzeroHash(x.nonce)||!Number.isSafeInteger(x.issuedAtMs)||!Number.isSafeInteger(x.expiresAtMs)||x.expiresAtMs-x.issuedAtMs!==2000)deny('TRANSFER_PRIMARY_CHALLENGE_DIVERGED');
+     challenge=issued.challenge;challengeMac=issued.challenge_mac;
     }else{
      if(claim.state!==outcome||j.pending_id!==null||Number(j.confirmed_offset)!==expectedOffset||(publish?(j.state!=='COMPLETE'||!same(j.final_receipt,receipt)||!same(j.final_commit,commit)):(j.state!=='ACTIVE'||j.final_receipt!==null||j.final_commit!==null||(outcome==='APPLIED'&&j.stage_created!==true))))deny('TRANSFER_PRIMARY_READBACK_DIVERGED');
     }
@@ -659,13 +666,32 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
      const changed=(await wdb.query("UPDATE witness_lifecycle_uses SET state='TERMINAL',terminal_transition=pending_terminal,pending_terminal=NULL WHERE authority_id=$1 AND lease_id=$2 AND state='CONSUMED' AND primary_settlement_required=true RETURNING lease_id",[c.authorityId,p.requestId])).rows;
      if(changed.length!==1)deny('TRANSFER_PRIMARY_CONFIRM_CAS');
     }
-    return Object.freeze({status:mutate?'PRIMARY_STAGED':'PRIMARY_CONFIRMED',outcome,terminalSha256,commit:publish?commit:null,effectAuthorized:false as const,releaseAuthorized:false as const});
+    return Object.freeze({status:mutate?'PRIMARY_STAGED':'PRIMARY_CONFIRMED',outcome,terminalSha256,commit:publish?commit:null,effectAuthorized:false as const,releaseAuthorized:false as const,challenge,challengeMac,args});
    });
   }
   // Reconciliation can observe a previously committed exact primary result;
   // never dispatches an effect or retries an ambiguous native operation.
-  if(!readbackOnly)await primaryTx(db=>external(db,true));
-  return primaryTx(db=>external(db,false));
+  if(!readbackOnly)await primaryTx(async db=>{
+   const staged=await external(db,true);
+   const {challenge,challengeMac,args}=staged;
+   if(!challenge||!challengeMac||!args||!cfg.authorizePrimaryMutation)deny('TRANSFER_PRIMARY_AUTHORIZATION_REQUIRED');
+   // The stage burn has COMMITTED in the independent witness before any
+   // authorization is released. A lost response is never reissued.
+   const permit=await tx(signal,async wdb=>{
+    const row=await record(wdb,p.requestId),terminal=row.pending_terminal as Readonly<Record<string,unknown>>;
+    if(row.state!=='CONSUMED'||row.primary_stage_started!==true||row.primary_authorization_sha256!==null||!same(row.original_transition,v)||!terminal||sha(json(terminal))!==terminalSha256)deny('TRANSFER_PRIMARY_AUTHORIZATION_REPLAY');
+    await cfg.confirmTerminalLocked(wdb,Object.freeze(structuredClone(v)),Object.freeze(structuredClone(terminal)),proof,signal);signal.throwIfAborted();
+    const mac=await cfg.authorizePrimaryMutation!(wdb,Object.freeze({challenge,challengeMac,args:Object.freeze(structuredClone(args)),original:Object.freeze(structuredClone(v)),terminal:Object.freeze(structuredClone(terminal)),confirmationProof:Buffer.from(proof)}),signal);
+    if(typeof mac!=='string'||!nonzeroHash(mac))deny('TRANSFER_PRIMARY_AUTHORIZATION_DENIED');
+    const changed=(await wdb.query("UPDATE witness_lifecycle_uses SET primary_authorization_sha256=$3 WHERE authority_id=$1 AND lease_id=$2 AND state='CONSUMED' AND primary_stage_started AND primary_authorization_sha256 IS NULL RETURNING lease_id",[c.authorityId,p.requestId,sha(challenge)])).rows;
+    if(changed.length!==1)deny('TRANSFER_PRIMARY_AUTHORIZATION_REPLAY');
+    return mac;
+   });
+   signal.throwIfAborted();const changed=(await db.query('SELECT transfer_authority.stage_v10_terminal($1,$2) AS applied',[challenge,permit])).rows[0];
+   if(changed?.applied!==true)deny('TRANSFER_PRIMARY_JOB_CAS');
+  });
+  const result=await primaryTx(db=>external(db,false));
+  return Object.freeze({status:result.status,outcome:result.outcome,terminalSha256:result.terminalSha256,commit:result.commit,effectAuthorized:false as const,releaseAuthorized:false as const});
  },
  // Native owner callback correspondence only, invoked over the existing
  // protected host composition. Never use the returned object as a BOOL
