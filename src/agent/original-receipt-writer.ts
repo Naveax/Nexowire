@@ -1,3 +1,5 @@
+import {createHash} from 'node:crypto';
+import {assertTransferReceiptExtentV1} from './transfer-receipt-cap.js';
 import {fstat,read,write,fsync,type BigIntStats} from 'node:fs';
 import type {LargeTransferBinding,LargeTransferIntent,LargeTransferFinalReceipt} from '../mcp/durable-large-transfer.js';
 
@@ -46,7 +48,7 @@ export class OriginalReceiptWriter {
       if(!Number.isSafeInteger(raw.fd)||raw.fd<0||raw.pid!==process.pid||typeof raw.handle!=='bigint'||raw.handle<=0n||typeof raw.creation100ns!=='bigint'||raw.creation100ns<=0n||!Number.isSafeInteger(raw.session)||raw.session<0||typeof raw.volumeSerial!=='bigint'||!Buffer.isBuffer(raw.fileId)||raw.fileId.length!==16)throw Error('TRANSFER_ORIGINAL_WRITER_IDENTITY_DENIED');
       const fd=raw.fd,identity=Object.freeze({handle:raw.handle,pid:raw.pid,creation100ns:raw.creation100ns,session:raw.session,volumeSerial:raw.volumeSerial,fileId:raw.fileId.toString('hex')});
       this.#identity=identity;this.#native.assertLive();
-      await this.#host.capture(b,p,identity);this.#native.assertLive();this.#phase='captured';
+      await this.#host.capture(b,p,identity);if(this.#phase!=='pending')throw Error('TRANSFER_ORIGINAL_WRITER_NOT_LIVE');this.#native.assertLive();this.#phase='captured';
       const live=()=>{if(this.#phase!=='captured')throw Error('TRANSFER_ORIGINAL_WRITER_NOT_LIVE');this.#native.assertLive();};
       return Object.freeze({
         stat:async(_options:{bigint:true}):Promise<BigIntStats>=>{live();const s=await new Promise<BigIntStats>((ok,no)=>fstat(fd,{bigint:true},(e,v)=>e?no(e):ok(v)));live();return s;},
@@ -58,18 +60,33 @@ export class OriginalReceiptWriter {
   }
   quarantine(){if(this.#phase!=='finished')this.#phase='unknown';}
   async adopt(r:Readonly<LargeTransferFinalReceipt>,extent:number,sha256:string){
-    if(this.#phase!=='captured'||!this.#binding||!this.#intent||!this.#identity||!Object.isFrozen(r)||!Number.isSafeInteger(extent)||extent<1||extent>16384||!/^[a-f0-9]{64}$/.test(sha256))throw Error('TRANSFER_ORIGINAL_WRITER_ADOPTION_DENIED');
+    if(this.#phase!=='captured'||!this.#binding||!this.#intent||!this.#identity||!Object.isFrozen(r)||!/^[a-f0-9]{64}$/.test(sha256))throw Error('TRANSFER_ORIGINAL_WRITER_ADOPTION_DENIED');
+    try{
+      assertTransferReceiptExtentV1(extent);
+      const bytes=Buffer.from(JSON.stringify(r),'utf8');
+      if(bytes.length!==extent||createHash('sha256').update(bytes).digest('hex')!==sha256)throw Error('TRANSFER_ORIGINAL_WRITER_BYTES_MISMATCH');
+    }catch(e){this.#phase='unknown';throw e;}
     this.#phase='pending';
-    try{this.#native.assertLive();await this.#host.adopt(this.#binding,this.#intent,this.#identity,r,extent,sha256);this.#native.assertLive();this.#sha=sha256;this.#phase='adopted';}
+    try{this.#native.assertLive();await this.#host.adopt(this.#binding,this.#intent,this.#identity,r,extent,sha256);if(this.#phase!=='pending')throw Error('TRANSFER_ORIGINAL_WRITER_NOT_LIVE');this.#native.assertLive();this.#sha=sha256;this.#phase='adopted';}
     catch(e){this.#phase='unknown';throw e;}
+  }
+  /** Exact original scalar operation, never merely the current request ID. */
+  #matches(b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>){
+    const x=this.#binding,y=this.#intent;
+    return !!x&&!!y&&(['ownerId','projectId','sourceDeviceId','targetDeviceId','id','sourcePath','targetPath','stagePath','size','sha256'] as const).every(k=>x[k]===b[k])&&
+      (['kind','requestId','epoch','offset','length','sha256','dispatched'] as const).every(k=>y[k]===p[k]);
+  }
+  assertReady(){if(this.#phase!=='empty')throw Error('TRANSFER_ORIGINAL_WRITER_NOT_READY');}
+  assertFinished(b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>){
+    if(this.#phase!=='finished'||!this.#matches(b,p))throw Error('TRANSFER_ORIGINAL_WRITER_FINISH_UNCONFIRMED');
   }
   /** Called by the existing admitted effect owner ONLY after its durable
    * settlement continuation, not by receipt persistence. Host finish itself
    * still verifies the original remote slot; close only AFTER its ACK. */
-  async finish(){
-    if(this.#phase!=='adopted'||!this.#binding||!this.#intent||!this.#identity||!this.#sha)throw Error('TRANSFER_ORIGINAL_WRITER_FINISH_DENIED');
+  async finish(b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>){
+    if(!this.#matches(b,p)||this.#phase!=='adopted'||!this.#binding||!this.#intent||!this.#identity||!this.#sha)throw Error('TRANSFER_ORIGINAL_WRITER_FINISH_DENIED');
     this.#phase='pending';
-    try{this.#native.assertLive();await this.#host.finish(this.#binding,this.#intent,this.#identity,this.#sha);this.#native.assertLive();this.#native.closeAfterFinish();this.#phase='finished';}
+    try{this.#native.assertLive();await this.#host.finish(this.#binding,this.#intent,this.#identity,this.#sha);if(this.#phase!=='pending')throw Error('TRANSFER_ORIGINAL_WRITER_NOT_LIVE');this.#native.assertLive();this.#native.closeAfterFinish();this.#phase='finished';}
     catch(e){this.#phase='unknown';throw e;}
   }
 }

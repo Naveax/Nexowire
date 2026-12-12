@@ -1,14 +1,17 @@
-name: AI07 original Node writer bridge
+name: AI07 receipt regression and cap v1
 on:
   push:
-    branches:
-      - agent/nx-07-transfer-real-custody-review-20261208
+    branches: [agent/nx-07-transfer-real-custody-review-20261208]
 permissions:
   contents: read
 jobs:
-  original-writer:
-    runs-on: windows-2022
-    timeout-minutes: 12
+  receipt:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,34 +20,24 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.16.0'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
-      - name: Compile and execute actual original Node writer
+      - name: Only four repaired and six new receipt checks
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
           if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_DRIFT'}
-          $dir=(Resolve-Path 'native/original-receipt-writer').Path
-          $gyp=Join-Path (Split-Path (Get-Command node.exe).Source) 'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js'
-          & node $gyp rebuild --directory $dir
-          if($LASTEXITCODE -ne 0){throw 'NODE_WRITER_BUILD_FAILED'}
-          $addon=Join-Path $dir 'build/Release/original_receipt_writer.node'
-          $out=Join-Path $env:RUNNER_TEMP 'nx07-original-writer'
+          $out=Join-Path $env:RUNNER_TEMP 'nx07-receipt-v8'
           New-Item -ItemType Directory -Path $out | Out-Null
-          & python -u test/ai07/native-original-writer.py (Resolve-Path test/ai07/native-original-writer.mjs).Path $addon | Tee-Object -FilePath (Join-Path $out 'native.tap')
-          if($LASTEXITCODE -ne 0){throw 'NATIVE_WRITER_TEST_FAILED'}
-          $log=Get-Content (Join-Path $out 'native.tap') -Raw
-          if($log -notmatch 'NX07_NATIVE_TOTAL 9' -or ([regex]::Matches($log,'NX07_NATIVE_PASS ')).Count -ne 9){throw 'SCOPE_MISMATCH'}
-          Copy-Item $addon $out
-          $receipt=[ordered]@{source=(git rev-parse HEAD).Trim();tree=(git rev-parse 'HEAD^{tree}').Trim();nativeCases=9;scope='REAL_NODE_KERNEL_PRODUCER_ONLY';authenticatedProvider='NOT_PROVISIONED';actualHostCaptureAdopt='NOT_RUN';productionAuthorized=$false;addonSha256=(Get-FileHash $addon -Algorithm SHA256).Hash.ToLowerInvariant();logSha256=(Get-FileHash (Join-Path $out 'native.tap') -Algorithm SHA256).Hash.ToLowerInvariant()}
+          node --import tsx --test test/ai07/transfer-receipt-byte-correspondence.test.cjs | Tee-Object -FilePath (Join-Path $out 'receipt.tap')
+          if($LASTEXITCODE -ne 0){throw 'RECEIPT_TEST_FAILED'}
+          $log=Get-Content (Join-Path $out 'receipt.tap') -Raw
+          if($log -notmatch '(?m)^# tests 10\r?$' -or $log -notmatch '(?m)^# pass 10\r?$' -or $log -notmatch '(?m)^# fail 0\r?$' -or $log -notmatch '(?m)^# skipped 0\r?$'){throw 'SCOPE_MISMATCH'}
+          $receipt=[ordered]@{source=(git rev-parse HEAD).Trim();tree=(git rev-parse 'HEAD^{tree}').Trim();platform=$env:RUNNER_OS;tests=10;cap=8192;scope='RECEIPT_FIXTURE_AND_BYTE_CAP_ONLY';productionVolumeFlush='NOT_RUN';authenticatedProvider='NOT_PROVISIONED';logSha256=(Get-FileHash (Join-Path $out 'receipt.tap') -Algorithm SHA256).Hash.ToLowerInvariant()}
           $receipt|ConvertTo-Json|Set-Content -Encoding utf8 (Join-Path $out 'receipt.json')
-          $receipt|ConvertTo-Json
       - uses: actions/upload-artifact@v4
         with:
-          name: ai07-original-writer-evidence
-          path: ${{ runner.temp }}/nx07-original-writer
+          name: ai07-receipt-v8-${{ matrix.os }}
+          path: ${{ runner.temp }}/nx07-receipt-v8
           if-no-files-found: error
           retention-days: 7

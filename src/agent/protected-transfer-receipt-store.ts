@@ -1,12 +1,13 @@
 import {createHash,type KeyObject} from 'node:crypto';
 import {promises as fs} from 'node:fs';
 import path from 'node:path';
+import {assertTransferReceiptExtentV1,TRANSFER_RECEIPT_CAP_V1} from './transfer-receipt-cap.js';
 import type {OriginalReceiptWriter} from './original-receipt-writer.js';
 import {verifyNativeTransferReceipt} from './native-transfer-publisher.js';
 import type {LargeTransferBinding,LargeTransferIntent,LargeTransferFinalReceipt} from '../mcp/durable-large-transfer.js';
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const deny=(code:string):never=>{throw Error(code);};
-const MAX_RECEIPT=16384;
+
 // The direct store API is also a trust boundary. Copy only the original
 // primitive data fields before validation, serialization or any await.
 // Never execute accessors or retain an input object's toJSON/prototype.
@@ -47,7 +48,7 @@ export class ProtectedTransferReceiptStore {
     if(!receiptFor(b,p,r,this.publicKey))deny('TRANSFER_RECEIPT_INVALID');
     // Serialize the same verified scalar snapshot, not caller-owned data.
     const file=this.file(p),data=Buffer.from(JSON.stringify(r),'utf8');
-    if(data.length>MAX_RECEIPT)deny('TRANSFER_RECEIPT_TOO_LARGE');
+    assertTransferReceiptExtentV1(data.length);
     // Never overwrite an existing receipt or repair an ambiguous partial file.
     const local=this.originalWriter?undefined:await fs.open(file,'wx+',0o600);
     const fd=this.originalWriter?await this.originalWriter.open(file,b,p):local!;
@@ -78,7 +79,7 @@ export class ProtectedTransferReceiptStore {
     const b=bindingSnapshot(rawBinding),p=intentSnapshot(rawIntent);
     const file=this.file(p);let before;
     try{before=await fs.lstat(file,{bigint:true});}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw e;}
-    if(!before.isFile()||before.nlink!==1n||before.size<1n||before.size>BigInt(MAX_RECEIPT))return deny('TRANSFER_RECEIPT_STORE_CHANGED');
+    if(!before.isFile()||before.nlink!==1n||before.size<1n||before.size>BigInt(TRANSFER_RECEIPT_CAP_V1))return deny('TRANSFER_RECEIPT_STORE_CHANGED');
     const fd=await fs.open(file,'r');
     try{
       const opened=await fd.stat({bigint:true});
