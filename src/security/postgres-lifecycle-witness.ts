@@ -7,9 +7,9 @@ import type {Scope,Transition,Head,EffectAck,RecoveryAckBoundary} from './recove
 import type {OrdinaryWriterSettlement} from './recovery-provider-runtime-admission.js';
 import type {ScheduledAgentV6UseLedger} from '../agent/windows-scheduled-v6-use-ledger.js';
 import {reviewScheduledAgentV6ForwardEvidence,reviewScheduledAgentV6Evidence,type ScheduledAgentV6Binding,type ScheduledAgentV6SignerPins} from '../agent/windows-scheduled-v6-evidence.js';
-import {reviewTransferOperationLocked,type LockedTransferOperationReviewInput} from './transfer-operation-intent.js';
-import {verifyTransferPublicationEvidence,type TargetExpectation} from './transfer-custody-evidence.js';
-import type {LargeTransferFinalReceipt} from '../mcp/durable-large-transfer.js';
+import {reviewTransferOperationLocked,reviewTransferDiscoveryLocked,type LockedTransferDiscoveryInput,type LockedTransferOperationReviewInput} from './transfer-operation-intent.js';
+import {verifyTransferPublicationEvidence,verifyTransferTargetWriteEvidence,verifyTransferSourceEvidence,type SourceExpectation,type TargetExpectation} from './transfer-custody-evidence.js';
+import type {LargeTransferFinalReceipt,LargeTransferCommit} from '../mcp/durable-large-transfer.js';
 import type {OrdinaryWriterOperation} from './recovery-provider-runtime-admission.js';
 import {validateWitnessTransition,witnessCanonicalJson as json} from './recovery-provider-readback.js';
 
@@ -97,7 +97,7 @@ export class PostgresLifecycleWitness {
    // same authority row; neither may pass an unresolved other operation.
    if((read||r.action!=='FREEZE_UNKNOWN')&&(await db.query("SELECT attempt_id FROM witness_scheduled_v6_uses WHERE authority_id=$1 AND state<>'TERMINAL' LIMIT 1",[r.authorityId])).rows.length)
     deny('WITNESS_SCHEDULED_OPERATION_UNRESOLVED');
-   if((await db.query("SELECT lease_id FROM witness_lifecycle_uses WHERE authority_id=$1 AND operation_kind='TRANSFER_PUBLICATION' AND state<>'TERMINAL' LIMIT 1",[r.authorityId])).rows.length)deny('WITNESS_TRANSFER_UNRESOLVED');
+   if((await db.query("SELECT lease_id FROM witness_lifecycle_uses WHERE authority_id=$1 AND operation_kind IN ('TRANSFER_PUBLICATION','TRANSFER_WRITE','TRANSFER_DISCOVERY') AND (state<>'TERMINAL' OR primary_settlement_required) LIMIT 1",[r.authorityId])).rows.length)deny('WITNESS_TRANSFER_UNRESOLVED');
    const readNow=async()=>Number((await db.query('SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint AS ms')).rows[0]?.ms);
    let now=await readNow();
    if(!Number.isSafeInteger(now)||now<Number(a.max_seen_ms))deny('WITNESS_CLOCK_REWIND');
@@ -264,7 +264,7 @@ function bindScheduledWitness(c:LifecycleWitnessConfig,input:ScheduledWitnessEnr
    signal.throwIfAborted();await db.query('BEGIN');active=true;
    await db.query("SET LOCAL synchronous_commit='on'");await db.query("SET LOCAL statement_timeout='2500ms'");await db.query("SET LOCAL lock_timeout='1500ms'");await db.query("SET LOCAL idle_in_transaction_session_timeout='3000ms'");await db.query('SET LOCAL search_path=pg_catalog,public');
    const a=(await db.query('SELECT * FROM witness_lifecycle WHERE authority_id=$1 AND store_id=$2 FOR UPDATE',[c.authorityId,c.storeId])).rows[0];
-   if(!a||a.state!=='COMMITTED'||(await db.query("SELECT lease_id FROM witness_lifecycle_uses WHERE authority_id=$1 AND state<>'TERMINAL' LIMIT 1",[c.authorityId])).rows.length)
+   if(!a||a.state!=='COMMITTED'||(await db.query("SELECT lease_id FROM witness_lifecycle_uses WHERE authority_id=$1 AND (state<>'TERMINAL' OR primary_settlement_required) LIMIT 1",[c.authorityId])).rows.length)
     deny('SCHEDULED_RECOVERY_WITNESS_OCCUPIED');
    const clock=async()=>Number((await db.query('SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint AS ms')).rows[0]?.ms);
    const now=await clock();if(!Number.isSafeInteger(now)||now<Number(a.max_seen_ms))deny('SCHEDULED_CLOCK_REWIND');
@@ -343,7 +343,22 @@ type TransferOriginal=Readonly<{
  installationId:string;installationLineageId:string;owner:CurrentOwner;
  reservationSha256:string;nativeOwnerSha256:string;nativeOperationSha256:string;
 }>;
+export const TRANSFER_RECEIPT_COMPOSITION_V1_MAX_BYTES=8192;
+export function decodeTransferReceiptCompositionV1(raw:Uint8Array):Readonly<LargeTransferFinalReceipt>{
+ const bytes=Buffer.from(raw);
+ if(bytes.length<1||bytes.length>TRANSFER_RECEIPT_COMPOSITION_V1_MAX_BYTES)deny('TRANSFER_WITNESS_EVIDENCE_SIZE');
+ const parsed=JSON.parse(bytes.toString('utf8')) as LargeTransferFinalReceipt;
+ const canonical={jobId:parsed.jobId,requestId:parsed.requestId,epoch:parsed.epoch,targetDeviceId:parsed.targetDeviceId,targetPath:parsed.targetPath,size:parsed.size,sha256:parsed.sha256,proof:parsed.proof};
+ if(!bytes.equals(Buffer.from(JSON.stringify(canonical),'utf8'))||![canonical.jobId,canonical.requestId,canonical.targetDeviceId].every(v=>typeof v==='string'&&uuid.test(v))||typeof canonical.targetPath!=='string'||!Number.isSafeInteger(canonical.epoch)||canonical.epoch<1||!Number.isSafeInteger(canonical.size)||canonical.size<0||typeof canonical.sha256!=='string'||!hex.test(canonical.sha256)||typeof canonical.proof!=='string'||! /^[A-Za-z0-9_-]{86}$/.test(canonical.proof))deny('TRANSFER_WITNESS_RECEIPT_BYTES_DENIED');
+ return Object.freeze(canonical);
+}
+type DiscoveryOriginal=Readonly<{operation:OrdinaryWriterOperation;installationId:string;installationLineageId:string;nativeOwnerSha256:string;nativeOperationSha256:string;reservationSha256:string}>;
 export type TransferPublicationConfig=Readonly<{
+ // Discovery uses independently enrolled SOURCE signer; no job or lease.
+ discovery?:Readonly<{sourceSigner:TransferSigner;verifyOriginalLocked:(db:DispatchStoreConnection,original:DiscoveryOriginal,input:LockedTransferDiscoveryInput,signal:AbortSignal)=>Promise<void>}>;
+ // V8 primary settlement is explicitly provisioned separately; the V7
+ // historical adapter cannot confirm a V8 reservation.
+ primarySettlement?:DispatchStorePool;
  // Resolve against actual original locked primary grant/job/claim + existing
  // reviewTransferOperationLocked and independently registered native owner.
  // The trusted caller owns that primary transaction; no request-derived enrollment.
@@ -356,7 +371,7 @@ export type TransferPublicationConfig=Readonly<{
  confirmTerminalLocked:(db:DispatchStoreConnection,original:Readonly<Record<string,unknown>>,terminal:Readonly<Record<string,unknown>>,proof:Uint8Array,signal:AbortSignal)=>Promise<void>;
 }>;
 function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublicationConfig){
- const cfg=Object.freeze({...config,targetSigner:Object.freeze({...config.targetSigner}),receiptSigner:Object.freeze({...config.receiptSigner})});
+ const cfg=Object.freeze({...config,targetSigner:Object.freeze({...config.targetSigner}),receiptSigner:Object.freeze({...config.receiptSigner}),...(config.discovery?{discovery:Object.freeze({...config.discovery,sourceSigner:Object.freeze({...config.discovery.sourceSigner})})}:{})});
  if(!['verifyOriginalLocked','verifyTerminalLocked','confirmTerminalLocked'].every(k=>typeof cfg[k as keyof TransferPublicationConfig]==='function')||
  !nonzeroHash(cfg.targetSigner.spkiSha256)||!nonzeroHash(cfg.receiptSigner.spkiSha256)||cfg.targetSigner.spkiSha256===cfg.receiptSigner.spkiSha256)deny('TRANSFER_WITNESS_ENROLLMENT_DENIED');
  async function tx<T>(signal:AbortSignal,work:(db:DispatchStoreConnection,a:Record<string,unknown>,now:number)=>Promise<T>):Promise<T>{
@@ -379,14 +394,14 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
   }catch(e){if(committing)destroy=true;else if(active)try{await db.query('ROLLBACK')}catch{destroy=true;}throw e;}finally{db.release(destroy);}
  }
  const record=async(db:DispatchStoreConnection,id:string)=>{
-  const row=(await db.query("SELECT * FROM witness_lifecycle_uses WHERE authority_id=$1 AND lease_id=$2 AND operation_kind='TRANSFER_PUBLICATION' FOR UPDATE",[c.authorityId,id])).rows[0];
+  const row=(await db.query("SELECT * FROM witness_lifecycle_uses WHERE authority_id=$1 AND lease_id=$2 AND operation_kind IN ('TRANSFER_PUBLICATION','TRANSFER_WRITE') FOR UPDATE",[c.authorityId,id])).rows[0];
   if(!row)deny('TRANSFER_WITNESS_ORIGINAL_MISSING');return row;
  };
  function originalValue(o:TransferOriginal){
   const x=o.target,b=x.binding,p=x.intent;
   // Store only the lease digest, never the raw token or any private key.
   return {operation:o.operation,installationId:o.installationId,installationLineageId:o.installationLineageId,owner:o.owner,reservationSha256:o.reservationSha256,nativeOwnerSha256:o.nativeOwnerSha256,nativeOperationSha256:o.nativeOperationSha256,
-   targetSha256:sha(json({...x,lease:{epoch:x.lease.epoch,tokenSha256:sha(x.lease.token)}})),jobId:b.id,requestId:p.requestId,claimId:x.claim.claimId,stageIdentitySha256:x.stageIdentitySha256,registrationSha256:x.scope.registrationSha256,deviceId:b.targetDeviceId};
+   targetSha256:sha(json({...x,lease:{epoch:x.lease.epoch,tokenSha256:sha(x.lease.token)}})),intent: x.intent,jobId:b.id,requestId:p.requestId,claimId:x.claim.claimId,stageIdentitySha256:x.stageIdentitySha256,registrationSha256:x.scope.registrationSha256,deviceId:b.targetDeviceId};
  }
  async function enrolled(db:DispatchStoreConnection,a:Record<string,unknown>,o:TransferOriginal){
   const x=o.target,op=o.owner;
@@ -398,16 +413,72 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
  function shape(o:TransferOriginal){
   const x=o.target,p=x.intent,b=x.binding;
   if(o.operation.writer!=='TRANSFER_TARGET'||o.operation.operationId!==p.requestId||o.operation.operationNonce!==x.operationNonce||o.operation.intentSha256!==x.operationIntentSha256||!same(o.operation.head,x.scope.head)||
-  p.kind!=='publish'||p.dispatched!==true||p.offset!==b.size||p.length!==0||p.sha256!==b.sha256||x.claim.requestId!==p.requestId||x.claim.jobId!==b.id||x.claim.epoch!==p.epoch||x.lease.epoch!==p.epoch||
+  !['publish','write'].includes(p.kind)||p.dispatched!==true||(p.kind==='publish'&&(p.offset!==b.size||p.length!==0||p.sha256!==b.sha256))||(p.kind==='write'&&(!Number.isSafeInteger(p.offset)||!Number.isSafeInteger(p.length)||p.offset<0||p.length<0||p.length>65536||p.offset+p.length>b.size))||x.claim.requestId!==p.requestId||x.claim.jobId!==b.id||x.claim.epoch!==p.epoch||x.lease.epoch!==p.epoch||
   x.scope.authorityId!==c.authorityId||x.scope.storeId!==c.storeId||x.scope.deviceId!==b.targetDeviceId||x.scope.nativeIdentitySha256!==o.nativeOwnerSha256||
   x.scope.participantSignerSpkiSha256!==cfg.targetSigner.spkiSha256||x.targetReceiptSignerSpkiSha256!==cfg.receiptSigner.spkiSha256||
   ![o.installationId,o.installationLineageId,p.requestId,b.id,x.claim.claimId,b.targetDeviceId].every(v=>uuid.test(v))||
-  ![o.reservationSha256,o.nativeOwnerSha256,o.nativeOperationSha256,x.stageIdentitySha256,x.scope.registrationSha256,x.operationNonce,x.operationIntentSha256].every(nonzeroHash))deny('TRANSFER_WITNESS_SCOPE_DENIED');
+  ![o.reservationSha256,o.nativeOwnerSha256,o.nativeOperationSha256,...(p.kind==='publish'?[x.stageIdentitySha256]:[]),x.scope.registrationSha256,x.operationNonce,x.operationIntentSha256].every(nonzeroHash))deny('TRANSFER_WITNESS_SCOPE_DENIED');
+ }
+ async function discoveryReview(primary:DispatchStoreConnection,i:LockedTransferDiscoveryInput,o:DiscoveryOriginal){
+  const d=cfg.discovery,r=i.source.registration,b=i.scope;
+  if(!d||typeof d.verifyOriginalLocked!=='function'||!nonzeroHash(d.sourceSigner.spkiSha256)||[cfg.targetSigner.spkiSha256,cfg.receiptSigner.spkiSha256].includes(d.sourceSigner.spkiSha256)||
+   i.authorityId!==c.authorityId||i.storeId!==c.storeId||i.source.participantSignerSpkiSha256!==d.sourceSigner.spkiSha256||i.targetReceiptSignerSpkiSha256!==cfg.receiptSigner.spkiSha256||
+   r.installationId!==o.installationId||r.installationLineageId!==o.installationLineageId||o.nativeOwnerSha256!==i.source.nativeIdentitySha256||
+   ![o.nativeOwnerSha256,o.nativeOperationSha256,o.reservationSha256].every(nonzeroHash)||!uuid.test(i.operationId)||!same(i.head,o.operation.head))deny('TRANSFER_DISCOVERY_ENROLLMENT_DENIED');
+  const identity=async()=>{const v=(await primary.query('SELECT pg_backend_pid()::text AS pid,pg_current_xact_id_if_assigned()::text AS xid')).rows[0];if(!v||!pos.test(String(v.pid))||!pos.test(String(v.xid)))deny('TRANSFER_PRIMARY_TRANSACTION_REQUIRED');return String(v.pid)+'/'+String(v.xid);};
+  const before=await identity();
+  const exact=async(q:string,v:unknown[],n=1)=>{if((await primary.query(q,v)).rows.length!==n)deny('TRANSFER_PRIMARY_LOCK_DENIED');};
+  await exact('SELECT authority_id FROM core_dispatch.authorities WHERE authority_id=$1 FOR UPDATE',[c.authorityId]);
+  await exact('SELECT device_id FROM core_dispatch.grants WHERE authority_id=$1 AND device_id=ANY($2::uuid[]) ORDER BY device_id FOR UPDATE',[c.authorityId,[b.sourceDeviceId,b.targetDeviceId]],2);
+  await exact('SELECT authority_id FROM transfer_authority.grants WHERE authority_id=$1 AND owner_id=$2 AND project_id=$3 AND source_device_id=$4 AND target_device_id=$5 FOR UPDATE',[c.authorityId,b.ownerId,b.projectId,b.sourceDeviceId,b.targetDeviceId]);
+  const check=async()=>{const reviewed=await reviewTransferDiscoveryLocked(primary,i);if(!same(reviewed.operationCandidate,o.operation)||await identity()!==before)deny('TRANSFER_DISCOVERY_ORIGINAL_DIVERGED');};
+  await check();
+  return {d,r,check,original:{...o,discoverySha256:sha(json(i)),deviceId:r.deviceId,registrationSha256:r.registrationSha256,scope:b}};
+ }
+ async function discoveryOwner(db:DispatchStoreConnection,a:Record<string,unknown>,r:LockedTransferDiscoveryInput['source']['registration']){
+  const d=(await db.query('SELECT * FROM witness_devices WHERE device_id=$1 FOR UPDATE',[r.deviceId])).rows[0],g=(await db.query('SELECT * FROM witness_delegations WHERE device_id=$1 FOR UPDATE',[r.deviceId])).rows[0];
+  if(!d||!g||d.state!=='active'||a.owner_account_id!==r.ownerAccountId||String(a.owner_epoch)!==r.ownerEpoch||a.directory_head!==r.directoryHead||d.owner_id!==r.ownerAccountId||g.owner_id!==r.ownerAccountId||d.epoch!==r.deviceEpoch||g.epoch!==r.deviceEpoch||g.session_epoch!==r.sessionEpoch||String(g.generation)!==r.generation)deny('TRANSFER_DISCOVERY_OWNER_DENIED');
  }
  const provider={
+ async reserveDiscoveryReviewed(primary:DispatchStoreConnection,input:LockedTransferDiscoveryInput,raw:DiscoveryOriginal,signal:AbortSignal){
+  const i=structuredClone(input),o=structuredClone(raw),v=await discoveryReview(primary,i,o);
+  const result=await tx(signal,async(db,a)=>{
+   if(!same(i.head,{sequence:String(a.sequence),hash:a.head})||
+    (await db.query("SELECT lease_id FROM witness_lifecycle_uses WHERE authority_id=$1 AND (state<>'TERMINAL' OR primary_settlement_required) LIMIT 1",[c.authorityId])).rows.length||
+    (await db.query("SELECT attempt_id FROM witness_scheduled_v6_uses WHERE authority_id=$1 AND state<>'TERMINAL' LIMIT 1",[c.authorityId])).rows.length)deny('TRANSFER_DISCOVERY_OCCUPIED');
+   await discoveryOwner(db,a,v.r);await v.d.verifyOriginalLocked(db,structuredClone(o),structuredClone(i),signal);signal.throwIfAborted();
+   // The UUID denotes the actual discovery operation in the existing
+   // generic ledger columns; no transfer_authority job, claim or lease.
+   const rows=(await db.query("INSERT INTO witness_lifecycle_uses(authority_id,lease_id,device_id,installation_lineage_id,resource_id,generation,transaction_sha256,authorization_id,request_id,attempt_id,original_transition,state,operation_kind) VALUES($1,$2,$3,$4,$2,$5,$6,$2,$2,$2,$7::jsonb,'PENDING','TRANSFER_DISCOVERY') ON CONFLICT DO NOTHING RETURNING lease_id",[c.authorityId,i.operationId,v.r.deviceId,o.installationLineageId,v.r.generation,o.operation.intentSha256,json(v.original)])).rows;
+   if(rows.length!==1)deny('TRANSFER_DISCOVERY_REPLAY');
+   return Object.freeze({status:'PENDING_DISCOVERY' as const,effectAuthorized:false as const});
+  });
+  await v.check();return result;
+ },
+ async settleDiscoveryReviewed(primary:DispatchStoreConnection,input:LockedTransferDiscoveryInput,raw:DiscoveryOriginal,expected:SourceExpectation,envelope:TransferEnvelope,proofBytes:Uint8Array,signal:AbortSignal){
+  const i=structuredClone(input),o=structuredClone(raw),x=structuredClone(expected),env=structuredClone(envelope),proof=Buffer.from(proofBytes),v=await discoveryReview(primary,i,o);
+  if(proof.length<32||proof.length>8192||x.kind!=='DISCOVERY'||x.operationId!==i.operationId||x.operationNonce!==i.operationNonce||x.operationIntentSha256!==o.operation.intentSha256||x.sourcePath!==i.sourcePath||x.maxHashBytes!==i.maxHashBytes||
+   x.scope.authorityId!==i.authorityId||x.scope.storeId!==i.storeId||x.scope.tenantId!==i.tenantId||x.scope.deviceId!==v.r.deviceId||x.scope.registrationSha256!==v.r.registrationSha256||x.scope.principalSha256!==i.source.principalSha256||x.scope.nativeIdentitySha256!==o.nativeOwnerSha256||x.scope.participantSignerSpkiSha256!==v.d.sourceSigner.spkiSha256||!same(x.scope.head,i.head))deny('TRANSFER_DISCOVERY_EVIDENCE_DIVERGED');
+  const result=await tx(signal,async(db,a,now)=>{
+   const row=(await db.query("SELECT * FROM witness_lifecycle_uses WHERE authority_id=$1 AND lease_id=$2 AND operation_kind='TRANSFER_DISCOVERY' FOR UPDATE",[c.authorityId,i.operationId])).rows[0];
+   if(!row||row.state!=='PENDING'||!same(row.original_transition,v.original)||!same(i.head,{sequence:String(a.sequence),hash:a.head}))deny('TRANSFER_DISCOVERY_ORIGINAL_DIVERGED');
+   await discoveryOwner(db,a,v.r);
+   const observed=verifyTransferSourceEvidence(env,v.d.sourceSigner,x,now);
+   const terminal=Object.freeze({outcome:'NO_EFFECT',reservationSha256:o.reservationSha256,operationSha256:o.operation.intentSha256,nativeOwnerSha256:o.nativeOwnerSha256,nativeOperationSha256:o.nativeOperationSha256,discoveryEvidenceSha256:observed.evidenceSha256,sourceVersionSha256:x.versionSha256,size:x.size,sha256:x.sha256});
+   await cfg.verifyTerminalLocked(db,Object.freeze(structuredClone(v.original)),terminal,proof,signal);signal.throwIfAborted();
+   const fresh=Number((await db.query('SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint AS ms')).rows[0]?.ms);
+   if(!Number.isSafeInteger(fresh)||fresh<now)deny('TRANSFER_DISCOVERY_CLOCK_DENIED');
+   verifyTransferSourceEvidence(env,v.d.sourceSigner,x,fresh);await v.check();
+   const archived=Object.freeze({...terminal,signedTerminalSha256:sha(proof)});
+   const rows=(await db.query("UPDATE witness_lifecycle_uses SET state='TERMINAL',terminal_transition=$3::jsonb WHERE authority_id=$1 AND lease_id=$2 AND operation_kind='TRANSFER_DISCOVERY' AND state='PENDING' RETURNING lease_id",[c.authorityId,i.operationId,json(archived)])).rows;
+   if(rows.length!==1)deny('TRANSFER_DISCOVERY_TERMINAL_CAS');
+   return Object.freeze({status:'DISCOVERY_SETTLED' as const,terminalSha256:sha(json(archived)),effectAuthorized:false as const,releaseAuthorized:false as const,jobAuthorized:false as const});
+  });
+  return result;
+ },
  async reserveReviewed(primary:DispatchStoreConnection,input:LockedTransferOperationReviewInput,raw:TransferOriginal,signal:AbortSignal){
   const i=structuredClone(input),o=structuredClone(raw),x=o.target,r=i.target.registration;
-  if(i.operation.kind!=='TARGET_PUBLISH'||!same(i.binding,x.binding)||!same(i.lease,x.lease)||!same(i.operation.intent,x.intent)||!same(i.operation.claim,x.claim)||i.operation.sourceEvidenceSha256!==x.sourceEvidenceSha256||i.operation.targetReadbackSha256!==x.targetReadbackSha256||i.authorityId!==c.authorityId||i.storeId!==c.storeId||i.tenantId!==x.scope.tenantId||!same(i.head,x.scope.head)||r.installationId!==o.installationId||r.installationLineageId!==o.installationLineageId||r.registrationSha256!==x.scope.registrationSha256||r.deviceId!==x.scope.deviceId||r.ownerAccountId!==o.owner.ownerAccountId||r.ownerEpoch!==o.owner.ownerEpoch||r.directoryHead!==o.owner.directoryHead||r.deviceEpoch!==o.owner.deviceEpoch||r.sessionEpoch!==o.owner.sessionEpoch||r.generation!==o.owner.delegationGeneration||i.target.principalSha256!==x.scope.principalSha256||i.target.nativeIdentitySha256!==o.nativeOwnerSha256||i.target.participantSignerSpkiSha256!==x.scope.participantSignerSpkiSha256||i.targetReceiptSignerSpkiSha256!==x.targetReceiptSignerSpkiSha256)deny('TRANSFER_PRIMARY_CORRESPONDENCE_DENIED');
+  if((i.operation.kind!=='TARGET_PUBLISH'&&i.operation.kind!=='TARGET_WRITE')||!same(i.binding,x.binding)||!same(i.lease,x.lease)||!same(i.operation.intent,x.intent)||!same(i.operation.claim,x.claim)||i.operation.sourceEvidenceSha256!==x.sourceEvidenceSha256||i.operation.targetReadbackSha256!==x.targetReadbackSha256||i.authorityId!==c.authorityId||i.storeId!==c.storeId||i.tenantId!==x.scope.tenantId||!same(i.head,x.scope.head)||r.installationId!==o.installationId||r.installationLineageId!==o.installationLineageId||r.registrationSha256!==x.scope.registrationSha256||r.deviceId!==x.scope.deviceId||r.ownerAccountId!==o.owner.ownerAccountId||r.ownerEpoch!==o.owner.ownerEpoch||r.directoryHead!==o.owner.directoryHead||r.deviceEpoch!==o.owner.deviceEpoch||r.sessionEpoch!==o.owner.sessionEpoch||r.generation!==o.owner.delegationGeneration||i.target.principalSha256!==x.scope.principalSha256||i.target.nativeIdentitySha256!==o.nativeOwnerSha256||i.target.participantSignerSpkiSha256!==x.scope.participantSignerSpkiSha256||i.targetReceiptSignerSpkiSha256!==x.targetReceiptSignerSpkiSha256)deny('TRANSFER_PRIMARY_CORRESPONDENCE_DENIED');
   signal.throwIfAborted();
   const identity=async()=>{const v=(await primary.query('SELECT pg_backend_pid()::text AS pid,pg_current_xact_id_if_assigned()::text AS xid')).rows[0];if(!v||!pos.test(String(v.pid))||!pos.test(String(v.xid)))deny('TRANSFER_PRIMARY_TRANSACTION_REQUIRED');return String(v.pid)+'/'+String(v.xid);};
   const before=await identity();
@@ -419,30 +490,43 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
   await exact('SELECT id FROM transfer_authority.jobs WHERE authority_id=$1 AND id=$2 FOR UPDATE',[c.authorityId,x.binding.id]);
   await exact('SELECT request_id FROM transfer_authority.claims WHERE job_id=$1 AND request_id=$2 FOR UPDATE',[x.binding.id,x.intent.requestId]);
   const check=async()=>{const reviewed=await reviewTransferOperationLocked(primary,i);if(!same(reviewed.operationCandidate,o.operation)||await identity()!==before)deny('TRANSFER_PRIMARY_OPERATION_DIVERGED');};
-  await check();const result=await provider.reserve(o,signal);await check();signal.throwIfAborted();return result;
+  await check();const result=await provider.reserve(o,signal,primary);await check();signal.throwIfAborted();return result;
  },
- async reserve(raw:TransferOriginal,signal:AbortSignal){
+ async reserve(raw:TransferOriginal,signal:AbortSignal,primary:DispatchStoreConnection){
   const o=structuredClone(raw);shape(o);
   return tx(signal,async(db,a)=>{
    if(!same(o.operation.head,{sequence:String(a.sequence),hash:a.head})||
       (await db.query("SELECT lease_id FROM witness_lifecycle_uses WHERE authority_id=$1 AND state<>'TERMINAL' LIMIT 1",[c.authorityId])).rows.length||
       (await db.query("SELECT attempt_id FROM witness_scheduled_v6_uses WHERE authority_id=$1 AND state<>'TERMINAL' LIMIT 1",[c.authorityId])).rows.length)deny('TRANSFER_WITNESS_OCCUPIED');
+   // A primary restore cannot erase completed V8 claims. Verify the entire
+   // bounded authority history under the same primary authority lock.
+   const history=(await db.query("SELECT original_transition,terminal_transition FROM witness_lifecycle_uses WHERE authority_id=$1 AND primary_settlement_required AND state='TERMINAL' ORDER BY lease_id LIMIT 1001",[c.authorityId])).rows;
+   if(history.length>1000)deny('TRANSFER_PRIMARY_HISTORY_RECONCILIATION_REQUIRED');
+   for(const h of history){
+    const old=h.original_transition as {jobId:string;requestId:string;claimId:string;intent:TransferOriginal['target']['intent']},terminal=h.terminal_transition as Record<string,unknown>;
+    if(!old?.intent||!terminal)deny('TRANSFER_PRIMARY_HISTORY_DIVERGED');
+    const row=(await primary.query('SELECT c.state,c.claim_id,c.intent,j.confirmed_offset,j.state AS job_state,j.final_receipt,j.final_commit FROM transfer_authority.claims c JOIN transfer_authority.jobs j ON j.id=c.job_id WHERE j.authority_id=$1 AND j.id=$2 AND c.request_id=$3',[c.authorityId,old.jobId,old.requestId])).rows[0];
+    if(!row||row.claim_id!==old.claimId||row.state!==terminal.outcome||!same(row.intent,old.intent)||Number(row.confirmed_offset)<old.intent.offset+(old.intent.kind==='write'&&terminal.outcome==='APPLIED'?old.intent.length:0))deny('TRANSFER_PRIMARY_HISTORY_DIVERGED');
+    if(old.intent.kind==='publish'&&terminal.outcome==='APPLIED'){
+     const r=row.final_receipt as LargeTransferFinalReceipt;
+     if(!r||row.job_state!=='COMPLETE'||sha(JSON.stringify({jobId:r.jobId,requestId:r.requestId,epoch:r.epoch,targetDeviceId:r.targetDeviceId,targetPath:r.targetPath,size:r.size,sha256:r.sha256,proof:r.proof}))!==terminal.receiptBytesSha256||!same(row.final_commit,{jobId:old.jobId,requestId:old.requestId,epoch:old.intent.epoch,sha256:old.intent.sha256,commitId:old.requestId}))deny('TRANSFER_PRIMARY_HISTORY_DIVERGED');
+    }
+   }
    await enrolled(db,a,o);await cfg.verifyOriginalLocked(db,structuredClone(o),signal);signal.throwIfAborted();
    const v=originalValue(o),p=o.target.intent;
-   const rows=(await db.query("INSERT INTO witness_lifecycle_uses(authority_id,lease_id,device_id,installation_lineage_id,resource_id,generation,transaction_sha256,authorization_id,request_id,attempt_id,original_transition,state,operation_kind) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10::jsonb,'PENDING','TRANSFER_PUBLICATION') ON CONFLICT DO NOTHING RETURNING lease_id",[c.authorityId,p.requestId,o.target.scope.deviceId,o.installationLineageId,o.target.binding.id,o.owner.delegationGeneration,o.operation.intentSha256,o.target.claim.claimId,p.requestId,json(v)])).rows;
+   if(!cfg.primarySettlement||cfg.primarySettlement===c.pool)deny('TRANSFER_PRIMARY_SETTLEMENT_REQUIRED');
+   const rows=(await db.query("INSERT INTO witness_lifecycle_uses(authority_id,lease_id,device_id,installation_lineage_id,resource_id,generation,transaction_sha256,authorization_id,request_id,attempt_id,original_transition,state,operation_kind,primary_settlement_required) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10::jsonb,'PENDING',$11,$12) ON CONFLICT DO NOTHING RETURNING lease_id",[c.authorityId,p.requestId,o.target.scope.deviceId,o.installationLineageId,o.target.binding.id,o.owner.delegationGeneration,o.operation.intentSha256,o.target.claim.claimId,p.requestId,json(v),p.kind==='publish'?'TRANSFER_PUBLICATION':'TRANSFER_WRITE',!!cfg.primarySettlement])).rows;
    if(rows.length!==1)deny('TRANSFER_WITNESS_DUPLICATE');
    return Object.freeze({status:'PENDING' as const,reservationSha256:o.reservationSha256,effectAuthorized:false as const});
   });
  },
  async prepareTerminal(raw:TransferOriginal,publication:TransferEnvelope,receiptBytes:Uint8Array,nativeReceiptIdentitySha256:string,proofBytes:Uint8Array,signal:AbortSignal){
   const o=structuredClone(raw),env=structuredClone(publication),bytes=Buffer.from(receiptBytes),proof=Buffer.from(proofBytes);shape(o);
-  if(bytes.length<1||bytes.length>8192||proof.length<32||proof.length>8192||!nonzeroHash(nativeReceiptIdentitySha256))deny('TRANSFER_WITNESS_EVIDENCE_SIZE');
+  if(o.target.intent.kind!=='publish'||bytes.length<1||bytes.length>TRANSFER_RECEIPT_COMPOSITION_V1_MAX_BYTES||proof.length<32||proof.length>8192||!nonzeroHash(nativeReceiptIdentitySha256))deny('TRANSFER_WITNESS_EVIDENCE_SIZE');
   return tx(signal,async(db,_a,now)=>{
    const row=await record(db,o.target.intent.requestId),v=originalValue(o);
    if(row.state!=='PENDING'||!same(row.original_transition,v))deny('TRANSFER_WITNESS_ORIGINAL_DIVERGED');
-   const parsed=JSON.parse(bytes.toString('utf8')) as LargeTransferFinalReceipt;
-   const canonical={jobId:parsed.jobId,requestId:parsed.requestId,epoch:parsed.epoch,targetDeviceId:parsed.targetDeviceId,targetPath:parsed.targetPath,size:parsed.size,sha256:parsed.sha256,proof:parsed.proof};
-   if(!bytes.equals(Buffer.from(JSON.stringify(canonical),'utf8')))deny('TRANSFER_WITNESS_RECEIPT_BYTES_DENIED');
+   const canonical=decodeTransferReceiptCompositionV1(bytes);
    const evidence=verifyTransferPublicationEvidence(env,cfg.targetSigner,cfg.receiptSigner,o.target,canonical,canonical,now);
    const terminal=Object.freeze({outcome:'APPLIED',reservationSha256:o.reservationSha256,operationSha256:o.operation.intentSha256,receiptBytesSha256:sha(bytes),receiptSemanticSha256:evidence.receiptSha256,publicationEvidenceSha256:evidence.evidenceSha256,nativeOwnerSha256:o.nativeOwnerSha256,nativeOperationSha256:o.nativeOperationSha256,nativeReceiptIdentitySha256,stageIdentitySha256:o.target.stageIdentitySha256});
    await cfg.verifyTerminalLocked(db,Object.freeze(structuredClone(v)),terminal,proof,signal);signal.throwIfAborted();
@@ -462,12 +546,94 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
   if(!uuid.test(requestId)||!nonzeroHash(terminalSha256)||proof.length<32||proof.length>8192)deny('TRANSFER_WITNESS_CONFIRM_DENIED');
   return tx(signal,async(db)=>{
    const row=await record(db,requestId),terminal=row.pending_terminal as Readonly<Record<string,unknown>>;
-   if(row.state!=='CONSUMED'||!terminal||sha(json(terminal))!==terminalSha256)deny('TRANSFER_WITNESS_CONFIRM_MISMATCH');
+   if(row.primary_settlement_required===true||row.state!=='CONSUMED'||!terminal||sha(json(terminal))!==terminalSha256)deny('TRANSFER_WITNESS_CONFIRM_MISMATCH');
    await cfg.confirmTerminalLocked(db,Object.freeze(structuredClone(row.original_transition as Record<string,unknown>)),Object.freeze(structuredClone(terminal)),proof,signal);signal.throwIfAborted();
    const rows=(await db.query("UPDATE witness_lifecycle_uses SET state='TERMINAL',terminal_transition=pending_terminal,pending_terminal=NULL WHERE authority_id=$1 AND lease_id=$2 AND operation_kind='TRANSFER_PUBLICATION' AND state='CONSUMED' RETURNING lease_id",[c.authorityId,requestId])).rows;
    if(rows.length!==1)deny('TRANSFER_WITNESS_CONFIRM_CAS');
    return Object.freeze({status:'SETTLED' as const,terminalSha256,effectAuthorized:false as const});
   });
+ },
+ // Write or NO_EFFECT settlement has no publication receipt. The independent
+ // verifier must bind exact signed original native drain and absence proof;
+ // a failed write, timeout or missing path is never NO_EFFECT by itself.
+ async prepareWriteOrNoEffect(raw:TransferOriginal,outcome:'APPLIED'|'NO_EFFECT',publication:TransferEnvelope|null,stageAfterSha256:string|null,proofBytes:Uint8Array,signal:AbortSignal){
+  const o=structuredClone(raw),env=structuredClone(publication),proof=Buffer.from(proofBytes);shape(o);
+  if(!cfg.primarySettlement||!['APPLIED','NO_EFFECT'].includes(outcome)||proof.length<32||proof.length>8192||
+    (outcome==='APPLIED'?(o.target.intent.kind!=='write'||!env||!nonzeroHash(stageAfterSha256)):env!==null||stageAfterSha256!==null))deny('TRANSFER_WRITE_TERMINAL_INPUT_DENIED');
+  return tx(signal,async(db,_a,now)=>{
+   const row=await record(db,o.target.intent.requestId),v=originalValue(o);
+   if(row.primary_settlement_required!==true||row.state!=='PENDING'||!same(row.original_transition,v))deny('TRANSFER_WITNESS_ORIGINAL_DIVERGED');
+   const evidence=env?verifyTransferTargetWriteEvidence(env,cfg.targetSigner,o.target,stageAfterSha256!,now):null;
+   const terminal=Object.freeze({outcome,reservationSha256:o.reservationSha256,operationSha256:o.operation.intentSha256,nativeOwnerSha256:o.nativeOwnerSha256,nativeOperationSha256:o.nativeOperationSha256,stageIdentitySha256:stageAfterSha256,writeEvidenceSha256:evidence?.evidenceSha256??null});
+   await cfg.verifyTerminalLocked(db,Object.freeze(structuredClone(v)),terminal,proof,signal);signal.throwIfAborted();
+   const fresh=Number((await db.query('SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint AS ms')).rows[0]?.ms);
+   if(!Number.isSafeInteger(fresh)||fresh<now)deny('TRANSFER_WITNESS_CLOCK_DENIED');
+   if(env)verifyTransferTargetWriteEvidence(env,cfg.targetSigner,o.target,stageAfterSha256!,fresh);
+   const archived=Object.freeze({...terminal,signedTerminalSha256:sha(proof)});
+   const rows=(await db.query("UPDATE witness_lifecycle_uses SET state='CONSUMED',pending_terminal=$3::jsonb WHERE authority_id=$1 AND lease_id=$2 AND operation_kind IN ('TRANSFER_PUBLICATION','TRANSFER_WRITE') AND state='PENDING' RETURNING lease_id",[c.authorityId,o.target.intent.requestId,json(archived)])).rows;
+   if(rows.length!==1)deny('TRANSFER_WITNESS_TERMINAL_CAS');
+   return Object.freeze({status:'PENDING_TERMINAL' as const,terminalSha256:sha(json(archived)),effectAuthorized:false as const});
+  });
+ },
+ // Primary settlement owns its connection and COMMIT. It never accepts a
+ // generic correspondence object as a grant. External CONSUMED remains
+ // occupied through primary COMMIT and independent readback confirmation.
+ async settlePrimary(raw:TransferOriginal,terminalSha256:string,receiptBytes:Uint8Array|null,confirmationProof:Uint8Array,signal:AbortSignal,readbackOnly=false){
+  const o=structuredClone(raw),bytes=receiptBytes===null?null:Buffer.from(receiptBytes),proof=Buffer.from(confirmationProof);shape(o);
+  if(!cfg.primarySettlement||cfg.primarySettlement===c.pool||!nonzeroHash(terminalSha256)||proof.length<32||proof.length>8192)deny('TRANSFER_PRIMARY_SETTLEMENT_REQUIRED');
+  const primary=cfg.primarySettlement,b=o.target.binding,p=o.target.intent,l=o.target.lease,v=originalValue(o);
+  async function primaryTx<T>(fn:(db:DispatchStoreConnection)=>Promise<T>):Promise<T>{
+   const db=await primary!.connect();let active=false,committing=false,destroy=false;
+   try{
+    signal.throwIfAborted();await db.query('BEGIN');active=true;await db.query("SET LOCAL synchronous_commit='on'");await db.query("SET LOCAL statement_timeout='2500ms'");await db.query("SET LOCAL lock_timeout='1500ms'");await db.query("SET LOCAL idle_in_transaction_session_timeout='3000ms'");
+    const a=(await db.query('SELECT * FROM transfer_authority.lock_v8_anchor($1)',[c.authorityId])).rows[0];
+    if(!a||a.lifecycle_store_id!==c.storeId||String(a.lifecycle_sequence)!==o.operation.head.sequence||a.lifecycle_head!==o.operation.head.hash)deny('TRANSFER_PRIMARY_ANCHOR_DIVERGED');
+    const r=await fn(db);signal.throwIfAborted();committing=true;await db.query('COMMIT');active=false;committing=false;return r;
+   }catch(e){if(committing)destroy=true;else if(active)try{await db.query('ROLLBACK')}catch{destroy=true;}throw e;}finally{db.release(destroy);}
+  }
+  async function lockedRows(db:DispatchStoreConnection){
+   const locked=(await db.query('SELECT * FROM transfer_authority.lock_v8_original($1,$2,$3)',[c.authorityId,b.id,p.requestId])).rows[0];
+   const j=locked?.job as Record<string,unknown>,claim=locked?.claim as Record<string,unknown>;
+   if(!j||!claim||!same(j.binding,b)||String(j.epoch)!==String(l.epoch)||j.lease_hash!==sha(l.token)||claim.claim_id!==o.target.claim.claimId||String(claim.epoch)!==String(l.epoch)||claim.lease_hash!==sha(l.token)||claim.intent_hash!==o.target.claim.intentSha256||!same(claim.intent,p))deny('TRANSFER_PRIMARY_ORIGINAL_DIVERGED');
+   return {j,claim};
+  }
+  async function external(db:DispatchStoreConnection,mutate:boolean){
+   return tx(signal,async(wdb)=>{
+    const row=await record(wdb,p.requestId),terminal=row.pending_terminal as Readonly<Record<string,unknown>>;
+    if(row.primary_settlement_required!==true||row.state!=='CONSUMED'||!same(row.original_transition,v)||!terminal||sha(json(terminal))!==terminalSha256)deny('TRANSFER_PRIMARY_TERMINAL_DIVERGED');
+    await cfg.confirmTerminalLocked(wdb,Object.freeze(structuredClone(v)),Object.freeze(structuredClone(terminal)),proof,signal);signal.throwIfAborted();
+    if(mutate&&row.primary_stage_started===true)deny('TRANSFER_PRIMARY_STAGE_UNKNOWN_RECONCILE_ONLY');
+    if(!mutate&&row.primary_stage_started!==true)deny('TRANSFER_PRIMARY_STAGE_NOT_STARTED');
+    const {j,claim}=await lockedRows(db);
+    const outcome=terminal.outcome,publish=p.kind==='publish'&&outcome==='APPLIED';
+    if(!['APPLIED','NO_EFFECT'].includes(String(outcome))||(publish?(bytes===null||sha(bytes)!==terminal.receiptBytesSha256):bytes!==null))deny('TRANSFER_PRIMARY_RECEIPT_DIVERGED');
+    const receipt=bytes?decodeTransferReceiptCompositionV1(bytes):null;
+    // Deterministic commit ID is the original globally unique request UUID.
+    // No new random commit identity can be minted on a retry/readback.
+    const commit:LargeTransferCommit={jobId:b.id,requestId:p.requestId,epoch:p.epoch,sha256:b.sha256,commitId:p.requestId};
+    const expectedOffset=p.kind==='write'&&outcome==='APPLIED'?p.offset+p.length:p.offset;
+    if(mutate&&claim.state!==outcome){
+     if(j.state!=='ACTIVE'||j.pending_id!==p.requestId||Number(j.confirmed_offset)!==p.offset||!['ACTIVE','SETTLED','UNKNOWN','SEALED'].includes(String(claim.state)))deny('TRANSFER_PRIMARY_PENDING_DIVERGED');
+     // Dedicated EXECUTE-only primary role, not the legacy writer path.
+     const changed=(await db.query('SELECT transfer_authority.stage_v8_terminal($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9::jsonb,$10::jsonb) AS applied',[c.authorityId,b.id,p.requestId,JSON.stringify(b),JSON.stringify(p),o.target.claim.claimId,sha(l.token),outcome,JSON.stringify(receipt),JSON.stringify(publish?commit:null)])).rows[0];
+     if(changed?.applied!==true)deny('TRANSFER_PRIMARY_JOB_CAS');
+    }else{
+     if(claim.state!==outcome||j.pending_id!==null||Number(j.confirmed_offset)!==expectedOffset||(publish?(j.state!=='COMPLETE'||!same(j.final_receipt,receipt)||!same(j.final_commit,commit)):(j.state!=='ACTIVE'||j.final_receipt!==null||j.final_commit!==null||(outcome==='APPLIED'&&j.stage_created!==true))))deny('TRANSFER_PRIMARY_READBACK_DIVERGED');
+    }
+    if(mutate){
+     const marked=(await wdb.query("UPDATE witness_lifecycle_uses SET primary_stage_started=true WHERE authority_id=$1 AND lease_id=$2 AND state='CONSUMED' AND NOT primary_stage_started RETURNING lease_id",[c.authorityId,p.requestId])).rows;
+     if(marked.length!==1)deny('TRANSFER_PRIMARY_STAGE_CAS');
+    }else{
+     const changed=(await wdb.query("UPDATE witness_lifecycle_uses SET state='TERMINAL',terminal_transition=pending_terminal,pending_terminal=NULL WHERE authority_id=$1 AND lease_id=$2 AND state='CONSUMED' AND primary_settlement_required=true RETURNING lease_id",[c.authorityId,p.requestId])).rows;
+     if(changed.length!==1)deny('TRANSFER_PRIMARY_CONFIRM_CAS');
+    }
+    return Object.freeze({status:mutate?'PRIMARY_STAGED':'PRIMARY_CONFIRMED',outcome,terminalSha256,commit:publish?commit:null,effectAuthorized:false as const,releaseAuthorized:false as const});
+   });
+  }
+  // Reconciliation can observe a previously committed exact primary result;
+  // never dispatches an effect or retries an ambiguous native operation.
+  if(!readbackOnly)await primaryTx(db=>external(db,true));
+  return primaryTx(db=>external(db,false));
  },
  // Native owner callback correspondence only, invoked over the existing
  // protected host composition. Never use the returned object as a BOOL
@@ -487,7 +653,7 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
  }
  };
  // Raw reserve is private: production composition cannot omit original primary review.
- return Object.freeze({reserveReviewed:provider.reserveReviewed,prepareTerminal:provider.prepareTerminal,confirmTerminal:provider.confirmTerminal,verifyTerminalForNativeOwner:provider.verifyTerminalForNativeOwner});
+ return Object.freeze({reserveDiscoveryReviewed:provider.reserveDiscoveryReviewed,settleDiscoveryReviewed:provider.settleDiscoveryReviewed,reserveReviewed:provider.reserveReviewed,prepareTerminal:provider.prepareTerminal,prepareWriteOrNoEffect:provider.prepareWriteOrNoEffect,settlePrimary:(o:TransferOriginal,t:string,r:Uint8Array|null,p:Uint8Array,s:AbortSignal)=>provider.settlePrimary(o,t,r,p,s,false),confirmPrimary:(o:TransferOriginal,t:string,r:Uint8Array|null,p:Uint8Array,s:AbortSignal)=>provider.settlePrimary(o,t,r,p,s,true),confirmTerminal:provider.confirmTerminal,verifyTerminalForNativeOwner:provider.verifyTerminalForNativeOwner});
 }
 
 export type RecoveryAckSignerConfig=Readonly<{

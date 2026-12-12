@@ -46,6 +46,64 @@ done:
 static BOOL nx_mapped_span(ULONGLONG start,ULONGLONG count,ULONGLONG bound){
   return start<=bound&&count<=bound-start;
 }
+/* Replay only exact AMD64 DIR64 fixups from the independently hash-pinned
+ * raw PE. Never accept arbitrary differences or mask relocation bytes. */
+static BOOL nx_mapped_rva_raw(const IMAGE_SECTION_HEADER *sections,DWORD count,
+    DWORD rva,DWORD bytes,DWORD rawSize,DWORD *offset,DWORD *index){
+  for(DWORD i=0;i<count;i++){
+    const IMAGE_SECTION_HEADER *s=&sections[i];
+    if(rva<s->VirtualAddress)continue;
+    DWORD at=rva-s->VirtualAddress;
+    if(!nx_mapped_span(at,bytes,s->SizeOfRawData)||
+       !nx_mapped_span((ULONGLONG)s->PointerToRawData+at,bytes,rawSize))continue;
+    *offset=s->PointerToRawData+at;*index=i;return TRUE;
+  }
+  return FALSE;
+}
+static BOOL nx_mapped_replay_relocations(const BYTE *raw,BYTE *expected,DWORD rawSize,
+    const IMAGE_NT_HEADERS64 *nt,const IMAGE_SECTION_HEADER *sections,
+    ULONGLONG actualBase){
+  ULONGLONG delta=actualBase-nt->OptionalHeader.ImageBase;
+  if(nt->OptionalHeader.NumberOfRvaAndSizes>IMAGE_NUMBEROF_DIRECTORY_ENTRIES)return FALSE;
+  if(nt->OptionalHeader.NumberOfRvaAndSizes<=IMAGE_DIRECTORY_ENTRY_BASERELOC)return !delta;
+  IMAGE_DATA_DIRECTORY dir=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+  if(!dir.VirtualAddress&&!dir.Size)return !delta;
+  if(!dir.VirtualAddress||dir.Size<sizeof(IMAGE_BASE_RELOCATION)||
+     (nt->FileHeader.Characteristics&IMAGE_FILE_RELOCS_STRIPPED))return FALSE;
+  DWORD offset=0,index=0;
+  if(!nx_mapped_rva_raw(sections,nt->FileHeader.NumberOfSections,dir.VirtualAddress,
+      dir.Size,rawSize,&offset,&index)||
+     (sections[index].Characteristics&IMAGE_SCN_MEM_EXECUTE))return FALSE;
+  DWORD cursor=0,previousPage=0;ULONGLONG previousEnd=0;
+  while(cursor<dir.Size){
+    IMAGE_BASE_RELOCATION block={0};
+    if(!nx_mapped_span(cursor,sizeof(block),dir.Size))return FALSE;
+    memcpy(&block,raw+offset+cursor,sizeof(block));
+    if(block.SizeOfBlock<sizeof(block)||block.SizeOfBlock%4||
+       !nx_mapped_span(cursor,block.SizeOfBlock,dir.Size)||
+       block.VirtualAddress%4096||(cursor&&block.VirtualAddress<=previousPage))return FALSE;
+    previousPage=block.VirtualAddress;
+    DWORD entries=(block.SizeOfBlock-(DWORD)sizeof(block))/(DWORD)sizeof(WORD);
+    for(DWORD i=0;i<entries;i++){
+      WORD entry=0;memcpy(&entry,raw+offset+cursor+sizeof(block)+i*sizeof(entry),sizeof(entry));
+      WORD type=(WORD)(entry>>12);if(type==IMAGE_REL_BASED_ABSOLUTE)continue;
+      ULONGLONG target=(ULONGLONG)block.VirtualAddress+(entry&0xfffu);
+      if(type!=IMAGE_REL_BASED_DIR64||target<previousEnd||
+         !nx_mapped_span(target,sizeof(ULONGLONG),nt->OptionalHeader.SizeOfImage))return FALSE;
+      previousEnd=target+sizeof(ULONGLONG);
+      /* Only initialized bytes of a real section may be relocated. */
+      DWORD at=0,section=0;
+      if(!nx_mapped_rva_raw(sections,nt->FileHeader.NumberOfSections,(DWORD)target,
+           sizeof(ULONGLONG),rawSize,&at,&section))return FALSE;
+      if(sections[section].Characteristics&IMAGE_SCN_MEM_EXECUTE){
+        ULONGLONG value=0;memcpy(&value,raw+at,sizeof(value));value+=delta;
+        memcpy(expected+at,&value,sizeof(value));
+      }
+    }
+    cursor+=block.SizeOfBlock;
+  }
+  return cursor==dir.Size;
+}
 static BOOL nx_mapped_exec_bytes(const BYTE *base,DWORD imageSize,const BYTE *raw,
     DWORD rawSize,const IMAGE_SECTION_HEADER *s,DWORD span){
   DWORD initialized=s->SizeOfRawData;
@@ -71,7 +129,7 @@ static BOOL nx_mapped_exec_bytes(const BYTE *base,DWORD imageSize,const BYTE *ra
 }
 /* Closed executable-page coverage: section padding is checked too, and
  * no executable protection may appear on headers or non-executable sections.
- * A PE with loader-modified executable bytes is intentionally denied. */
+ * Only validated exact AMD64 relocation arithmetic is allowed. */
 typedef struct NX_MAPPED_RANGE {DWORD start,end;} NX_MAPPED_RANGE;
 static BOOL nx_mapped_round(DWORD bytes,DWORD page,DWORD *out){
   ULONGLONG n=((ULONGLONG)bytes+page-1)&~((ULONGLONG)page-1);
@@ -110,7 +168,7 @@ static BOOL nx_mapped_exec_inventory(const BYTE *base,DWORD size,
 NX_MAPPED_RESULT nx_mapped_image_verify(HMODULE module,const NX_MAPPED_IMAGE_PIN *pin){
   if(!module||!pin)return NX_MAPPED_INPUT_DENIED;
   NX_MAPPED_IMAGE_PIN p=*pin;ULONGLONG size=0,after=0;
-  HANDLE mapping=NULL;const BYTE *raw=NULL;HMODULE heldModule=NULL;
+  HANDLE mapping=NULL;const BYTE *raw=NULL;BYTE *expected=NULL;HMODULE heldModule=NULL;
   NX_MAPPED_RESULT result=NX_MAPPED_FILE_DENIED;
   MEMORY_BASIC_INFORMATION mbi={0};MODULEINFO info={0};
   IMAGE_DOS_HEADER dos={0};IMAGE_NT_HEADERS64 nt={0};
@@ -150,6 +208,7 @@ NX_MAPPED_RESULT nx_mapped_image_verify(HMODULE module,const NX_MAPPED_IMAGE_PIN
   if(same(module,(PVOID)raw)!=0)goto done;
   result=NX_MAPPED_CODE_DENIED;
   DWORD executable=0,previous=0;NX_MAPPED_RANGE ranges[96]={0};
+  IMAGE_SECTION_HEADER sections[96]={0};
   SYSTEM_INFO system={0};GetSystemInfo(&system);DWORD page=system.dwPageSize;
   if(!page||(page&(page-1))||nt.OptionalHeader.SectionAlignment<page||
      info.SizeOfImage%page||nt.OptionalHeader.SizeOfHeaders>size||
@@ -162,10 +221,29 @@ NX_MAPPED_RESULT nx_mapped_image_verify(HMODULE module,const NX_MAPPED_IMAGE_PIN
        s.VirtualAddress<previous||!nx_mapped_span(s.VirtualAddress,span,info.SizeOfImage)||
        (s.SizeOfRawData&&(!s.PointerToRawData||
          !nx_mapped_span(s.PointerToRawData,s.SizeOfRawData,size))))goto done;
-    previous=s.VirtualAddress+span;
+    if(s.SizeOfRawData){
+      if(s.PointerToRawData<nt.OptionalHeader.SizeOfHeaders)goto done;
+      for(DWORD k=0;k<i;k++){
+        const IMAGE_SECTION_HEADER *other=&sections[k];
+        if(other->SizeOfRawData&&
+           (ULONGLONG)s.PointerToRawData+ s.SizeOfRawData>other->PointerToRawData&&
+           (ULONGLONG)other->PointerToRawData+other->SizeOfRawData>s.PointerToRawData)goto done;
+      }
+    }
+    previous=s.VirtualAddress+span;sections[i]=s;
     if(!(s.Characteristics&IMAGE_SCN_MEM_EXECUTE))continue;
     ranges[executable].start=s.VirtualAddress;ranges[executable++].end=previous;
-    if(!nx_mapped_exec_bytes((const BYTE*)module,info.SizeOfImage,raw,(DWORD)size,&s,span))goto done;
+  }
+  expected=HeapAlloc(GetProcessHeap(),0,(SIZE_T)size);
+  if(!expected)goto done;
+  memcpy(expected,raw,(SIZE_T)size);
+  if(!nx_mapped_replay_relocations(raw,expected,(DWORD)size,&nt,sections,(ULONGLONG)(ULONG_PTR)module))goto done;
+  for(DWORD i=0;i<nt.FileHeader.NumberOfSections;i++){
+    const IMAGE_SECTION_HEADER *s=&sections[i];DWORD span=0;
+    if(!(s->Characteristics&IMAGE_SCN_MEM_EXECUTE))continue;
+    DWORD logical=s->Misc.VirtualSize>s->SizeOfRawData?s->Misc.VirtualSize:s->SizeOfRawData;
+    if(!nx_mapped_round(logical,page,&span)||
+       !nx_mapped_exec_bytes((const BYTE*)module,info.SizeOfImage,expected,(DWORD)size,s,span))goto done;
   }
   if(!executable||!nx_mapped_exec_inventory((const BYTE*)module,info.SizeOfImage,ranges,executable))goto done;
   result=NX_MAPPED_BACKING_DENIED;
@@ -175,6 +253,7 @@ NX_MAPPED_RESULT nx_mapped_image_verify(HMODULE module,const NX_MAPPED_IMAGE_PIN
      !nx_mapped_hash(raw,(DWORD)size,p.sha256))goto done;
   result=NX_MAPPED_MATCH;
 done:
+  if(expected)HeapFree(GetProcessHeap(),0,expected);
   if(heldModule)FreeLibrary(heldModule);
   if(raw)UnmapViewOfFile(raw);
   if(mapping)CloseHandle(mapping);

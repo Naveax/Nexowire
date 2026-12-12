@@ -55,7 +55,7 @@ test('protected transfer authority real mTLS: signed scoped replies, separate Na
     async recoverPublished(){return committed;},
     async recoverNativeReceipt(){return receipt;},
     async commitRecoveredPublication(binding,i,r){assert.equal(i.requestId,r.requestId);assert(!committed);const commit={jobId:binding.id,requestId:i.requestId,epoch:i.epoch,sha256:binding.sha256,commitId:randomUUID()};committed={receipt:r,commit};return commit;},
-    async claimNativeEffect(binding,lease,i){assert.deepEqual(lease,l);assert(!tombstones.has(i.requestId));claimed++;const c={claimId:randomUUID(),jobId:binding.id,requestId:i.requestId,epoch:i.epoch,intentSha256:transferNativeClaimDigest(binding,lease,i)};tombstones.set(i.requestId,c);return c;},
+    async claimNativeEffect(binding,lease,i){assert.deepEqual(lease,l);assert(!revoked);assert(!tombstones.has(i.requestId));claimed++;const c={claimId:randomUUID(),jobId:binding.id,requestId:i.requestId,epoch:i.epoch,intentSha256:transferNativeClaimDigest(binding,lease,i)};tombstones.set(i.requestId,c);return c;},
     async settleNativeEffect(_b,_l,i,c){assert.deepEqual(tombstones.get(i.requestId),c);settled++;if(failSettle)throw Error('settlement outcome unknown');},
   };
   server=createProtectedTransferAuthorityServer({
@@ -87,13 +87,20 @@ test('protected transfer authority real mTLS: signed scoped replies, separate Na
     provenance=false;await assert.rejects(hub.assertGrant(scope));provenance=true;assert.equal(grants,current);
   });
   await t.test('Native claim requires a protected callback; repeated UUID and lost settlement never replay',async()=>{
-    const guard=createProtectedNativeTransferAdmission(native,async(_b,_l,_p,_c,effect)=>{await effect();});
+    const guard=createProtectedNativeTransferAdmission(native,async(_b,_l,_p,_c,effect,_payload,settleCompletedWhileHeld)=>{await effect();await settleCompletedWhileHeld();});
     await guard.admit(b,l,p,async()=>{effects++;});
     assert.equal(effects,1);assert.equal(claimed,1);assert.equal(settled,1);
     await assert.rejects(guard.admit(b,l,p,async()=>{effects++;}));assert.equal(effects,1);
     const next={...p,requestId:randomUUID()};
     failSettle=true;await assert.rejects(guard.admit(b,l,next,async()=>{effects++;}));failSettle=false;
     await assert.rejects(guard.admit(b,l,next,async()=>{effects++;}));assert.equal(effects,2);assert.equal(claimed,2);
+    const omitted={...p,requestId:randomUUID()};
+    const missingSettlement=createProtectedNativeTransferAdmission(native,async(_b,_l,_p,_c,effect)=>{await effect();});
+    let unconfirmedEffects=0;
+    await assert.rejects(missingSettlement.admit(b,l,omitted,async()=>{unconfirmedEffects++;}),/EFFECT_UNCONFIRMED/);
+    assert.equal(unconfirmedEffects,1);
+    await assert.rejects(missingSettlement.admit(b,l,omitted,async()=>{unconfirmedEffects++;}));
+    assert.equal(unconfirmedEffects,1);
     const skipped={...p,requestId:randomUUID()};
     const noCallback=createProtectedNativeTransferAdmission(native,async()=>{});
     await assert.rejects(noCallback.admit(b,l,skipped,async()=>{effects++;}),/EFFECT_UNCONFIRMED/);assert.equal(effects,2);

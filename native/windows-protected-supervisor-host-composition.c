@@ -5,6 +5,19 @@
  */
 #include "windows-original-receipt-writer-bridge.h"
 
+/* Protected receipt v1: smaller common bound; legacy storage is not admission. */
+#define NX_HOST_RECEIPT_CONTRACT_VERSION 1u
+#define NX_HOST_RECEIPT_CONTRACT_MAX 8192ULL
+static BOOL nx_host_receipt_v1_extent(DWORD version,ULONGLONG bytes){
+  return version==NX_HOST_RECEIPT_CONTRACT_VERSION&&bytes>0&&bytes<=NX_HOST_RECEIPT_CONTRACT_MAX;
+}
+static BOOL nx_host_receipt_v1_file(HANDLE original,DWORD version,ULONGLONG extent){
+  LARGE_INTEGER size={0};
+  return nx_host_receipt_v1_extent(version,extent)&&original&&original!=INVALID_HANDLE_VALUE&&
+    nx_noninheritable(original)&&GetFileType(original)==FILE_TYPE_DISK&&
+    GetFileSizeEx(original,&size)&&size.QuadPart>0&&(ULONGLONG)size.QuadPart==extent;
+}
+
 typedef struct NX_HOST_RELAY_COMPOSITION {
   struct NX_HOST_RELAY_COMPOSITION *self;
   DWORD thread;
@@ -14,7 +27,7 @@ typedef struct NX_HOST_RELAY_COMPOSITION {
   HANDLE remote_read,remote_write;
   HANDLE stranded_writer,node_process_guard,node_job_guard,writer_remote;
   DWORD writer_pid,writer_session;
-  ULONGLONG writer_creation;
+  ULONGLONG writer_creation,writer_extent;
   FILE_ID_INFO writer_id;
   BYTE writer_bytes_sha[32];
   BOOL writer_captured,writer_adopted,writer_finished;
@@ -190,13 +203,14 @@ static BOOL nx_host_composition_writer_adopt(NX_HOST_RELAY_COMPOSITION *c,HANDLE
     DWORD pid,ULONGLONG creation,DWORD session,const FILE_ID_INFO *id,
     ULONGLONG extent,const BYTE signed_bytes_sha[32]){
   if(!nx_host_composition_live(c)||c->failed||c->stranded_writer||
-     c->writer_adopted||!signed_bytes_sha||extent<1||extent>8192u||
+     c->writer_adopted||!signed_bytes_sha||
+     !nx_host_receipt_v1_file(c->owner->pending_writer,NX_HOST_RECEIPT_CONTRACT_VERSION,extent)||
      !nx_host_composition_writer_live(c,remote,pid,creation,session,id,c->owner->pending_writer))
     return nx_host_composition_fail(c);
   if(!nx07_adopt_node_writer(c->owner,id,extent,signed_bytes_sha)||
      !nx_host_composition_writer_live(c,remote,pid,creation,session,id,c->owner->receipt.original_writer))
     return nx_host_composition_fail(c);
-  memcpy(c->writer_bytes_sha,signed_bytes_sha,32);c->writer_adopted=TRUE;
+  memcpy(c->writer_bytes_sha,signed_bytes_sha,32);c->writer_extent=extent;c->writer_adopted=TRUE;
   /* Local status only. Existing authenticated producer ACK is still required. */
   return TRUE;
 }
@@ -209,6 +223,7 @@ static BOOL nx_host_composition_writer_finish(NX_HOST_RELAY_COMPOSITION *c,HANDL
     const BYTE signed_bytes_sha[32],const BYTE independent_terminal[32]){
   if(!nx_host_composition_live(c)||c->failed||!c->writer_adopted||c->writer_finished||
      !signed_bytes_sha||memcmp(signed_bytes_sha,c->writer_bytes_sha,32)||
+     !nx_host_receipt_v1_file(c->owner->receipt.original_writer,NX_HOST_RECEIPT_CONTRACT_VERSION,c->writer_extent)||
      !nx_host_composition_writer_live(c,remote,pid,creation,session,id,c->owner->receipt.original_writer)||
      !nx_host_terminal_fence_live(c->owner,independent_terminal)||
      !nx_host_transfer_stage_finish(c->owner,signed_bytes_sha)||
