@@ -1,0 +1,76 @@
+name: AI04 isolated original host operation binding
+on:
+  push:
+    branches: ['agent/nx-04-host-operation-binding-20261212']
+    paths: ['.github/workflows/ai04-host-operation-binding.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ai04-host-operation-binding-exact-7ab200c
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7ab200c089f45eb68104d87e7e314db68fb26595
+          persist-credentials: false
+      - name: Exact isolated donor and MSVC link (no installed service)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse HEAD).Trim() -cne '7ab200c089f45eb68104d87e7e314db68fb26595' -or (git rev-parse 'HEAD^{tree}').Trim() -cne '654f349f160097a6433beb53ef259d8366452a4c'){throw 'SOURCE_MISMATCH'}
+          $out=Join-Path $env:RUNNER_TEMP 'nx04-host-binding'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $vswhere=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(-not $vs){throw 'MSVC_MISSING'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $flags='/nologo /W4 /WX /wd4505 /MT /O2 /utf-8 /GS /guard:cf'
+          $link='/link /GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA'
+          $batch=Join-Path $out 'build.cmd'
+          $cmds=@(
+            '@echo off',
+            ('call "'+$vc+'" >nul'),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fo:"'+(Join-Path $out 'host.obj')+'" /Fe:"'+(Join-Path $out 'host.exe')+'" "native\windows-protected-supervisor-host.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib '+$link),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fo:"'+(Join-Path $out 'test.obj')+'" /Fe:"'+(Join-Path $out 'test.exe')+'" "test\ai01\native-host-owner-lifetime.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib '+$link),
+            'exit /b %errorlevel%'
+          )
+          [IO.File]::WriteAllLines($batch,[string[]]$cmds,[Text.Encoding]::ASCII)
+          & cmd.exe /d /c $batch
+          if($LASTEXITCODE -ne 0){throw "NATIVE_LINK_FAILED $LASTEXITCODE"}
+      - name: Actual native owner negatives (no provider, no launch)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'nx04-host-binding'
+          & (Join-Path $out 'test.exe') | Tee-Object -FilePath (Join-Path $out 'native-test.tap')
+          if($LASTEXITCODE -ne 0){throw 'NATIVE_TEST_FAILED'}
+          $log=Get-Content -LiteralPath (Join-Path $out 'native-test.tap') -Raw
+          if(([regex]::Matches($log,'(?m)^NX_HOST_PASS ')).Count -ne 24 -or $log -notmatch 'NX_HOST_TOTAL 24' -or $log -match 'NX_HOST_FAIL'){throw 'NATIVE_TEST_COUNT'}
+          [ordered]@{
+            source=(git rev-parse HEAD).Trim()
+            tree=(git rev-parse 'HEAD^{tree}').Trim()
+            workflow=$env:GITHUB_WORKFLOW_SHA
+            run=$env:GITHUB_RUN_ID
+            attempt=$env:GITHUB_RUN_ATTEMPT
+            cases=24
+            newCases=5
+            previousCasesRetested=19
+            providerProvisioned=$false
+            productionAuthorized=$false
+            testSha256=(Get-FileHash (Join-Path $out 'native-test.tap') -Algorithm SHA256).Hash.ToLowerInvariant()
+          } | ConvertTo-Json | Set-Content -Encoding utf8 -LiteralPath (Join-Path $out 'receipt.json')
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai04-original-operation-binding-negative-evidence
+          path: |
+            ${{ runner.temp }}/nx04-host-binding/native-test.tap
+            ${{ runner.temp }}/nx04-host-binding/receipt.json
+          if-no-files-found: warn
+          retention-days: 7
