@@ -9,6 +9,18 @@ const {tmpdir}=require('node:os'),path=require('node:path'),Module=require('node
 function compile(p,imports={}){const f=path.resolve(__dirname,'../../src/security/'+p);const out=ts.transpileModule(readFileSync(f,'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS},reportDiagnostics:true});assert.equal(out.diagnostics.length,0);const m=new Module(f,module);m.filename=f;const req=m.require.bind(m);m.require=id=>Object.hasOwn(imports,id)?imports[id]:req(id);m._compile(out.outputText,f);return m.exports;}
 const installerIntentModule=compile('installer-ordinary-intent.ts');
 const sharedClockModule=compile('recovery-runtime-clock.ts');
+// TEST ONLY: the exact native addon is built by the Windows fixture workflow.
+// No platform spoof, injected wall clock, production fallback or fake addon.
+function fixtureClockConfig(){
+ if(process.platform!=='win32')return undefined;
+ const modulePath=process.env.NX_TEST_PRECISE_CLOCK_PATH;
+ assert.ok(modulePath&&path.isAbsolute(modulePath),'build the native precise-clock fixture first');
+ const canonical=require('node:fs').realpathSync.native(modulePath);
+ const moduleSha256=createHash('sha256').update(readFileSync(canonical)).digest('hex');
+ return Object.freeze({modulePath:canonical,moduleSha256});
+}
+function newFixtureClock(){return sharedClockModule.createRecoveryRuntimeClock(fixtureClockConfig());}
+
 const witnessModule=compile('recovery-provider-readback.ts',{'./recovery-runtime-clock.js':sharedClockModule});
 const legacy=compile('recovery-legacy-admission.ts',{'./recovery-provider-readback.js':witnessModule});
 const verifier=compile('recovery-boundary-evidence.ts',{'./recovery-runtime-clock.js':sharedClockModule,'./recovery-provider-readback.js':witnessModule,'./recovery-legacy-admission.js':legacy});
@@ -27,20 +39,21 @@ test.before(()=>{const dir=mkdtempSync(path.join(tmpdir(),'nx-runtime-proof-'));
  const read=p=>readFileSync(path.join(dir,p),'utf8'),cert=read('server.pem');tls={ca:read('ca.pem'),cert,key:read('server.key'),clientCertificatePem:read('client.pem'),clientKeyPem:read('client.key'),serverSpkiSha256:sha(new X509Certificate(cert).publicKey.export({type:'spki',format:'der'}))};
  }finally{rmSync(dir,{recursive:true,force:true});}});
 async function fixture(t,mode={}){
+ const fixtureClock=newFixtureClock(),fixtureNow=()=>fixtureClock.now();
  const original=key(),directory=key(),ack=key(),restore=key(),participant=Object.fromEntries(writers.map(w=>[w,w==='OWNER_DIRECTORY'?directory:key()]));
  const r={authorityId:uid(),storeId:uid(),ownerAccountId:uid(),ownerEpoch:'4',directoryHead:h('a'),deviceId:uid(),installationLineageId:uid(),resourceId:uid(),bootId:uid(),sessionEpoch:uid(),generation:'7',directoryId:uid(),directoryGeneration:'11',restoreEpoch:uid(),registrationSha256:h('b'),installationId:uid(),enrollmentId:uid(),grantOwnerId:uid(),deviceEpoch:uid()};
  const a={serviceIdentity:'fixture-ack',registrationReceiptSha256:h('c'),custodyReceiptSha256:h('d')};
  const scopeFields=['authorityId','storeId','ownerAccountId','ownerEpoch','directoryHead','deviceId','installationLineageId','resourceId','bootId','sessionEpoch','generation'];
- const signedScope={...Object.fromEntries(scopeFields.map(k=>[k,r[k]])),purpose:'rollback',transactionSha256:h('e'),authorizationId:uid(),attemptId:uid(),requestId:uid(),challenge:h('f'),requestSha256:h('1'),bindingSha256:h('2'),signerSpkiSha256:original.pin.spkiSha256,deadlineMs:Date.now()+20000};
+ const signedScope={...Object.fromEntries(scopeFields.map(k=>[k,r[k]])),purpose:'rollback',transactionSha256:h('e'),authorizationId:uid(),attemptId:uid(),requestId:uid(),challenge:h('f'),requestSha256:h('1'),bindingSha256:h('2'),signerSpkiSha256:original.pin.spkiSha256,deadlineMs:fixtureNow()+20000};
  const raw=(changes={},signer=original,domain='nexowire.recovery.original-authorization.v1')=>Buffer.from(json(envelope({domain,scope:{...signedScope,...changes}},signer)));
  const auth=raw(),scope={...signedScope,envelopeSha256:sha(auth)};let head={sequence:'19',hash:h('3')},transitionSha256=h('4'),state='COMMITTED',ownerEpoch=r.ownerEpoch,history;
  const calls=[],closed=[],problems=[];let approvalExpiresMs;
  const reg=Object.fromEntries(['directoryId','directoryGeneration','restoreEpoch','registrationSha256','installationId','enrollmentId','grantOwnerId','deviceEpoch'].map(k=>[k,r[k]]));
  const ackIdentity={ackSpkiSha256:ack.pin.spkiSha256,ackServiceIdentity:a.serviceIdentity,ackRegistrationReceiptSha256:a.registrationReceiptSha256,ackCustodyReceiptSha256:a.custodyReceiptSha256};
- const snap=()=>({authorityId:r.authorityId,storeId:r.storeId,state,head,transitionSha256,ownerAccountId:r.ownerAccountId,ownerEpoch,directoryHead:r.directoryHead,issuedMs:Date.now(),expiresMs:Date.now()+4000});
+ const snap=()=>({authorityId:r.authorityId,storeId:r.storeId,state,head,transitionSha256,ownerAccountId:r.ownerAccountId,ownerEpoch,directoryHead:r.directoryHead,issuedMs:fixtureNow(),expiresMs:fixtureNow()+4000});
  const server=createServer({key:tls.key,cert:tls.cert,ca:tls.ca,requestCert:true,rejectUnauthorized:true,minVersion:'TLSv1.3',maxVersion:'TLSv1.3'},async(req,res)=>{try{
   assert.equal(req.socket.authorized,true);assert.equal(req.socket.getProtocol(),'TLSv1.3');const chunks=[];for await(const ch of req)chunks.push(ch);const bytes=Buffer.concat(chunks),q=JSON.parse(bytes);assert.equal(bytes.toString(),json(q));assert.equal(q.authorityId,r.authorityId);assert.equal(q.storeId,r.storeId);calls.push(q.action);let out,k=directory;
-  const time={issuedMs:Date.now(),expiresMs:Date.now()+3000},p=q.payload;
+  const time={issuedMs:fixtureNow(),expiresMs:fixtureNow()+3000},p=q.payload;
   if(q.action==='READBACK'||q.action==='READ_FROZEN'){k=restore;out={domain:q.domain,nonce:q.nonce,requestSha256:sha(bytes),snapshot:snap(),...(q.action==='READ_FROZEN'?{transition:history}: {})};}
   else {let result;
    if(q.action==='VERIFY_ORIGINAL_AUTHORIZATION'){
@@ -56,7 +69,7 @@ async function fixture(t,mode={}){
     if(q.action==='READ_V3_DIRECTORY_PROOF'){result=envelope({...common,domain:'nexowire.lifecycle.owner-directory.v1',directoryId:r.directoryId,directoryGeneration:r.directoryGeneration,restoreEpoch:r.restoreEpoch,registrationSha256:r.registrationSha256,installationId:r.installationId,enrollmentId:r.enrollmentId,ownerAccountId:r.ownerAccountId,ownerEpoch:r.ownerEpoch,directoryHead:r.directoryHead,deviceId:r.deviceId,installationLineageId:r.installationLineageId,resourceId:r.resourceId,bootId:r.bootId,sessionEpoch:r.sessionEpoch,generation:r.generation,originalSignerSpkiSha256:original.pin.spkiSha256,state:'ACTIVE',...mode.innerDirectory},directory);}
     else{k=participant[p.writer];assert.ok(k);result=envelope({...common,domain:'nexowire.lifecycle.writer-fence.v1',writer:p.writer,state:'FENCED',head:ch.head,directoryHead:r.directoryHead,nativeFenceSha256:h('5'),evidenceSha256:h('6'),...(p.writer==='MANUAL'?mode.innerWriter:{})},p.writer==='MANUAL'&&mode.wrongInnerSigner?ack:k);}
    }else throw Error('unexpected provider action');
-   out={domain:q.domain,action:q.action,authorityId:r.authorityId,storeId:r.storeId,nonce:mode.wrongNonce?h('0'):q.nonce,requestSha256:sha(bytes),issuedMs:Date.now(),expiresMs:Date.now()+4000,result};
+   out={domain:q.domain,action:q.action,authorityId:r.authorityId,storeId:r.storeId,nonce:mode.wrongNonce?h('0'):q.nonce,requestSha256:sha(bytes),issuedMs:fixtureNow(),expiresMs:fixtureNow()+4000,result};
   }
   if(mode.wrongSignature===q.action)k=original;
   const body=Buffer.from(json(envelope(out,k)));const send=()=>{if(!res.destroyed){res.writeHead(200,{'content-type':'application/json','content-length':body.length});res.end(body);}};
@@ -66,7 +79,7 @@ async function fixture(t,mode={}){
  const origin='https://127.0.0.1:'+server.address().port;
  const ep=(k,p)=>({...k.pin,endpoint:origin+p,caPem:tls.ca,clientCertificatePem:tls.clientCertificatePem,clientKeyPem:tls.clientKeyPem,serverSpkiSha256:tls.serverSpkiSha256,timeoutMs:mode.timeout??2200});
  const w=new ProtectedRecoveryWitnessReadback({authorityId:r.authorityId,storeId:r.storeId,endpoint:origin+'/v1/lifecycle/readback',caPem:tls.ca,clientCertificatePem:tls.clientCertificatePem,clientKeyPem:tls.clientKeyPem,serverSpkiSha256:tls.serverSpkiSha256,witnessPublicKeyPem:restore.pin.publicKeyPem,witnessSpkiSha256:restore.pin.spkiSha256,recoveryAckSpkiSha256:ack.pin.spkiSha256});
- const config={registration:r,evidence:{authorityId:r.authorityId,storeId:r.storeId,directory:directory.pin,directoryId:r.directoryId,installationId:r.installationId,enrollmentId:r.enrollmentId,witness:w,participants:Object.fromEntries(writers.map(x=>[x,participant[x].pin])),originalAuthorizationSignerSpkiSha256:original.pin.spkiSha256,restoreWitnessSpkiSha256:restore.pin.spkiSha256,recoveryAckSpkiSha256:ack.pin.spkiSha256},originalSigner:original.pin,directory:ep(directory,'/v1/lifecycle/owner-directory'),participants:Object.fromEntries(writers.map(x=>[x,ep(participant[x],'/v1/lifecycle/writer-evidence')])),ack:ep(ack,'/v1/lifecycle/ack'),ackRegistration:a};
+ const config={sharedClock:fixtureClock,registration:r,evidence:{authorityId:r.authorityId,storeId:r.storeId,directory:directory.pin,directoryId:r.directoryId,installationId:r.installationId,enrollmentId:r.enrollmentId,witness:w,participants:Object.fromEntries(writers.map(x=>[x,participant[x].pin])),originalAuthorizationSignerSpkiSha256:original.pin.spkiSha256,restoreWitnessSpkiSha256:restore.pin.spkiSha256,recoveryAckSpkiSha256:ack.pin.spkiSha256},originalSigner:original.pin,directory:ep(directory,'/v1/lifecycle/owner-directory'),participants:Object.fromEntries(writers.map(x=>[x,ep(participant[x],'/v1/lifecycle/writer-evidence')])),ack:ep(ack,'/v1/lifecycle/ack'),ackRegistration:a};
  const client=new ProtectedRecoveryRuntimeAdmission(config);
  let reads=0;const db={async query(sql,args){reads++;assert.match(sql,/lock_recovery_anchor/);assert.deepEqual(args,[r.authorityId]);return {rows:[{lifecycle_store_id:r.storeId,lifecycle_sequence:local.sequence,lifecycle_head:local.hash}]};},release(){assert.fail('caller owns tx');}};let local={...head};
  const composition={core:{authorityId:r.authorityId,recoveryWitness:w},transfer:{authority:{authorityId:r.authorityId,recoveryWitness:w},server:{authorityId:r.authorityId}},selection:{authority:{scope:{authorityId:r.authorityId,deviceId:r.deviceId,ownerId:r.grantOwnerId,deviceEpoch:r.deviceEpoch,sessionEpoch:r.sessionEpoch,ownerEpoch:Number(r.ownerEpoch),generation:Number(r.generation)},legacyWitness:w}},startupScope:{ownerId:r.grantOwnerId,targetDeviceId:r.deviceId}};
@@ -82,8 +95,10 @@ const startup=compile('protected-transfer-services-startup.ts',{
  '../agent/protected-postgres-dispatch-pool.js':never,'./protected-helper-rollback-guard.js':never,
  './protected-helper-services-startup.js':never,'../agent/protected-broker-dispatch-service.js':never
 });
+const correspondence=compile('installer-observer-correspondence.ts',{'./recovery-runtime-clock.js':sharedClockModule,'./recovery-legacy-admission.js':legacy,'./installer-ordinary-intent.js':installerIntentModule});
 const {prepareR5ThreeListenerComposition,bindR6ThreeListenerRuntimeConfiguration}=compile('recovery-r5-runtime-composition.ts',{
  './protected-transfer-services-startup.js':startup,
+ './installer-observer-correspondence.js':correspondence,
  './recovery-provider-runtime-admission.js':{ProtectedRecoveryRuntimeAdmission,prepareProtectedRecoveryRuntimeComposition}
 });
 function complete(f){
@@ -111,7 +126,7 @@ test('new shared-clock composition retains exact runtime instance and denies div
  assert.equal(c.selection.nativeEvidence.clock,undefined);
  assert.ok(Object.isFrozen(bound.core.nativeCompletion)&&Object.isFrozen(bound.selection.nativeEvidence));
  await assert.rejects(startup.startProtectedTransferAndCoreServices(bound),/TRANSFER_R6_ANCHORED_WRITER_SUPERVISOR_REQUIRED/);
- const foreign=sharedClockModule.createRecoveryRuntimeClock();
+ const foreign=newFixtureClock();
  assert.throws(()=>bindR6ThreeListenerRuntimeConfiguration({...c,core:{...c.core,nativeCompletion:{...c.core.nativeCompletion,clock:foreign}}},f.client),/COMPOSITION_CLOCK_DIVERGED/);
  assert.throws(()=>bindR6ThreeListenerRuntimeConfiguration({...c,selection:{...c.selection,nativeEvidence:{...c.selection.nativeEvidence,clock:foreign}}},f.client),/COMPOSITION_CLOCK_DIVERGED/);
  assert.deepEqual(f.calls,[]);
