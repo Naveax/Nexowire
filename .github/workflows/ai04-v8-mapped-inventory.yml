@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ai04-v8-mapped-inventory-df714d71
+  group: ai04-v8-mapped-inventory-887bd17d
   cancel-in-progress: false
 jobs:
   windows:
@@ -19,20 +19,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: df714d71927afdd007dbc9ba73cc34da4f01812f
+          ref: 887bd17d8951b954d36798f9caf70a4db32ed50f
           persist-credentials: false
       - name: Exact mapped-image source and MSVC build
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          if((git rev-parse HEAD).Trim() -cne 'df714d71927afdd007dbc9ba73cc34da4f01812f' -or (git rev-parse 'HEAD^{tree}').Trim() -cne '09f4d1987a84c536403308f523f7b0da8b8e25c5'){throw 'SOURCE_MISMATCH'}
+          if((git rev-parse HEAD).Trim() -cne '887bd17d8951b954d36798f9caf70a4db32ed50f' -or (git rev-parse 'HEAD^{tree}').Trim() -cne 'c19129beef301951d4d771e4bdae73439dfe294d'){throw 'SOURCE_MISMATCH'}
           $pins=@{
             'native/windows-mapped-image-trust.c'='60527fcb5fec8daefb8e2da102d54821a53970fc'
             'native/windows-mapped-image-trust.h'='d041def8ca5dd23c108421d19e426be7d93863ee'
-            'native/windows-mapped-image-inventory.c'='a2c2aa61d18232f9b4773d6c9a39751ad985fa69'
-            'native/windows-mapped-image-inventory.h'='db6eac78285344577c2e16481fa0ebbe4c998767'
+            'native/windows-mapped-image-inventory.c'='6f6b77923b7e539a4236e42e67b36f9ce5b1132e'
+            'native/windows-mapped-image-inventory.h'='1475abb4e9d793289c718a088314b01b953cadd6'
             'test/ai04/mapped-image-fixture-dll.c'='318323738182e87bdbf6ff431a3c4be5647b5288'
-            'test/ai04/mapped-image-trust-native.c'='1f7839b49ddce04a02baeae290cd2f8b1c2d37bb'
+            'test/ai04/mapped-image-trust-native.c'='495ed13bb50c21bd975eebc8ae6a7bfdfa178052'
           }
           foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p] -or (git hash-object "--path=$p" $p).Trim() -cne $pins[$p]){throw "BLOB_MISMATCH $p"}}
           $out=Join-Path $env:RUNNER_TEMP 'nx04-mapped-page-evidence'
@@ -62,7 +62,7 @@ jobs:
           & (Join-Path $out 'mapped.exe') (Join-Path $out 'fixture.dll') (Join-Path $out 'identical-copy.dll') | Tee-Object -FilePath (Join-Path $out 'mapped.tap')
           if($LASTEXITCODE -ne 0){throw 'NATIVE_MAPPED_TEST_FAILED'}
           $tap=Get-Content -LiteralPath (Join-Path $out 'mapped.tap') -Raw
-          if(([regex]::Matches($tap,'(?m)^NX_MAPPED_PASS ')).Count -ne 25 -or $tap -notmatch 'NX_MAPPED_TOTAL 25' -or $tap -match 'NX_MAPPED_FAIL'){throw 'MAPPED_COUNT'}
+          if(([regex]::Matches($tap,'(?m)^NX_MAPPED_PASS ')).Count -ne 29 -or $tap -notmatch 'NX_MAPPED_TOTAL 29' -or $tap -match 'NX_MAPPED_FAIL'){throw 'MAPPED_COUNT'}
       - name: Evidence manifest
         if: always()
         shell: pwsh
