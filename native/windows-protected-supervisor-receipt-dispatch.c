@@ -17,6 +17,8 @@ typedef struct NX_HOST_RECEIPT_DISPATCHER {
   DWORD completed;
   BOOL busy,unknown;
 } NX_HOST_RECEIPT_DISPATCHER;
+/* Single retained dispatch context for the sole native service owner. */
+static NX_HOST_RECEIPT_DISPATCHER nx_host_service_receipt_dispatcher={0};
 
 static BOOL nx_host_receipt_dispatch_live(NX_HOST_RECEIPT_DISPATCHER *d){
   return d&&d->self==d&&d->thread==GetCurrentThreadId()&&!d->busy&&!d->unknown&&
@@ -32,7 +34,7 @@ static BOOL nx_host_receipt_dispatch_unknown(NX_HOST_RECEIPT_DISPATCHER *d){
 }
 static BOOL nx_host_receipt_dispatch_bind(NX_HOST_RECEIPT_DISPATCHER *d,
     NX_HOST_RELAY_COMPOSITION *c,DWORD version,const BYTE operation[32],const BYTE session[32]){
-  if(!d||d->self||!nx_host_composition_live(c)||c->failed||
+  if(d!=&nx_host_service_receipt_dispatcher||d->self||!nx_host_composition_live(c)||c->failed||
      version!=NX_HOST_RECEIPT_CONTRACT_VERSION||!operation||!session||
      !nx_ordinary_nonzero(operation)||!nx_ordinary_nonzero(session)||
      memcmp(c->owner->operation_sha,operation,32)||

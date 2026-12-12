@@ -1,5 +1,6 @@
 import {createHash,createPublicKey,randomBytes,verify} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
+import {assertTransferReceiptExtentV1,assertTransferReceiptBytesV1,TRANSFER_RECEIPT_CAP_V1} from './transfer-receipt-cap.js';
 import type {LargeTransferBinding,LargeTransferIntent,LargeTransferFinalReceipt} from '../mcp/durable-large-transfer.js';
 import type {OriginalReceiptHostSession,OriginalWriterIdentity} from './original-receipt-writer.js';
 
@@ -7,7 +8,7 @@ import type {OriginalReceiptHostSession,OriginalWriterIdentity} from './original
  * effect permit, witness signer or fallback. The independently enrolled
  * original producer session supplies the existing authenticated exchange. */
 export const ORIGINAL_RECEIPT_CONTRACT='nexowire.transfer.original-receipt.v1';
-export const ORIGINAL_RECEIPT_LIMIT=8192;
+export const ORIGINAL_RECEIPT_LIMIT=TRANSFER_RECEIPT_CAP_V1;
 const deny=(code:string):never=>{throw Error(code);};
 const hex=(v:unknown):v is string=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v)&&v!=='0'.repeat(64);
 const sha=(v:Uint8Array)=>createHash('sha256').update(v).digest('hex');
@@ -59,7 +60,7 @@ function producer(i:OriginalWriterIdentity){
 export function originalReceiptV1Bytes(r:Readonly<LargeTransferFinalReceipt>):Buffer{
   const v=scalar(r,['jobId','requestId','epoch','targetDeviceId','targetPath','size','sha256','proof']);
   const raw=Buffer.from(JSON.stringify(v),'utf8');
-  if(raw.length<1||raw.length>ORIGINAL_RECEIPT_LIMIT)return deny('ORIGINAL_RECEIPT_V1_EXTENT');
+  assertTransferReceiptExtentV1(raw.length);
   return raw;
 }
 export interface OriginalReceiptAuthenticatedExchange{
@@ -100,10 +101,11 @@ export class VerifiedOriginalReceiptHostSession implements OriginalReceiptHostSe
     this.#transport=Object.freeze({assertLive:transport.assertLive.bind(transport),exchange:transport.exchange.bind(transport),invalidate:transport.invalidate.bind(transport)});
     this.#transport.assertLive();
   }
-  #unknown():never{
-    this.#phase='UNKNOWN';
-    try{this.#transport.invalidate();}catch{}
-    return deny('ORIGINAL_ACK_UNKNOWN');
+  #isUnknown():boolean{return this.#phase==='UNKNOWN';}
+  #unknown(reason='ADMISSION_DENIED'):never{
+    const first=!this.#isUnknown();this.#phase='UNKNOWN';
+    if(first)try{this.#transport.invalidate();}catch{}
+    throw Error('ORIGINAL_ACK_UNKNOWN',{cause:reason});
   }
   async #step(step:Step,b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>,i:OriginalWriterIdentity,
       extent:number,bytesSha:string){
@@ -128,7 +130,7 @@ export class VerifiedOriginalReceiptHostSession implements OriginalReceiptHostSe
       })]);
       const env=parse(reply);exact(env,['payload','signature']);
       const payload=b64(env.payload),signature=b64(env.signature);
-      if(signature.length!==64||!verify(null,payload,this.#key,signature))return this.#unknown();
+      if(signature.length!==64||!verify(null,payload,this.#key,signature))return this.#unknown('SIGNATURE_DENIED');
       const ack=parse(payload);exact(ack,['domain','step','operationSha256','sessionBinding','nonce','requestSha256','signerSpkiSha256',
         'receiptBytes','receiptBytesSha256','receiptLimit','status','issuedMs','expiresMs','terminalProofSha256','effectAuthorized','releaseAuthorized']);
       const now=Date.now(),issued=ack.issuedMs,expires=ack.expiresMs;
@@ -137,16 +139,16 @@ export class VerifiedOriginalReceiptHostSession implements OriginalReceiptHostSe
          ack.signerSpkiSha256!==this.#e.signerSpkiSha256||ack.receiptBytes!==extent||ack.receiptBytesSha256!==bytesSha||
          ack.receiptLimit!==ORIGINAL_RECEIPT_LIMIT||ack.status!=='ORIGINAL_CUSTODY_ACK'||
          ack.effectAuthorized!==false||ack.releaseAuthorized!==false||
-         (step==='FINISH'?!hex(ack.terminalProofSha256):ack.terminalProofSha256!==null)||
-         typeof issued!=='number'||typeof expires!=='number'||!Number.isSafeInteger(issued)||!Number.isSafeInteger(expires)||
+         (step==='FINISH'?!hex(ack.terminalProofSha256):ack.terminalProofSha256!==null))return this.#unknown('ACK_BINDING_DENIED');
+      if(typeof issued!=='number'||typeof expires!=='number'||!Number.isSafeInteger(issued)||!Number.isSafeInteger(expires)||
          issued<wall||issued>now||expires<=now||expires-issued>2000||now<wall||performance.now()-started>=2000||
-         ac.signal.aborted||this.#phase==='UNKNOWN')return this.#unknown();
+         ac.signal.aborted||this.#isUnknown())return this.#unknown('ACK_FRESHNESS_OR_SESSION_DENIED');
       this.#transport.assertLive();
-      if(Date.now()>=expires||performance.now()-started>=2000)return this.#unknown();
+      if(Date.now()>=expires||performance.now()-started>=2000)return this.#unknown('ACK_EXPIRED_AFTER_LIVE_CHECK');
       if(step==='CAPTURE')this.#producerSha=identitySha;
       if(step==='ADOPT'){this.#extent=extent;this.#bytesSha=bytesSha;}
       this.#phase=({CAPTURE:1,ADOPT:2,FINISH:3} as const)[step];
-    }catch{this.#unknown();}finally{clearTimeout(timer);this.#busy=false;}
+    }catch(error){if(error instanceof Error&&error.message==='ORIGINAL_ACK_UNKNOWN')throw error;this.#unknown('EXCHANGE_OR_FORMAT_DENIED');}finally{clearTimeout(timer);this.#busy=false;}
   }
   async capture(b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>,i:OriginalWriterIdentity){
     await this.#step('CAPTURE',b,p,i,0,'0'.repeat(64));
@@ -155,9 +157,9 @@ export class VerifiedOriginalReceiptHostSession implements OriginalReceiptHostSe
     r:Readonly<LargeTransferFinalReceipt>,extent:number,bytesSha:string){
     try{
       const raw=originalReceiptV1Bytes(r);
-      if(raw.length!==extent||sha(raw)!==bytesSha)return this.#unknown();
+      assertTransferReceiptBytesV1(raw,extent,bytesSha);
       await this.#step('ADOPT',b,p,i,extent,bytesSha);
-    }catch{this.#unknown();}
+    }catch(error){if(error instanceof Error&&error.message==='ORIGINAL_ACK_UNKNOWN')throw error;this.#unknown('RECEIPT_BYTES_DENIED');}
   }
   async finish(b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>,i:OriginalWriterIdentity,bytesSha:string){
     await this.#step('FINISH',b,p,i,this.#extent,bytesSha);

@@ -4,6 +4,7 @@ import {createHash,createPrivateKey,generateKeyPairSync,sign} from 'node:crypto'
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {once} from 'node:events';
+import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {ORIGINAL_RECEIPT_CONTRACT,ORIGINAL_RECEIPT_LIMIT,originalReceiptV1Bytes,VerifiedOriginalReceiptHostSession} from '../../src/agent/original-receipt-host-session.ts';
 const canon=v=>Buffer.from(JSON.stringify(v,(_k,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x),'utf8');
@@ -23,6 +24,9 @@ if(process.argv[2]==='--fixture-signer'){
   for(let n=0;n<3;n++){
     const l=await lines.next();if(l.done)throw Error('fixture EOF');
     const raw=Buffer.from(l.value);
+    // Same machine, independent Node clocks: wait for a fresh signed
+    // timestamp after actual request reception. No verifier tolerance added.
+    await delay(25);
     process.stdout.write(ack(raw,key,cfg.pin).toString()+'\n');
   }
   // Remain live until test parent explicitly ends the fixture.
@@ -50,11 +54,11 @@ for(const n of [8191,8192,8193,16384,16385]){
   const x=sized(n);
   assert.equal(Buffer.byteLength(JSON.stringify(x)),n);
   if(n<=8192)assert.equal(originalReceiptV1Bytes(x).length,n);
-  else assert.throws(()=>originalReceiptV1Bytes(x),/V1_EXTENT/);
+  else assert.throws(()=>originalReceiptV1Bytes(x),/TRANSFER_RECEIPT_TOO_LARGE/);
   ok('utf8_extent_'+n);
 }
 assert.equal(originalReceiptV1Bytes(sized(8192,true)).length,8192);
-assert.throws(()=>originalReceiptV1Bytes(sized(8193,true)),/V1_EXTENT/);
+assert.throws(()=>originalReceiptV1Bytes(sized(8193,true)),/TRANSFER_RECEIPT_TOO_LARGE/);
 ok('multibyte_raw_not_character_count');
 assert.equal(ORIGINAL_RECEIPT_LIMIT,8192);
 assert.equal(ORIGINAL_RECEIPT_CONTRACT,'nexowire.transfer.original-receipt.v1');
@@ -120,12 +124,16 @@ for(const [name,reply] of [
   assert.equal(f.live,false);assert.equal(f.calls,1);ok('lost_delivery_timeout_sticky');
 }
 {
-  const child=spawn(process.execPath,['--experimental-strip-types',fileURLToPath(import.meta.url),'--fixture-signer'],{stdio:['pipe','pipe','inherit']});
+  const child=spawn(process.execPath,['--import','tsx',fileURLToPath(import.meta.url),'--fixture-signer'],{stdio:['pipe','pipe','inherit']});
   const exit=once(child,'exit');const lines=createInterface({input:child.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]();
   let live=true,calls=0;
   const t={assertLive(){if(!live||child.exitCode!==null||child.stdin.destroyed)throw Error('dead');},
     async exchange(q,signal){this.assertLive();if(signal.aborted)throw Error('aborted');calls++;
-      child.stdin.write(q.toString()+'\n');const line=await lines.next();if(line.done)throw Error('EOF');return Buffer.from(line.value);},
+      const sent=Date.now();child.stdin.write(q.toString()+'\n');const line=await lines.next();if(line.done)throw Error('EOF');
+      const bytes=Buffer.from(line.value),env=JSON.parse(bytes),v=JSON.parse(Buffer.from(env.payload,'base64url'));
+      // Diagnostic only: exact request correspondence and independent wall-clock observation.
+      console.log('NX_V8_PIPE_FIXTURE '+JSON.parse(q).step+' requestMatch='+(v.requestSha256===sha(q))+' issuedAfterSendMs='+(v.issuedMs-sent)+' remainingMs='+(v.expiresMs-Date.now()));
+      await delay(25);return bytes;},
     invalidate(){live=false;child.kill();}};
   try{
     child.stdin.write(JSON.stringify({key:keys.privateKey.export({type:'pkcs8',format:'pem'}),pin})+'\n');

@@ -30,7 +30,8 @@ jobs:
           if ((git rev-parse HEAD).Trim() -cne '${{ github.sha }}') { throw 'SOURCE_HEAD_MISMATCH' }
           $pins=@{
             'native/windows-installer-stage-create.h'='595f540d50814e3f0f338d05944d3f750eaad11f'
-            'src/agent/original-receipt-writer.ts'='5639404baef5de9cb314319931903dadfcbb8165'
+            'src/agent/original-receipt-writer.ts'='f19705cdabe334c27f9cf9a23fff44596b2c2ff3'
+            'src/agent/transfer-receipt-cap.ts'='1a94527b0d248aa45e16dd67c5eaa5b3d7037d74'
             'native/windows-original-receipt-writer-bridge.h'='b978c87834f038f8993ac8034a5579e2f58a2a93'
             'native/windows-protected-supervisor-host-owner.h'='6f4ce3765cd8022f2f5931ec3b0a5a8d449d80b3'
             'src/security/protected-supervisor-transport.py'='8507df6133094238128641ca94261459ebe3b65c'
@@ -80,11 +81,18 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.16.0'
+      - name: Locked dependencies (no scripts) and strict scoped TypeScript check
+        shell: pwsh
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          if($LASTEXITCODE -ne 0){throw 'LOCKED_DEPENDENCY_INSTALL_FAILED'}
+          & node node_modules/typescript/bin/tsc --noEmit --target ES2022 --module NodeNext --moduleResolution NodeNext --strict --noUncheckedIndexedAccess --skipLibCheck src/agent/original-receipt-host-session.ts
+          if($LASTEXITCODE -ne 0){throw 'ACK_SCOPED_TYPECHECK_FAILED'}
       - name: Actual Node Ed25519 and child pipe ACK contract delta
         shell: pwsh
         run: |
           $out=Join-Path $env:RUNNER_TEMP 'nx01-v8-provider'
-          node --experimental-strip-types test/ai01/v8-original-receipt-ack.mjs | Tee-Object -FilePath (Join-Path $out 'ack-test.tap')
+          node --import tsx test/ai01/v8-original-receipt-ack.mjs | Tee-Object -FilePath (Join-Path $out 'ack-test.tap')
           if($LASTEXITCODE -ne 0){throw "ACK_CONTRACT_TEST_FAILED $LASTEXITCODE"}
           $log=Get-Content (Join-Path $out 'ack-test.tap') -Raw
           if($log -notmatch 'NX_V8_ACK_TOTAL 27' -or ([regex]::Matches($log,'NX_V8_ACK_PASS ')).Count -ne 27){throw 'ACK_TEST_SCOPE_MISMATCH'}
@@ -112,6 +120,7 @@ jobs:
             effectiveReceiptBytes=8192
             commonHeader='6f4ce3765cd8022f2f5931ec3b0a5a8d449d80b3'
             nodeAckFixture='ACTUAL_ED25519_AND_CHILD_PIPE'
+            scopedTypecheck='PASS'
             fullTypecheck='NOT_RUN'
             ai03ActualAuthorityAdapter='NOT_PROVISIONED'
             actualMsvcInstallerLink='PASS'
