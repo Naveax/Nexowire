@@ -4,6 +4,8 @@ on:
     branches: ['agent/nx-01-v9-private-ack-20261212']
     paths:
       - 'src/security/original-receipt-ack-issuer.ts'
+      - 'native/windows-protected-supervisor-receipt-wire.c'
+      - 'native/windows-protected-supervisor-host.c'
       - 'test/ai01/native-v9-lab-host.c'
       - 'test/ai01/v9-private-ack.mjs'
       - 'test/ai01/v9-private-ack.py'
@@ -28,7 +30,8 @@ jobs:
           if ((git rev-parse HEAD).Trim() -cne '${{ github.sha }}') {throw 'HEAD_DRIFT'}
           $pins=@{
             'native/windows-protected-supervisor-host-owner.h'='6f4ce3765cd8022f2f5931ec3b0a5a8d449d80b3'
-            'native/windows-protected-supervisor-host.c'='932c2f489cf7601a9867aa302347756cbe65cf29'
+            'native/windows-protected-supervisor-host.c'='93969b7f4f3fb89d6ccbbd18005d4df74e72a6c1'
+            'native/windows-protected-supervisor-receipt-wire.c'='d27cfca90a0d9a6daa7b77f2c2018598cd989c6a'
             'native/windows-protected-supervisor-receipt-dispatch.c'='a6641d34230fbdd919bff8d83880ba0e5bf86780'
             'src/agent/original-receipt-host-session.ts'='c5eaecb0753683c77e820143e5d8b34781322c34'
             'src/agent/original-receipt-writer.ts'='56fb7d66fb06dfa5750c8557e8220e6efdf9d748'
@@ -122,7 +125,7 @@ jobs:
           if($LASTEXITCODE -ne 0){throw 'ACTUAL_LAB_CHAIN_FAILED'}
           $logs=@('negative.tap','clock.tap','e2e.tap') | ForEach-Object {Get-Content (Join-Path $out $_)}
           $markers=@($logs | Where-Object {$_ -match '^NX09_PASS '})
-          if($markers.Count -ne 21 -or @($markers | Sort-Object -Unique).Count -ne 21){throw "SCOPE_MISMATCH $($markers.Count)"}
+          if($markers.Count -ne 34 -or @($markers | Sort-Object -Unique).Count -ne 34){throw "SCOPE_MISMATCH $($markers.Count)"}
           & (Join-Path $out 'windows-protected-supervisor-host.exe') *> $null
           if($LASTEXITCODE -ne 65){throw 'UNSIGNED_HOST_DID_NOT_DENY'}
           $files=@('windows-protected-supervisor-host.exe','windows-native-installer.exe','native-v9-lab-host.exe','original_receipt_writer.node','nx_recovery_clock.node','negative.tap','clock.tap','e2e.tap','signed-evidence.json')
@@ -130,7 +133,9 @@ jobs:
             source=(git rev-parse HEAD).Trim()
             tree=(git rev-parse 'HEAD^{tree}').Trim()
             scope='DISPOSABLE_ACTUAL_ADDON_NATIVE_KERNEL_PROVIDER_ACK_CHAIN'
-            uniqueCases=21
+            uniqueCases=34
+            nativeCanonicalParser='ACTUAL_EXECUTED'
+            nativeWireDispatcherPositive='NOT_RUN'
             preciseClock='EXACT_EXISTING_NATIVE_MODULE'
             fixtureAckDelays='REMOVED'
             namespaceFlush='DISPOSABLE_MARKER_ONLY'

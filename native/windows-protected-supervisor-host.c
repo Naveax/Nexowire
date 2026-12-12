@@ -12,6 +12,7 @@
 #include "windows-protected-supervisor-host-composition.c"
 #include "windows-protected-supervisor-provider-lifetime.c"
 #include "windows-protected-supervisor-receipt-dispatch.c"
+#include "windows-protected-supervisor-receipt-wire.c"
 
 /* The installer/AI03 owner must supply both functions in the same native
  * service composition, not through a public transport or user-controlled

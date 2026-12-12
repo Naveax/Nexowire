@@ -84,6 +84,8 @@ def run(root):
         receipt={'jobId':job_id,'requestId':request_id,'epoch':1,'targetDeviceId':b['targetDeviceId'],'targetPath':target,'size':0,'sha256':b['sha256']}
         e={'operationSha256':sha(os.urandom(32)),'sessionBinding':sha(os.urandom(32)),'bindingSha256':sha(canon(b)),'intentSha256':sha(canon(p)),
            'signerPublicKeyPem':public(ack_key),'signerSpkiSha256':pin(ack_key)}
+        rawsend(host,' '.join(e[k] for k in ('operationSha256','sessionBinding','bindingSha256','intentSha256')))
+        parser=spawn([native,'--parse-only'])
         issuer=spawn(['node','--import','tsx',script,'issuer',clock,clock_pin])
         send(issuer,{'enrollment':{**e,'providerPublicKeyPem':public(provider_key),'providerSpkiSha256':pin(provider_key),
              'producerPid':producer.pid,'producerCreation100ns':str(born),'producerSession':session_id},
@@ -103,6 +105,27 @@ def run(root):
             req=line(producer);check(req['type']=='request','producer request')
             raw=base64.b64decode(req['raw'],validate=True);q=json.loads(raw);identity=q['producer']
             check(raw==canon(q) and q['step']==step and q['operationSha256']==e['operationSha256'] and q['sessionBinding']==e['sessionBinding'] and q['bindingSha256']==e['bindingSha256'] and q['intentSha256']==e['intentSha256'],'provider operation')
+            if step=='CAPTURE':
+                rawsend(parser,raw.decode('ascii'));check(rawline(parser)=='PARSED '+sha(raw)+' UNBOUND_DENIED','native canonical digest')
+                print('NX09_PASS native_parser_exact_canonical_digest',flush=True)
+                print('NX09_PASS native_wire_unbound_dispatch_denied',flush=True)
+                cases=[
+                    ('whitespace',b' '+raw),
+                    ('duplicate_key',raw.replace(b'"step":"CAPTURE"',b'"step":"CAPTURE","step":"CAPTURE"')),
+                    ('extra_field',raw[:-1]+b',"unexpected":true}'),
+                    ('wrong_version',raw.replace(b'original-receipt.v1',b'original-receipt.v2')),
+                    ('leading_zero',raw.replace(b'"receiptBytes":0',b'"receiptBytes":00')),
+                    ('overflow_handle',canon({**q,'producer':{**identity,'handle':'18446744073709551616'}})),
+                    ('overflow_pid',canon({**q,'producer':{**identity,'pid':4294967296}})),
+                    ('oversize',canon({**q,'step':'ADOPT','receiptBytes':8193,'receiptBytesSha256':'a'*64})),
+                    ('zero_nonce',canon({**q,'nonce':'0'*64})),
+                    ('capture_nonzero_bytes',canon({**q,'receiptBytes':1,'receiptBytesSha256':'a'*64})),
+                    ('trailing_bytes',raw+b'x')
+                ]
+                for name,bad in cases:
+                    rawsend(parser,bad.decode('ascii'));check(rawline(parser)=='DENIED','native parser '+name)
+                    print('NX09_PASS native_parser_'+name,flush=True)
+                parser.stdin.close();check(parser.wait(timeout=10)==0,'native parser exit')
             send(issuer,req);ask=line(issuer)
             check(ask['type']=='evidence' and base64.b64decode(ask['raw'],validate=True)==raw,'exact provider challenge')
             member=B();check(incarnation(producer)==(born,session_id) and identity['pid']==producer.pid and int(identity['creation100ns'])==born and identity['session']==session_id and injob(int(producer._handle),j,c.byref(member)) and member.value,'provider original process/job')
@@ -137,8 +160,7 @@ def run(root):
             send(issuer,{'raw':base64.b64encode(proof).decode()})
             dispatch=line(issuer)
             check(dispatch['type']=='dispatch' and dispatch['q']==q and dispatch['requestSha256']==sha(raw) and dispatch['terminalProofSha256']==terminal,'verified provider before native dispatch')
-            rawsend(host,' '.join(map(str,[step,identity['handle'],identity['pid'],identity['creation100ns'],identity['session'],identity['volumeSerial'],
-                identity['fileId'],q['receiptBytes'],q['receiptBytesSha256'],sha(raw),terminal or '0'*64])))
+            rawsend(host,raw.decode('ascii'));rawsend(host,terminal or '0'*64)
             check(rawline(host)=='LOCAL_CUSTODY_STATUS_ONLY '+sha(raw),'native original correspondence')
             send(issuer,{'status':'LOCAL_CUSTODY_STATUS_ONLY','requestSha256':sha(raw)})
             ack=line(issuer);check(ack['type']=='ack','issuer ACK')
@@ -162,4 +184,4 @@ def run(root):
         if provider_original:close(provider_original)
         close(j)
 with tempfile.TemporaryDirectory(prefix='nx09-lab-') as root:run(Path(root))
-print('NX09_E2E_TOTAL 6',flush=True)
+print('NX09_E2E_TOTAL 19',flush=True)

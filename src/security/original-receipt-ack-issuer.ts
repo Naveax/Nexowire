@@ -13,7 +13,7 @@ const zero='0'.repeat(64);
 const canon=(v:unknown)=>Buffer.from(JSON.stringify(v,(_k,x:unknown)=>x&&typeof x==='object'&&!Array.isArray(x)?
   Object.fromEntries(Object.keys(x).sort().map(k=>[k,(x as Record<string,unknown>)[k]])):x),'utf8');
 function exact(v:unknown,keys:readonly string[]):Record<string,unknown>{
-  if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).sort().join('\0')!==[...keys].sort().join('\0'))
+  if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).length!==keys.length||keys.some(k=>!Object.hasOwn(v as object,k)))
     return deny('NX09_ACK_FIELDS');
   return v as Record<string,unknown>;
 }
@@ -85,7 +85,10 @@ export class OriginalReceiptAckIssuer{
   #live(){if(this.#state==='UNKNOWN')return this.#unknown();this.#boundary.assertLive();}
   async issue(raw:Buffer,signal:AbortSignal):Promise<Buffer>{
     if(this.#busy||this.#state==='UNKNOWN'||this.#state===3)return this.#unknown();
-    this.#busy=true;const started=performance.now(),startClock=this.#clock.sample(),wall=startClock.wallMs;
+    this.#busy=true;const started=performance.now();
+    let startClock:ReturnType<RuntimeClock['sample']>;
+    try{startClock=this.#clock.sample();}catch{this.#busy=false;return this.#unknown();}
+    const wall=startClock.wallMs;
     const ac=new AbortController();const abort=()=>ac.abort();signal.addEventListener('abort',abort,{once:true});
     if(signal.aborted)abort();const timer=setTimeout(abort,1800);
     const check=()=>{ac.signal.throwIfAborted();this.#live();const t=this.#clock.checked(startClock);if(performance.now()-started>=1800||t.now<wall)deny('NX09_ACK_DEADLINE');return t;};
