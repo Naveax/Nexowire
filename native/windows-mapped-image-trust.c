@@ -83,7 +83,7 @@ static BOOL nx_mapped_replay_relocations(const BYTE *raw,BYTE *expected,DWORD ra
        !nx_mapped_span(cursor,block.SizeOfBlock,dir.Size)||
        block.VirtualAddress%4096||(cursor&&block.VirtualAddress<=previousPage))return FALSE;
     previousPage=block.VirtualAddress;
-    DWORD entries=(block.SizeOfBlock-(DWORD)sizeof(block))/sizeof(WORD);
+    DWORD entries=(block.SizeOfBlock-(DWORD)sizeof(block))/(DWORD)sizeof(WORD);
     for(DWORD i=0;i<entries;i++){
       WORD entry=0;memcpy(&entry,raw+offset+cursor+sizeof(block)+i*sizeof(entry),sizeof(entry));
       WORD type=(WORD)(entry>>12);if(type==IMAGE_REL_BASED_ABSOLUTE)continue;
@@ -221,6 +221,15 @@ NX_MAPPED_RESULT nx_mapped_image_verify(HMODULE module,const NX_MAPPED_IMAGE_PIN
        s.VirtualAddress<previous||!nx_mapped_span(s.VirtualAddress,span,info.SizeOfImage)||
        (s.SizeOfRawData&&(!s.PointerToRawData||
          !nx_mapped_span(s.PointerToRawData,s.SizeOfRawData,size))))goto done;
+    if(s.SizeOfRawData){
+      if(s.PointerToRawData<nt.OptionalHeader.SizeOfHeaders)goto done;
+      for(DWORD k=0;k<i;k++){
+        const IMAGE_SECTION_HEADER *other=&sections[k];
+        if(other->SizeOfRawData&&
+           (ULONGLONG)s.PointerToRawData+ s.SizeOfRawData>other->PointerToRawData&&
+           (ULONGLONG)other->PointerToRawData+other->SizeOfRawData>s.PointerToRawData)goto done;
+      }
+    }
     previous=s.VirtualAddress+span;sections[i]=s;
     if(!(s.Characteristics&IMAGE_SCN_MEM_EXECUTE))continue;
     ranges[executable].start=s.VirtualAddress;ranges[executable++].end=previous;

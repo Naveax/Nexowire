@@ -3,6 +3,7 @@
 #include "windows-mapped-image-inventory.h"
 #include <psapi.h>
 #include <string.h>
+#include <stdint.h>
 struct NX_MAPPED_MODULE_CUSTODY {
   struct NX_MAPPED_MODULE_CUSTODY *self;
   DWORD owner_thread;
