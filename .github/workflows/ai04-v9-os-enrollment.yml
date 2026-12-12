@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ai04-v9-os-enrollment-1e5eb0b0
+  group: ai04-v9-os-enrollment-90fbf8db
   cancel-in-progress: false
 jobs:
   exact:
@@ -19,18 +19,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 1e5eb0b05a1515d26d250bd40e99f284e6338921
+          ref: 90fbf8dbc648f1fc603c2f480fd533d167bc207c
           persist-credentials: false
       - name: Verify exact source and build disposable binaries
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          if((git rev-parse HEAD).Trim() -cne '1e5eb0b05a1515d26d250bd40e99f284e6338921' -or (git rev-parse 'HEAD^{tree}').Trim() -cne 'b62051b7a89960b4dac01d6fb466aaf2dfa65e5d'){throw 'SOURCE_MISMATCH'}
+          if((git rev-parse HEAD).Trim() -cne '90fbf8dbc648f1fc603c2f480fd533d167bc207c' -or (git rev-parse 'HEAD^{tree}').Trim() -cne '0e8c1fe34106b1249b7dfc012e3f1fa6682acfd6'){throw 'SOURCE_MISMATCH'}
           $pins=@{
-            'native/windows-mapped-image-trust.c'='9f666183359d7725d329f5a1555f4af7caf956ab'
+            'native/windows-mapped-image-trust.c'='07658fbde1115ecde23054143f9609372675ffca'
             'native/windows-mapped-image-trust.h'='d041def8ca5dd23c108421d19e426be7d93863ee'
             'native/windows-os-image-enrollment.h'='2741eb94845eaf473bda0764d1200c9dd3936c63'
-            'native/windows-os-image-enrollment.inc'='344088d5fa8cde6a7321caa14da3d0ca8e823369'
+            'native/windows-os-image-enrollment.inc'='faba0926cb5c0d8876b7e66c8ed352ef72f10dc0'
             'native/windows-mapped-image-inventory.c'='6f6b77923b7e539a4236e42e67b36f9ce5b1132e'
             'native/windows-mapped-image-inventory.h'='1475abb4e9d793289c718a088314b01b953cadd6'
             'test/ai04/mapped-image-fixture-dll.c'='318323738182e87bdbf6ff431a3c4be5647b5288'
@@ -55,7 +55,7 @@ jobs:
             'if errorlevel 1 exit /b 1',
             ('cl.exe '+$flags+' /Fe:"'+(Join-Path $out 'mapped.exe')+'" "native\windows-mapped-image-trust.c" "native\windows-mapped-image-inventory.c" "test\ai04\mapped-image-trust-native.c" bcrypt.lib '+$link),
             'if errorlevel 1 exit /b 1',
-            ('cl.exe '+$flags+' /Fe:"'+(Join-Path $out 'os-enrollment.exe')+'" "native\windows-mapped-image-trust.c" "test\ai04\os-image-enrollment-native.c" bcrypt.lib '+$link),
+            ('cl.exe '+$flags+' /DNX_OS_ENROLLMENT_LAB=1 /Fe:"'+(Join-Path $out 'os-enrollment.exe')+'" "native\windows-mapped-image-trust.c" "test\ai04\os-image-enrollment-native.c" bcrypt.lib '+$link),
             'exit /b %errorlevel%')
           [IO.File]::WriteAllLines($batch,[string[]]$cmds,[Text.Encoding]::ASCII)
           & cmd.exe /d /c $batch
