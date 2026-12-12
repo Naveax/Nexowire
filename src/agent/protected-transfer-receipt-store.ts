@@ -1,11 +1,13 @@
-import {type KeyObject} from 'node:crypto';
+import {createHash,type KeyObject} from 'node:crypto';
 import {promises as fs} from 'node:fs';
 import path from 'node:path';
+import {assertTransferReceiptExtentV1,TRANSFER_RECEIPT_CAP_V1} from './transfer-receipt-cap.js';
+import type {OriginalReceiptWriter} from './original-receipt-writer.js';
 import {verifyNativeTransferReceipt} from './native-transfer-publisher.js';
 import type {LargeTransferBinding,LargeTransferIntent,LargeTransferFinalReceipt} from '../mcp/durable-large-transfer.js';
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const deny=(code:string):never=>{throw Error(code);};
-const MAX_RECEIPT=16384;
+
 // The direct store API is also a trust boundary. Copy only the original
 // primitive data fields before validation, serialization or any await.
 // Never execute accessors or retain an input object's toJSON/prototype.
@@ -37,7 +39,7 @@ function receiptFor(b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferInt
  * namespace for the whole operation and provide a real namespace flush. */
 export class ProtectedTransferReceiptStore {
   constructor(private readonly root:string,private readonly publicKey:KeyObject,
-    private readonly flush:(directory:string)=>Promise<void>){
+    private readonly flush:(directory:string)=>Promise<void>,private readonly originalWriter?:OriginalReceiptWriter){
     if(!path.isAbsolute(root)||publicKey.type!=='public'||publicKey.asymmetricKeyType!=='ed25519'||typeof flush!=='function')deny('TRANSFER_RECEIPT_STORE_CONFIG_INVALID');
   }
   private file(p:Readonly<LargeTransferIntent>){if(!uuid.test(p.requestId))return deny('TRANSFER_RECEIPT_ID_INVALID');return path.join(this.root,p.requestId+'.json');}
@@ -46,9 +48,10 @@ export class ProtectedTransferReceiptStore {
     if(!receiptFor(b,p,r,this.publicKey))deny('TRANSFER_RECEIPT_INVALID');
     // Serialize the same verified scalar snapshot, not caller-owned data.
     const file=this.file(p),data=Buffer.from(JSON.stringify(r),'utf8');
-    if(data.length>MAX_RECEIPT)deny('TRANSFER_RECEIPT_TOO_LARGE');
+    assertTransferReceiptExtentV1(data.length);
     // Never overwrite an existing receipt or repair an ambiguous partial file.
-    const fd=await fs.open(file,'wx+',0o600);
+    const local=this.originalWriter?undefined:await fs.open(file,'wx+',0o600);
+    const fd=this.originalWriter?await this.originalWriter.open(file,b,p):local!;
     try{
       await fd.writeFile(data);await fd.sync();
       const opened=await fd.stat({bigint:true}),before=await fs.lstat(file,{bigint:true});
@@ -68,13 +71,15 @@ export class ProtectedTransferReceiptStore {
       const after=await fd.stat({bigint:true}),current=await fs.lstat(file,{bigint:true});
       if(!readback.equals(data))deny('TRANSFER_RECEIPT_STORE_CHANGED');
       for(const s of [after,current])if(!s.isFile()||s.dev!==opened.dev||s.ino!==opened.ino||s.nlink!==1n||s.size!==opened.size||s.mtimeNs!==opened.mtimeNs||s.ctimeNs!==opened.ctimeNs)deny('TRANSFER_RECEIPT_STORE_CHANGED');
-    }finally{await fd.close();}
+      if(this.originalWriter)await this.originalWriter.adopt(r,data.length,createHash('sha256').update(data).digest('hex'));
+    }catch(e){this.originalWriter?.quarantine();throw e;}
+    finally{if(local)await local.close();}
   }
   async lookup(rawBinding:Readonly<LargeTransferBinding>,rawIntent:Readonly<LargeTransferIntent>):Promise<LargeTransferFinalReceipt|undefined>{
     const b=bindingSnapshot(rawBinding),p=intentSnapshot(rawIntent);
     const file=this.file(p);let before;
     try{before=await fs.lstat(file,{bigint:true});}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw e;}
-    if(!before.isFile()||before.nlink!==1n||before.size<1n||before.size>BigInt(MAX_RECEIPT))return deny('TRANSFER_RECEIPT_STORE_CHANGED');
+    if(!before.isFile()||before.nlink!==1n||before.size<1n||before.size>BigInt(TRANSFER_RECEIPT_CAP_V1))return deny('TRANSFER_RECEIPT_STORE_CHANGED');
     const fd=await fs.open(file,'r');
     try{
       const opened=await fd.stat({bigint:true});
@@ -88,6 +93,11 @@ export class ProtectedTransferReceiptStore {
       if(!raw||Object.keys(raw).sort().join(',')!=='epoch,jobId,proof,requestId,sha256,size,targetDeviceId,targetPath')return deny('TRANSFER_RECEIPT_INVALID');
       const r=receiptSnapshot(raw);
       if(!receiptFor(b,p,r,this.publicKey))return deny('TRANSFER_RECEIPT_INVALID');
+      // The native original-writer handoff binds the persisted bytes, not
+      // just the semantic signature fields. Reject alternate encodings,
+      // duplicate JSON keys and lossy UTF-8 decoding before any recovery
+      // durability barrier. Never normalize or rewrite an ambiguous file.
+      if(!bytes.equals(Buffer.from(JSON.stringify(r),'utf8')))return deny('TRANSFER_RECEIPT_BYTES_MISMATCH');
       // A previous persist may have failed AFTER writing the signed bytes but
       // BEFORE the namespace flush. Re-establish the barrier on the SAME
       // descriptor; a successful flush of a replaced name is not proof.

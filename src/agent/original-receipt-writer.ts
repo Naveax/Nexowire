@@ -1,3 +1,4 @@
+import {VerifiedOriginalReceiptHostSession,type OriginalReceiptSessionEnrollment,type OriginalReceiptAuthenticatedExchange} from './original-receipt-host-session.js';
 import {assertTransferReceiptBytesV1} from './transfer-receipt-cap.js';
 import {fstat,read,write,fsync,type BigIntStats} from 'node:fs';
 import type {LargeTransferBinding,LargeTransferIntent,LargeTransferFinalReceipt} from '../mcp/durable-large-transfer.js';
@@ -27,7 +28,7 @@ export interface OriginalReceiptHostSession {
  * native CRT slot and guard; there is no finally-close or automatic retry.
  * The host owns the original process/Job even if capture response is lost. */
 export class OriginalReceiptWriter {
-  #phase:'empty'|'pending'|'captured'|'adopted'|'finished'|'unknown'='empty';
+  #phase:'empty'|'reserved'|'pending'|'captured'|'adopted'|'finished'|'unknown'='empty';
   #identity?:OriginalWriterIdentity;
   #binding?:Readonly<LargeTransferBinding>;
   #intent?:Readonly<LargeTransferIntent>;
@@ -35,13 +36,15 @@ export class OriginalReceiptWriter {
   readonly #native:NativeOriginalReceiptWriter;
   readonly #host:OriginalReceiptHostSession;
   constructor(native:NativeOriginalReceiptWriter,host:OriginalReceiptHostSession){
-    if(process.platform!=='win32'||!native||!host||typeof native.create!=='function'||typeof native.assertLive!=='function'||typeof native.closeAfterFinish!=='function'||typeof host.capture!=='function'||typeof host.adopt!=='function'||typeof host.finish!=='function')throw Error('TRANSFER_ORIGINAL_WRITER_REQUIRED');
+    if(process.platform!=='win32'||!native||!(host instanceof VerifiedOriginalReceiptHostSession)||Object.getPrototypeOf(host)!==VerifiedOriginalReceiptHostSession.prototype||typeof native.create!=='function'||typeof native.assertLive!=='function'||typeof native.closeAfterFinish!=='function'||typeof host.capture!=='function'||typeof host.adopt!=='function'||typeof host.finish!=='function')throw Error('TRANSFER_ORIGINAL_WRITER_REQUIRED');
     this.#native=Object.freeze({create:native.create.bind(native),assertLive:native.assertLive.bind(native),closeAfterFinish:native.closeAfterFinish.bind(native)});
-    this.#host=Object.freeze({capture:host.capture.bind(host),adopt:host.adopt.bind(host),finish:host.finish.bind(host)});
+    const verified=VerifiedOriginalReceiptHostSession.prototype;
+    this.#host=Object.freeze({capture:verified.capture.bind(host),adopt:verified.adopt.bind(host),finish:verified.finish.bind(host)});
+    Object.freeze(this);
   }
   async open(file:string,b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>){
-    if(this.#phase!=='empty'||!Object.isFrozen(b)||!Object.isFrozen(p))throw Error('TRANSFER_ORIGINAL_WRITER_REPLAY');
-    this.#phase='pending';this.#binding=b;this.#intent=p;
+    if(this.#phase!=='reserved'||!this.#matches(b,p)||!Object.isFrozen(b)||!Object.isFrozen(p))throw Error('TRANSFER_ORIGINAL_WRITER_REPLAY');
+    this.#phase='pending';
     try{
       const raw=this.#native.create(file);
       if(!Number.isSafeInteger(raw.fd)||raw.fd<0||raw.pid!==process.pid||typeof raw.handle!=='bigint'||raw.handle<=0n||typeof raw.creation100ns!=='bigint'||raw.creation100ns<=0n||!Number.isSafeInteger(raw.session)||raw.session<0||typeof raw.volumeSerial!=='bigint'||!Buffer.isBuffer(raw.fileId)||raw.fileId.length!==16)throw Error('TRANSFER_ORIGINAL_WRITER_IDENTITY_DENIED');
@@ -73,6 +76,14 @@ export class OriginalReceiptWriter {
     return !!x&&!!y&&(['ownerId','projectId','sourceDeviceId','targetDeviceId','id','sourcePath','targetPath','stagePath','size','sha256'] as const).every(k=>x[k]===b[k])&&
       (['kind','requestId','epoch','offset','length','sha256','dispatched'] as const).every(k=>y[k]===p[k]);
   }
+  /** Reserve synchronously before the protected authority callback can run.
+   * This prevents a concurrent publication from reusing this receiver. The
+   * actual operation/claim authority remains the independent native owner. */
+  reservePublication(b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>){
+    this.assertReady();
+    if(!Object.isFrozen(b)||!Object.isFrozen(p)||p.kind!=='publish'||p.dispatched!==true||p.offset!==b.size||p.length!==0||p.sha256!==b.sha256)throw Error('TRANSFER_ORIGINAL_WRITER_RESERVATION_DENIED');
+    this.#binding=b;this.#intent=p;this.#phase='reserved';
+  }
   assertReady(){if(this.#phase!=='empty')throw Error('TRANSFER_ORIGINAL_WRITER_NOT_READY');}
   assertFinished(b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>){
     if(this.#phase!=='finished'||!this.#matches(b,p))throw Error('TRANSFER_ORIGINAL_WRITER_FINISH_UNCONFIRMED');
@@ -86,4 +97,11 @@ export class OriginalReceiptWriter {
     try{this.#native.assertLive();await this.#host.finish(this.#binding,this.#intent,this.#identity,this.#sha);if(this.#phase!=='pending')throw Error('TRANSFER_ORIGINAL_WRITER_NOT_LIVE');this.#native.assertLive();this.#native.closeAfterFinish();this.#phase='finished';}
     catch(e){this.#phase='unknown';throw e;}
   }
+}
+
+/** Protected bootstrap only: exact AI01 verifier, not arbitrary void callbacks.
+ * Enrollment and the native addon must come from the independently verified
+ * installed runtime/owner. No automatic loading or transport provisioning. */
+export function createVerifiedOriginalReceiptWriter(native:NativeOriginalReceiptWriter,enrollment:OriginalReceiptSessionEnrollment,transport:OriginalReceiptAuthenticatedExchange):OriginalReceiptWriter{
+  return new OriginalReceiptWriter(native,new VerifiedOriginalReceiptHostSession(enrollment,transport));
 }

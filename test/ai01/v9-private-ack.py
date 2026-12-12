@@ -3,10 +3,10 @@ original process/Job and writer HANDLE, signs exact evidence only after
 actual kernel correspondence. Separate Node ACK signer and native LAB host.
 No SCM install, real provider DB or production NX_HOST_AUTHORITY_V1.
 """
-import base64, ctypes as c, ctypes.wintypes as w, hashlib, json, os, subprocess, sys, tempfile, time
+import base64, ctypes as c, ctypes.wintypes as w, hashlib, json, os, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, PrivateFormat, NoEncryption
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, PrivateFormat, NoEncryption, load_pem_public_key
 
 k=c.WinDLL('kernel32',use_last_error=True)
 def api(name,ret,args):
@@ -55,19 +55,21 @@ def incarnation(proc):
     return ((t[0].dwHighDateTime<<32)|t[0].dwLowDateTime,ss.value)
 def same_bytes(h,n,digest):
     z=c.c_longlong();check(size(h,c.byref(z)) and z.value==n,'provider extent')
-    if not n:return
+    if not n:return b''
     buf=c.create_string_buffer(n);got=D()
     check(seek(h,0,None,0) and read(h,buf,n,c.byref(got),None) and got.value==n and sha(buf.raw)==digest,'provider exact bytes')
+    return buf.raw
 
 def run(root):
-    addon=str(Path(sys.argv[1]).resolve());native=str(Path(sys.argv[2]).resolve());script=str(Path(sys.argv[3]).resolve())
+    addon=str(Path(sys.argv[1]).resolve());native=str(Path(sys.argv[2]).resolve());script=str(Path(sys.argv[3]).resolve());clock=str(Path(sys.argv[5]).resolve());clock_pin=sys.argv[6]
+    check(sha(Path(clock).read_bytes())==clock_pin,'exact precise clock pin')
     procs=[];provider_original=None;j=jobcreate(None,None)
     check(j,'job')
     def spawn(cmd):
         p=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=None,text=True,encoding='utf8',bufsize=1)
         procs.append(p);return p
     try:
-        producer=spawn(['node','--import','tsx',script,'producer'])
+        producer=spawn(['node','--import','tsx',script,'producer',clock,clock_pin])
         check(assign(j,int(producer._handle)),'assign original job')
         born,session_id=incarnation(producer)
         host=spawn([native])
@@ -75,19 +77,27 @@ def run(root):
         hj=duplicate(current(),j,int(host._handle))
         rawsend(host,f'{hp.value} {hj.value}')
         provider_key=Ed25519PrivateKey.generate();ack_key=Ed25519PrivateKey.generate()
-        b={'ownerId':'owner','projectId':'project','sourceDeviceId':'source','targetDeviceId':'target','id':'job',
-           'sourcePath':'C:\\src','targetPath':'C:\\dst','stagePath':'C:\\stage','sha256':'a'*64,'size':7}
-        p={'kind':'publish','requestId':'request','sha256':b['sha256'],'epoch':1,'offset':7,'length':0,'dispatched':True}
-        receipt={'jobId':'job','requestId':'request','epoch':1,'targetDeviceId':'target','targetPath':'C:\\dst','size':7,'sha256':b['sha256'],'proof':'c'*86}
+        job_id=str(uuid.uuid4());request_id=str(uuid.uuid4());target=str(root/'target.bin')
+        b={'ownerId':str(uuid.uuid4()),'projectId':'v9-lab','sourceDeviceId':str(uuid.uuid4()),'targetDeviceId':str(uuid.uuid4()),'id':job_id,
+           'sourcePath':str(root/'source.bin'),'targetPath':target,'stagePath':target+'.nexowire-upload-'+job_id+'.part','sha256':sha(b''),'size':0}
+        p={'kind':'publish','requestId':request_id,'sha256':b['sha256'],'epoch':1,'offset':0,'length':0,'dispatched':True}
+        receipt={'jobId':job_id,'requestId':request_id,'epoch':1,'targetDeviceId':b['targetDeviceId'],'targetPath':target,'size':0,'sha256':b['sha256']}
         e={'operationSha256':sha(os.urandom(32)),'sessionBinding':sha(os.urandom(32)),'bindingSha256':sha(canon(b)),'intentSha256':sha(canon(p)),
            'signerPublicKeyPem':public(ack_key),'signerSpkiSha256':pin(ack_key)}
-        issuer=spawn(['node','--import','tsx',script,'issuer'])
+        issuer=spawn(['node','--import','tsx',script,'issuer',clock,clock_pin])
         send(issuer,{'enrollment':{**e,'providerPublicKeyPem':public(provider_key),'providerSpkiSha256':pin(provider_key),
              'producerPid':producer.pid,'producerCreation100ns':str(born),'producerSession':session_id},
              'key':ack_key.private_bytes(Encoding.PEM,PrivateFormat.PKCS8,NoEncryption()).decode()})
         check(line(issuer)=={'type':'ready'},'issuer ready before producer deadline')
         evidence_log={'enrollment':e,'providerPublicKeyPem':public(provider_key),'providerSpkiSha256':pin(provider_key),'steps':[]}
-        send(producer,{'binding':b,'intent':p,'receipt':receipt,'enrollment':e,'file':str(root/'receipt.json'),'addon':addon})
+        send(producer,{'binding':b,'intent':p,'receipt':receipt,'enrollment':e,'file':str(root/(request_id+'.json')),'addon':addon})
+        receipt_enrollment=line(producer);check(receipt_enrollment['type']=='receipt-enrollment','receipt signer enrollment')
+        receipt_key=load_pem_public_key(receipt_enrollment['publicKeyPem'].encode());signed_receipt=receipt_enrollment['receipt']
+        check({key:value for key,value in signed_receipt.items() if key!='proof'}==receipt,'receipt original scope')
+        receipt_signing_bytes=canon(['nexowire.native-transfer.final.v1',b['ownerId'],b['projectId'],b['sourceDeviceId'],b['sourcePath'],b['targetDeviceId'],b['targetPath'],b['stagePath'],b['id'],b['size'],b['sha256'],receipt['jobId'],receipt['requestId'],receipt['epoch'],receipt['targetDeviceId'],receipt['targetPath'],receipt['size'],receipt['sha256']])
+        receipt_key.verify(base64.urlsafe_b64decode(signed_receipt['proof']+'=='),receipt_signing_bytes)
+        check(sha(receipt_key.public_bytes(Encoding.DER,PublicFormat.SubjectPublicKeyInfo)) not in (pin(provider_key),pin(ack_key)),'independent receipt signer')
+        evidence_log['receiptSignerPublicKeyPem']=receipt_enrollment['publicKeyPem'];evidence_log['binding']=b;evidence_log['intent']=p;evidence_log['receipt']=signed_receipt
         original_identity=None;adopted=None
         for step in ('CAPTURE','ADOPT','FINISH'):
             req=line(producer);check(req['type']=='request','producer request')
@@ -104,7 +114,10 @@ def run(root):
                     check(q['receiptBytes']==0,'empty capture');provider_original=slot;slot=None;original_identity=identity
                 else:
                     check(identity==original_identity and compare(provider_original,slot),'provider same original object')
-                same_bytes(provider_original,q['receiptBytes'],q['receiptBytesSha256'])
+                actual=same_bytes(provider_original,q['receiptBytes'],q['receiptBytesSha256'])
+                if step!='CAPTURE':
+                    expected=json.dumps(signed_receipt,separators=(',',':'),ensure_ascii=False).encode('utf8')
+                    check(actual==expected and json.loads(actual)==signed_receipt,'provider independently verified signed receipt bytes')
                 if step=='ADOPT':adopted=(q['receiptBytes'],q['receiptBytesSha256'])
                 if step=='FINISH':check(adopted==(q['receiptBytes'],q['receiptBytesSha256']),'provider finish same receipt')
             finally:
@@ -116,12 +129,12 @@ def run(root):
                 terminal_raw=envelope({'domain':'nexowire.lab.original-terminal.v1','operationSha256':q['operationSha256'],
                       'requestSha256':sha(raw),'receiptBytesSha256':q['receiptBytesSha256'],'producerSha256':sha(canon(identity))},provider_key)
                 terminal=sha(terminal_raw)
-            time.sleep(.025);now=int(time.time()*1000)
+            now=time.time_ns()//1_000_000
             proof=envelope({'domain':'nexowire.transfer.original-custody-evidence.v1','step':step,'operationSha256':q['operationSha256'],
                 'sessionBinding':q['sessionBinding'],'requestSha256':sha(raw),'challenge':ask['challenge'],'producerSha256':sha(canon(identity)),
                 'receiptBytes':q['receiptBytes'],'receiptBytesSha256':q['receiptBytesSha256'],'issuedMs':now,'expiresMs':now+1400,
                 'terminalProofSha256':terminal,'effectAuthorized':False,'releaseAuthorized':False,'status':'ORIGINAL_CUSTODY_EVIDENCE'},provider_key)
-            time.sleep(.025);send(issuer,{'raw':base64.b64encode(proof).decode()})
+            send(issuer,{'raw':base64.b64encode(proof).decode()})
             dispatch=line(issuer)
             check(dispatch['type']=='dispatch' and dispatch['q']==q and dispatch['requestSha256']==sha(raw) and dispatch['terminalProofSha256']==terminal,'verified provider before native dispatch')
             rawsend(host,' '.join(map(str,[step,identity['handle'],identity['pid'],identity['creation100ns'],identity['session'],identity['volumeSerial'],
@@ -131,11 +144,12 @@ def run(root):
             ack=line(issuer);check(ack['type']=='ack','issuer ACK')
             evidence_log['steps'].append({'request':req['raw'],'providerProof':base64.b64encode(proof).decode(),'ack':ack['raw'],
                 'terminalProof':base64.b64encode(terminal_raw).decode() if terminal_raw else None,'challenge':ask['challenge']})
-            time.sleep(.025);send(producer,ack)
+            send(producer,ack)
             print('NX09_PASS actual_addon_native_provider_'+step.lower(),flush=True)
-        result=line(producer);check(result['type']=='finished' and (result['bytes'],result['sha'])==adopted,'authenticated finish closes original addon')
+        result=line(producer);check(result['type']=='finished' and (result['bytes'],result['sha'])==adopted and result['barriers']==1,'authenticated finish closes original addon')
         check(producer.wait(timeout=10)==0 and issuer.wait(timeout=10)==0,'producer/issuer exit')
         print('NX09_PASS authenticated_finish_actual_addon_close',flush=True)
+        print('NX09_PASS actual_receipt_store_separate_signer_and_barrier',flush=True)
         same_bytes(provider_original,*adopted)
         time.sleep(.1);rawsend(host,'DRAIN');check(rawline(host)=='LAB_DRAIN_AND_RETAINED_BYTES' and host.wait(timeout=10)==0,'native retained bytes after producer drain')
         print('NX09_PASS independent_provider_and_native_retain_after_drain',flush=True)
@@ -148,4 +162,4 @@ def run(root):
         if provider_original:close(provider_original)
         close(j)
 with tempfile.TemporaryDirectory(prefix='nx09-lab-') as root:run(Path(root))
-print('NX09_E2E_TOTAL 5',flush=True)
+print('NX09_E2E_TOTAL 6',flush=True)

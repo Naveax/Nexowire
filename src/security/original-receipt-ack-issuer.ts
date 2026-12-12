@@ -1,5 +1,6 @@
 import {createHash,createPublicKey,randomBytes,sign,verify,type KeyObject} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
+import {assertRecoveryRuntimeClock,type RuntimeClock} from './recovery-runtime-clock.js';
 import {ORIGINAL_RECEIPT_CONTRACT,ORIGINAL_RECEIPT_LIMIT,type OriginalReceiptSessionEnrollment} from '../agent/original-receipt-host-session.js';
 
 /* Private review composition. No listener or signer loading. The enrolled
@@ -67,12 +68,12 @@ export class OriginalReceiptAckIssuer{
   #state:0|1|2|3|'UNKNOWN'=0;#busy=false;#identity='';#extent=0;#bytes=zero;
   readonly #nonces=new Set<string>();
   readonly #e:Readonly<ReceiptIssuerEnrollment>;readonly #provider:KeyObject;readonly #signer:KeyObject;
-  readonly #boundary:OriginalReceiptAuthorityBoundary;
-  constructor(e:ReceiptIssuerEnrollment,signer:KeyObject,boundary:OriginalReceiptAuthorityBoundary){
+  readonly #boundary:OriginalReceiptAuthorityBoundary;readonly #clock:RuntimeClock;
+  constructor(e:ReceiptIssuerEnrollment,signer:KeyObject,boundary:OriginalReceiptAuthorityBoundary,clock:RuntimeClock){
     if(!e||![e.operationSha256,e.sessionBinding,e.bindingSha256,e.intentSha256,e.signerSpkiSha256,e.providerSpkiSha256].every(nz)||
       e.signerSpkiSha256===e.providerSpkiSha256||!uint(e.producerPid,0xffffffff,1)||!u64(e.producerCreation100ns,1n)||!uint(e.producerSession,0xffffffff)||
       !boundary||!['assertLive','evidence','dispatch','invalidate'].every(k=>typeof (boundary as unknown as Record<string,unknown>)[k]==='function'))deny('NX09_ACK_ENROLLMENT');
-    this.#e=Object.freeze({...e});this.#provider=createPublicKey(e.providerPublicKeyPem);this.#signer=signer;
+    this.#clock=assertRecoveryRuntimeClock(clock);this.#e=Object.freeze({...e});this.#provider=createPublicKey(e.providerPublicKeyPem);this.#signer=signer;
     if(this.#provider.asymmetricKeyType!=='ed25519'||hash(this.#provider.export({type:'spki',format:'der'}))!==e.providerSpkiSha256||
       signer.type!=='private'||signer.asymmetricKeyType!=='ed25519'||hash(createPublicKey(signer).export({type:'spki',format:'der'}))!==e.signerSpkiSha256||
       hash(createPublicKey(e.signerPublicKeyPem).export({type:'spki',format:'der'}))!==e.signerSpkiSha256)
@@ -84,10 +85,10 @@ export class OriginalReceiptAckIssuer{
   #live(){if(this.#state==='UNKNOWN')return this.#unknown();this.#boundary.assertLive();}
   async issue(raw:Buffer,signal:AbortSignal):Promise<Buffer>{
     if(this.#busy||this.#state==='UNKNOWN'||this.#state===3)return this.#unknown();
-    this.#busy=true;const started=performance.now(),wall=Date.now();
+    this.#busy=true;const started=performance.now(),startClock=this.#clock.sample(),wall=startClock.wallMs;
     const ac=new AbortController();const abort=()=>ac.abort();signal.addEventListener('abort',abort,{once:true});
     if(signal.aborted)abort();const timer=setTimeout(abort,1800);
-    const check=()=>{ac.signal.throwIfAborted();this.#live();if(performance.now()-started>=1800||Date.now()<wall)deny('NX09_ACK_DEADLINE');};
+    const check=()=>{ac.signal.throwIfAborted();this.#live();const t=this.#clock.checked(startClock);if(performance.now()-started>=1800||t.now<wall)deny('NX09_ACK_DEADLINE');return t;};
     try{
       check();const bytes=Buffer.from(raw),q=parseOriginalReceiptRequest(bytes),requestSha256=hash(bytes),identity=hash(canon(q.producer));
       if(q.step!==(['CAPTURE','ADOPT','FINISH'] as const)[this.#state]||this.#nonces.has(q.nonce)||
@@ -101,22 +102,22 @@ export class OriginalReceiptAckIssuer{
       const env=exact(parse(proofRaw),['payload','signature']),payload=b64(env.payload),sig=b64(env.signature);
       if(sig.length!==64||!verify(null,payload,this.#provider,sig))return this.#unknown();
       const p=exact(parse(payload),['domain','step','operationSha256','sessionBinding','requestSha256','challenge','producerSha256','receiptBytes','receiptBytesSha256','issuedMs','expiresMs','terminalProofSha256','effectAuthorized','releaseAuthorized','status']);
-      const now=Date.now();
+      const fresh=check(),now=fresh.now;
       if(p.domain!==ORIGINAL_RECEIPT_EVIDENCE||p.step!==q.step||p.operationSha256!==q.operationSha256||p.sessionBinding!==q.sessionBinding||
         p.requestSha256!==requestSha256||p.challenge!==challenge||p.producerSha256!==identity||p.receiptBytes!==q.receiptBytes||
         p.receiptBytesSha256!==q.receiptBytesSha256||p.effectAuthorized!==false||p.releaseAuthorized!==false||p.status!=='ORIGINAL_CUSTODY_EVIDENCE'||
-        !uint(p.issuedMs,Number.MAX_SAFE_INTEGER)||!uint(p.expiresMs,Number.MAX_SAFE_INTEGER)||p.issuedMs<wall||p.issuedMs>now||p.expiresMs<=now||
+        !uint(p.issuedMs,Number.MAX_SAFE_INTEGER)||!uint(p.expiresMs,Number.MAX_SAFE_INTEGER)||p.issuedMs<wall||p.issuedMs>now||p.expiresMs<=fresh.expiryNow||
         p.expiresMs-p.issuedMs>1800||(q.step==='FINISH'?!nz(p.terminalProofSha256):p.terminalProofSha256!==null))return this.#unknown();
       const terminal=q.step==='FINISH'?String(p.terminalProofSha256):null;
       const native=await this.#boundary.dispatch(q,requestSha256,terminal,ac.signal);check();
-      if(!native||native.status!=='LOCAL_CUSTODY_STATUS_ONLY'||native.requestSha256!==requestSha256||Date.now()>=p.expiresMs)return this.#unknown();
-      const issuedMs=Date.now(),expiresMs=Math.min(issuedMs+1500,p.expiresMs);
+      if(!native||native.status!=='LOCAL_CUSTODY_STATUS_ONLY'||native.requestSha256!==requestSha256||check().expiryNow>=p.expiresMs)return this.#unknown();
+      const issuedMs=check().now,expiresMs=Math.min(issuedMs+1500,p.expiresMs);
       if(expiresMs<=issuedMs)return this.#unknown();
       const ack=canon({domain:q.domain,step:q.step,operationSha256:q.operationSha256,sessionBinding:q.sessionBinding,nonce:q.nonce,
         requestSha256,signerSpkiSha256:this.#e.signerSpkiSha256,receiptBytes:q.receiptBytes,receiptBytesSha256:q.receiptBytesSha256,
         receiptLimit:q.receiptLimit,status:'ORIGINAL_CUSTODY_ACK',issuedMs,expiresMs,terminalProofSha256:terminal,effectAuthorized:false,releaseAuthorized:false});
       const out=canon({payload:ack.toString('base64url'),signature:sign(null,ack,this.#signer).toString('base64url')});check();
-      if(Date.now()>=expiresMs)return this.#unknown();
+      if(check().expiryNow>=expiresMs)return this.#unknown();
       if(q.step==='CAPTURE')this.#identity=identity;
       if(q.step==='ADOPT'){this.#extent=q.receiptBytes;this.#bytes=q.receiptBytesSha256;}
       this.#state=q.step==='CAPTURE'?1:q.step==='ADOPT'?2:3;return out;

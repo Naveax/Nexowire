@@ -1,3 +1,4 @@
+import {assertTransferReceiptExtentV1} from './transfer-receipt-cap.js';
 import {createHash,verify,type KeyObject} from 'node:crypto';
 import {promises as fs} from 'node:fs';
 import path from 'node:path';
@@ -96,6 +97,10 @@ export class NativeTransferPublisher {
     const b=Object.freeze({...binding}),l=Object.freeze({...lease}),p=Object.freeze({...intent});
     this.validate(b,l,p,'publish');
     if(p.offset!==b.size||p.length!==0||p.sha256!==b.sha256)deny('NATIVE_TRANSFER_PUBLISH_INVALID');
+    // Signature is canonical base64url Ed25519 (86 ASCII bytes). Compute
+    // exact existing receipt JSON extent before any publish mutation.
+    const receipt={jobId:b.id,requestId:p.requestId,epoch:p.epoch,targetDeviceId:b.targetDeviceId,targetPath:b.targetPath,size:b.size,sha256:b.sha256};
+    assertTransferReceiptExtentV1(Buffer.byteLength(JSON.stringify({...receipt,proof:'A'.repeat(86)}),'utf8'));
     return this.execute(b,l,p,async(stage,target)=>{
       const s=await fs.lstat(stage,{bigint:true});
       if(!s.isFile()||s.nlink!==1n||s.size!==BigInt(b.size))deny('NATIVE_TRANSFER_STAGE_CHANGED');
@@ -111,7 +116,6 @@ export class NativeTransferPublisher {
       const final=await hashNativeTransferFile(target,Math.max(1,b.size));
       const info=await fs.lstat(target,{bigint:true});
       if(info.dev!==s.dev||info.ino!==s.ino||info.nlink!==1n||final.size!==b.size||final.sha256!==b.sha256)deny('NATIVE_TRANSFER_PUBLISH_CHANGED');
-      const receipt={jobId:b.id,requestId:p.requestId,epoch:p.epoch,targetDeviceId:b.targetDeviceId,targetPath:b.targetPath,size:b.size,sha256:b.sha256};
       const proof=await this.admission.signFinal(finalTransferSigningBytes(b,receipt));
       if(typeof proof!=='string'||proof.length!==86||Buffer.from(proof,'base64url').toString('base64url')!==proof)deny('NATIVE_TRANSFER_SIGNER_INVALID');
       const signed=Object.freeze({...receipt,proof});
