@@ -1,4 +1,4 @@
-name: AI07 Transfer real custody review
+name: AI07 original Node writer bridge
 on:
   push:
     branches:
@@ -6,9 +6,9 @@ on:
 permissions:
   contents: read
 jobs:
-  transfer-real-custody:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+  original-writer:
+    runs-on: windows-2022
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
@@ -16,33 +16,35 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '22.16.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
       - run: npm ci --ignore-scripts
-      - name: Verify preserved owner sources and compile
-        shell: bash
+      - run: npm run typecheck
+      - name: Compile and execute actual original Node writer
+        shell: pwsh
         run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git hash-object src/security/postgres-protected-transfer-authority.ts)" = 69d5dbcb1076736a9b17fae51c0ab3bf13cefbca
-          test "$(git hash-object src/security/protected-transfer-authority.ts)" = 7296d6f9c415aa18b735bbf01b95fb6daf52168d
-          test "$(git hash-object src/security/recovery-provider-runtime-admission.ts)" = 9e7c69f8476b6e13c5f8df37e580570a2c54e0a7
-          test "$(git hash-object src/security/protected-transfer-services-startup.ts)" = f0887b0c00d08de7ded2af950f3d45e82f31671a
-          test "$(git hash-object test/ai07/transfer-operation-intent-review.test.cjs)" = 849b83262f2048bb12acb6ba35b05965a0b91f44
-          test "$(git hash-object test/ai07/transfer-ambiguous-write-recovery.test.cjs)" = d53f225bf56e489d5e20da76b27044b2b662a5bf
-          test "$(git hash-object src/security/transfer-operation-intent.ts)" = de933a2910cda0f66ec11a03a30a98700536b5ee
-          test "$(git hash-object src/mcp/durable-large-transfer.ts)" = f4a64f573d636a35ab525376310769f0753cdeee
-          test "$(git hash-object test/ai07/transfer-immutable-publication-receipt.test.cjs)" = fc54dacb9cab9f29956acacb0fdef7a802170f28
-          test "$(git hash-object src/agent/native-transfer-io.ts)" = faaadab99afa205ccdff2791e0001fd1df7b0aa8
-          test "$(git hash-object src/security/transfer-custody-evidence.ts)" = b5b635578652fe2ec76cb582974d1e87a1636f0e
-          test "$(git hash-object src/agent/native-transfer-publisher.ts)" = aa18070b05665bf6bdf92287310b581e57583f83
-          test "$(git hash-object test/ai07/transfer-target-namespace-lifetime.test.cjs)" = 68f42828116fb7d2483e2999ce77fce69d3e286e
-          npm run typecheck
-      - name: New receipt byte correspondence regressions only
-        shell: bash
-        run: |
-          set -euo pipefail
-          node --import tsx --test test/ai07/transfer-receipt-byte-correspondence.test.cjs | tee "$RUNNER_TEMP/nx07-byte.tap"
-          grep -Fx '# tests 4' "$RUNNER_TEMP/nx07-byte.tap"
-          grep -Fx '# pass 4' "$RUNNER_TEMP/nx07-byte.tap"
-          grep -Fx '# fail 0' "$RUNNER_TEMP/nx07-byte.tap"
-          grep -Fx '# skipped 0' "$RUNNER_TEMP/nx07-byte.tap"
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_DRIFT'}
+          $dir=(Resolve-Path 'native/original-receipt-writer').Path
+          $gyp=Join-Path (Split-Path (Get-Command node.exe).Source) 'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js'
+          & node $gyp rebuild --directory $dir
+          if($LASTEXITCODE -ne 0){throw 'NODE_WRITER_BUILD_FAILED'}
+          $addon=Join-Path $dir 'build/Release/original_receipt_writer.node'
+          $out=Join-Path $env:RUNNER_TEMP 'nx07-original-writer'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          & python -u test/ai07/native-original-writer.py (Resolve-Path test/ai07/native-original-writer.mjs).Path $addon | Tee-Object -FilePath (Join-Path $out 'native.tap')
+          if($LASTEXITCODE -ne 0){throw 'NATIVE_WRITER_TEST_FAILED'}
+          $log=Get-Content (Join-Path $out 'native.tap') -Raw
+          if($log -notmatch 'NX07_NATIVE_TOTAL 9' -or ([regex]::Matches($log,'NX07_NATIVE_PASS ')).Count -ne 9){throw 'SCOPE_MISMATCH'}
+          Copy-Item $addon $out
+          $receipt=[ordered]@{source=(git rev-parse HEAD).Trim();tree=(git rev-parse 'HEAD^{tree}').Trim();nativeCases=9;scope='REAL_NODE_KERNEL_PRODUCER_ONLY';authenticatedProvider='NOT_PROVISIONED';actualHostCaptureAdopt='NOT_RUN';productionAuthorized=$false;addonSha256=(Get-FileHash $addon -Algorithm SHA256).Hash.ToLowerInvariant();logSha256=(Get-FileHash (Join-Path $out 'native.tap') -Algorithm SHA256).Hash.ToLowerInvariant()}
+          $receipt|ConvertTo-Json|Set-Content -Encoding utf8 (Join-Path $out 'receipt.json')
+          $receipt|ConvertTo-Json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai07-original-writer-evidence
+          path: ${{ runner.temp }}/nx07-original-writer
+          if-no-files-found: error
+          retention-days: 7

@@ -1,6 +1,7 @@
-import {type KeyObject} from 'node:crypto';
+import {createHash,type KeyObject} from 'node:crypto';
 import {promises as fs} from 'node:fs';
 import path from 'node:path';
+import type {OriginalReceiptWriter} from './original-receipt-writer.js';
 import {verifyNativeTransferReceipt} from './native-transfer-publisher.js';
 import type {LargeTransferBinding,LargeTransferIntent,LargeTransferFinalReceipt} from '../mcp/durable-large-transfer.js';
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -37,7 +38,7 @@ function receiptFor(b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferInt
  * namespace for the whole operation and provide a real namespace flush. */
 export class ProtectedTransferReceiptStore {
   constructor(private readonly root:string,private readonly publicKey:KeyObject,
-    private readonly flush:(directory:string)=>Promise<void>){
+    private readonly flush:(directory:string)=>Promise<void>,private readonly originalWriter?:OriginalReceiptWriter){
     if(!path.isAbsolute(root)||publicKey.type!=='public'||publicKey.asymmetricKeyType!=='ed25519'||typeof flush!=='function')deny('TRANSFER_RECEIPT_STORE_CONFIG_INVALID');
   }
   private file(p:Readonly<LargeTransferIntent>){if(!uuid.test(p.requestId))return deny('TRANSFER_RECEIPT_ID_INVALID');return path.join(this.root,p.requestId+'.json');}
@@ -48,7 +49,8 @@ export class ProtectedTransferReceiptStore {
     const file=this.file(p),data=Buffer.from(JSON.stringify(r),'utf8');
     if(data.length>MAX_RECEIPT)deny('TRANSFER_RECEIPT_TOO_LARGE');
     // Never overwrite an existing receipt or repair an ambiguous partial file.
-    const fd=await fs.open(file,'wx+',0o600);
+    const local=this.originalWriter?undefined:await fs.open(file,'wx+',0o600);
+    const fd=this.originalWriter?await this.originalWriter.open(file,b,p):local!;
     try{
       await fd.writeFile(data);await fd.sync();
       const opened=await fd.stat({bigint:true}),before=await fs.lstat(file,{bigint:true});
@@ -68,7 +70,9 @@ export class ProtectedTransferReceiptStore {
       const after=await fd.stat({bigint:true}),current=await fs.lstat(file,{bigint:true});
       if(!readback.equals(data))deny('TRANSFER_RECEIPT_STORE_CHANGED');
       for(const s of [after,current])if(!s.isFile()||s.dev!==opened.dev||s.ino!==opened.ino||s.nlink!==1n||s.size!==opened.size||s.mtimeNs!==opened.mtimeNs||s.ctimeNs!==opened.ctimeNs)deny('TRANSFER_RECEIPT_STORE_CHANGED');
-    }finally{await fd.close();}
+      if(this.originalWriter)await this.originalWriter.adopt(r,data.length,createHash('sha256').update(data).digest('hex'));
+    }catch(e){this.originalWriter?.quarantine();throw e;}
+    finally{if(local)await local.close();}
   }
   async lookup(rawBinding:Readonly<LargeTransferBinding>,rawIntent:Readonly<LargeTransferIntent>):Promise<LargeTransferFinalReceipt|undefined>{
     const b=bindingSnapshot(rawBinding),p=intentSnapshot(rawIntent);
