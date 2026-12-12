@@ -47,10 +47,9 @@ static BOOL nx_mapped_span(ULONGLONG start,ULONGLONG count,ULONGLONG bound){
   return start<=bound&&count<=bound-start;
 }
 static BOOL nx_mapped_exec_bytes(const BYTE *base,DWORD imageSize,const BYTE *raw,
-    DWORD rawSize,const IMAGE_SECTION_HEADER *s){
-  DWORD span=s->Misc.VirtualSize?s->Misc.VirtualSize:s->SizeOfRawData;
-  DWORD initialized=s->SizeOfRawData<span?s->SizeOfRawData:span;
-  if(!span||!initialized||(s->Characteristics&IMAGE_SCN_MEM_WRITE)||
+    DWORD rawSize,const IMAGE_SECTION_HEADER *s,DWORD span){
+  DWORD initialized=s->SizeOfRawData;
+  if(!span||!initialized||initialized>span||(s->Characteristics&IMAGE_SCN_MEM_WRITE)||
      !nx_mapped_span(s->VirtualAddress,span,imageSize)||
      !nx_mapped_span(s->PointerToRawData,initialized,rawSize))return FALSE;
   BYTE buf[4096];
@@ -67,6 +66,44 @@ static BOOL nx_mapped_exec_bytes(const BYTE *base,DWORD imageSize,const BYTE *ra
     if(prefix&&memcmp(buf,raw+s->PointerToRawData+at,prefix))return FALSE;
     for(DWORD i=prefix;i<n;i++)if(buf[i])return FALSE;
     at+=n;
+  }
+  return TRUE;
+}
+/* Closed executable-page coverage: section padding is checked too, and
+ * no executable protection may appear on headers or non-executable sections.
+ * A PE with loader-modified executable bytes is intentionally denied. */
+typedef struct NX_MAPPED_RANGE {DWORD start,end;} NX_MAPPED_RANGE;
+static BOOL nx_mapped_round(DWORD bytes,DWORD page,DWORD *out){
+  ULONGLONG n=((ULONGLONG)bytes+page-1)&~((ULONGLONG)page-1);
+  if(!bytes||!page||n>NX_MAPPED_MAX)return FALSE;
+  *out=(DWORD)n;return TRUE;
+}
+static BOOL nx_mapped_exec_inventory(const BYTE *base,DWORD size,
+    const NX_MAPPED_RANGE *ranges,DWORD count){
+  DWORD at=0;
+  while(at<size){
+    MEMORY_BASIC_INFORMATION mbi={0};ULONG_PTR p=(ULONG_PTR)base+at;
+    if(VirtualQuery((LPCVOID)p,&mbi,sizeof(mbi))!=sizeof(mbi)||
+       mbi.AllocationBase!=base||!mbi.RegionSize||
+       (ULONG_PTR)mbi.BaseAddress>p)return FALSE;
+    SIZE_T offset=(SIZE_T)(p-(ULONG_PTR)mbi.BaseAddress);
+    if(offset>=mbi.RegionSize)return FALSE;
+    SIZE_T available=mbi.RegionSize-offset;
+    DWORD length=size-at;if(available<length)length=(DWORD)available;
+    if(!length)return FALSE;
+    DWORD prot=mbi.Protect&0xffu;
+    if(mbi.State==MEM_COMMIT&&(prot==PAGE_EXECUTE||prot==PAGE_EXECUTE_READ||
+       prot==PAGE_EXECUTE_READWRITE||prot==PAGE_EXECUTE_WRITECOPY)){
+      if(mbi.Type!=MEM_IMAGE||(mbi.Protect!=PAGE_EXECUTE&&mbi.Protect!=PAGE_EXECUTE_READ))return FALSE;
+      DWORD next=at,end=at+length;
+      for(DWORD i=0;i<count&&next<end;i++){
+        if(ranges[i].end<=next)continue;
+        if(ranges[i].start>next)return FALSE;
+        next=ranges[i].end<end?ranges[i].end:end;
+      }
+      if(next!=end)return FALSE;
+    }
+    at+=length;
   }
   return TRUE;
 }
@@ -112,15 +149,25 @@ NX_MAPPED_RESULT nx_mapped_image_verify(HMODULE module,const NX_MAPPED_IMAGE_PIN
   result=NX_MAPPED_BACKING_DENIED;
   if(same(module,(PVOID)raw)!=0)goto done;
   result=NX_MAPPED_CODE_DENIED;
-  DWORD executable=0;
+  DWORD executable=0,previous=0;NX_MAPPED_RANGE ranges[96]={0};
+  SYSTEM_INFO system={0};GetSystemInfo(&system);DWORD page=system.dwPageSize;
+  if(!page||(page&(page-1))||nt.OptionalHeader.SectionAlignment<page||
+     info.SizeOfImage%page||nt.OptionalHeader.SizeOfHeaders>size||
+     !nx_mapped_round(nt.OptionalHeader.SizeOfHeaders,page,&previous))goto done;
   for(DWORD i=0;i<nt.FileHeader.NumberOfSections;i++){
-    IMAGE_SECTION_HEADER s={0};
+    IMAGE_SECTION_HEADER s={0};DWORD span=0;
     memcpy(&s,raw+table+i*sizeof(s),sizeof(s));
+    DWORD logical=s.Misc.VirtualSize>s.SizeOfRawData?s.Misc.VirtualSize:s.SizeOfRawData;
+    if(!nx_mapped_round(logical,page,&span)||s.VirtualAddress%page||
+       s.VirtualAddress<previous||!nx_mapped_span(s.VirtualAddress,span,info.SizeOfImage)||
+       (s.SizeOfRawData&&(!s.PointerToRawData||
+         !nx_mapped_span(s.PointerToRawData,s.SizeOfRawData,size))))goto done;
+    previous=s.VirtualAddress+span;
     if(!(s.Characteristics&IMAGE_SCN_MEM_EXECUTE))continue;
-    executable++;
-    if(!nx_mapped_exec_bytes((const BYTE*)module,info.SizeOfImage,raw,(DWORD)size,&s))goto done;
+    ranges[executable].start=s.VirtualAddress;ranges[executable++].end=previous;
+    if(!nx_mapped_exec_bytes((const BYTE*)module,info.SizeOfImage,raw,(DWORD)size,&s,span))goto done;
   }
-  if(!executable)goto done;
+  if(!executable||!nx_mapped_exec_inventory((const BYTE*)module,info.SizeOfImage,ranges,executable))goto done;
   result=NX_MAPPED_BACKING_DENIED;
   if(same(module,(PVOID)raw)!=0)goto done;
   result=NX_MAPPED_FILE_DENIED;

@@ -68,7 +68,28 @@ int wmain(int argc,wchar_t **argv){
   if(!VirtualProtect((LPVOID)function,1,old,&ignored))goto done;
   if(!check(result==NX_MAPPED_CODE_DENIED,"writable_executable_page_denied"))goto done;
   if(!check(nx_mapped_image_verify(loaded,&dll)==NX_MAPPED_MATCH,"restored_page_readback_matches"))goto done;
-  printf("NX_MAPPED_TOTAL %d\n",checks);rc=checks==10?0:2;
+  /* Alter one byte of the disposable export, never execute it, restore
+   * RX before checking, then restore the exact original byte unconditionally. */
+  BYTE *code=(BYTE*)(ULONG_PTR)function;
+  BYTE original=*code;
+  if(!VirtualProtect(code,1,PAGE_READWRITE,&old))goto done;
+  *code=(BYTE)(original^1u);
+  if(!VirtualProtect(code,1,old,&ignored))goto done;
+  if(!FlushInstructionCache(GetCurrentProcess(),code,1))goto done;
+  result=nx_mapped_image_verify(loaded,&dll);
+  DWORD modifiedProtection=0;
+  if(!VirtualProtect(code,1,PAGE_READWRITE,&modifiedProtection))goto done;
+  *code=original;
+  if(!VirtualProtect(code,1,modifiedProtection,&ignored)||
+     !FlushInstructionCache(GetCurrentProcess(),code,1))goto done;
+  if(!check(result==NX_MAPPED_CODE_DENIED,"modified_RX_bytes_same_backing_denied"))goto done;
+  FARPROC data=GetProcAddress(loaded,"nx_fixture_data");
+  if(!data||!VirtualProtect((LPVOID)data,1,PAGE_EXECUTE_READ,&old))goto done;
+  result=nx_mapped_image_verify(loaded,&dll);
+  if(!VirtualProtect((LPVOID)data,1,old,&ignored))goto done;
+  if(!check(result==NX_MAPPED_CODE_DENIED,"unexpected_executable_data_page_denied"))goto done;
+  if(!check(nx_mapped_image_verify(loaded,&dll)==NX_MAPPED_MATCH,"original_bytes_and_protections_restored"))goto done;
+  printf("NX_MAPPED_TOTAL %d\n",checks);rc=checks==13?0:2;
 done:
   if(privateView)VirtualFree(privateView,0,MEM_RELEASE);
   if(loaded)FreeLibrary(loaded);
