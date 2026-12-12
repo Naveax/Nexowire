@@ -41,7 +41,8 @@ test('real PG witness, existing CAS and restore divergence',async()=>{
  const cfg=(cluster,user='nx_fixture_admin',database='postgres')=>({host:path.join(root,cluster,'sock'),port:cluster==='external'?55484:55483,user,database,connectionTimeoutMillis:2000,max:8});
  const ext=new pg.Pool(cfg('external')),admin=new pg.Pool(cfg('primary')),consume=new pg.Pool(cfg('primary','nx_fixture_consume')),reconcile=new pg.Pool(cfg('primary','nx_fixture_reconcile'));
  const ackPool=new pg.Pool(cfg('primary','nx_fixture_ack'));
- const pools=[ext,admin,consume,reconcile,ackPool],servers=[],tls=certificates(mkdtempSync(path.join(root,'tls-')));
+ const settlementPool=new pg.Pool(cfg('primary','nx_fixture_transfer_settle'));
+ const pools=[ext,admin,consume,reconcile,ackPool,settlementPool],servers=[],tls=certificates(mkdtempSync(path.join(root,'tls-')));
  let passed=0;const ok=name=>{passed++;console.log('NX03_PASS '+name);};
  async function seed(primary=false,ackRoute=false){
   const authorityId=uid(),storeId=uid(),ownerAccountId=uid(),deviceId=uid(),deviceEpoch=uid(),sessionEpoch=uid(),directoryHead=h('a');
@@ -105,7 +106,7 @@ test('real PG witness, existing CAS and restore divergence',async()=>{
   o.operation=original.operationCandidate;target.operationIntentSha256=o.operation.intentSha256;
   const originalSig=sign(null,Buffer.from(json(o)),evidence.privateKey);
   let terminalProof,confirmProof;
-  const provider=f.backend.bindTransferPublication({primarySettlement:admin,targetSigner:signer(tk),receiptSigner:signer(rk),
+  const provider=f.backend.bindTransferPublication({primarySettlement:settlementPool,targetSigner:signer(tk),receiptSigner:signer(rk),
     verifyOriginalLocked:async(_db,original)=>{if(!verify(null,Buffer.from(json(original)),evidence.publicKey,originalSig))throw Error('LAB_ORIGINAL_DENIED');},
     verifyTerminalLocked:async(_db,_original,terminal,proof)=>{if(!verify(null,Buffer.from(json(terminal)),evidence.publicKey,proof))throw Error('LAB_TERMINAL_DENIED');},
     confirmTerminalLocked:async(_db,_original,terminal,proof)=>{if(!verify(null,Buffer.from(json(['CONFIRM',terminal])),evidence.publicKey,proof))throw Error('LAB_CONFIRM_DENIED');}
@@ -139,6 +140,8 @@ test('real PG witness, existing CAS and restore divergence',async()=>{
   await a.reserve();const ap=await a.prepare();
   await assert.rejects(a.provider.confirmTerminal(a.p.requestId,ap.terminalSha256,ap.confirmProof,signal()),/CONFIRM_MISMATCH/);
   await assert.rejects(a.confirm(ap),/NOT_STARTED/);
+  await assert.rejects(admin.query("UPDATE transfer_authority.claims SET state='APPLIED' WHERE request_id=$1",[a.p.requestId]),/LEGACY_WRITER_NOT_ENROLLED/);
+  await assert.rejects(settlementPool.query("UPDATE transfer_authority.claims SET state='APPLIED' WHERE request_id=$1",[a.p.requestId]),/permission denied/);
   assert.equal((await a.rows()).claim.state,'ACTIVE');ok('V7 confirmation cannot bypass primary commit');
   const r=await a.settle(ap),ar=await a.rows();assert.equal(r.status,'PRIMARY_CONFIRMED');assert.equal(r.releaseAuthorized,false);
   assert.equal(ar.claim.state,'APPLIED');assert.equal(ar.job.state,'COMPLETE');assert.equal(ar.job.pending_id,null);assert.equal(ar.job.final_commit.commitId,a.p.requestId);assert.equal((await a.f.uses())[0].state,'TERMINAL');
@@ -156,10 +159,10 @@ test('real PG witness, existing CAS and restore divergence',async()=>{
   // Mark the exact row as started via the genuine settlement call, but
   // interrupt its independent confirmation using a pool fault after commit.
   // Fault injection lives only in the disposable primary pool wrapper.
-  const origConnect=admin.connect.bind(admin);let inject=true;
-  admin.connect=async(...args)=>{const db=await origConnect(...args);if(!inject)return db;const query=db.query.bind(db),release=db.release.bind(db);
+  const origConnect=settlementPool.connect.bind(settlementPool);let inject=true;
+  settlementPool.connect=async(...args)=>{const db=await origConnect(...args);if(!inject)return db;const query=db.query.bind(db),release=db.release.bind(db);
     return new Proxy(db,{get(t,k){if(k==='query')return async(...q)=>{const result=await query(...q);if(inject&&q[0]==='COMMIT'){inject=false;throw Error('LAB_PRIMARY_COMMIT_ACK_LOST');}return result;};if(k==='release')return release;return Reflect.get(t,k,t);}});};
-  try{await assert.rejects(e.settle(ep),/LAB_PRIMARY_COMMIT_ACK_LOST/);}finally{admin.connect=origConnect;}
+  try{await assert.rejects(e.settle(ep),/LAB_PRIMARY_COMMIT_ACK_LOST/);}finally{settlementPool.connect=origConnect;}
   assert.equal((await e.rows()).job.state,'COMPLETE');assert.equal((await e.f.uses())[0].state,'CONSUMED');assert.equal((await e.f.uses())[0].primary_stage_started,true);
   await assert.rejects(e.settle(ep),/RECONCILE_ONLY/);await e.confirm(ep);assert.equal((await e.f.uses())[0].state,'TERMINAL');ok('real primary COMMIT reply loss retains pending; readback-only confirms');
   const sample={jobId:uid(),requestId:uid(),epoch:1,targetDeviceId:uid(),targetPath:'',size:0,sha256:sha(''),proof:'a'.repeat(86)};

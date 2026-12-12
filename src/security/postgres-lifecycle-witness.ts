@@ -527,14 +527,14 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
    const db=await primary!.connect();let active=false,committing=false,destroy=false;
    try{
     signal.throwIfAborted();await db.query('BEGIN');active=true;await db.query("SET LOCAL synchronous_commit='on'");await db.query("SET LOCAL statement_timeout='2500ms'");await db.query("SET LOCAL lock_timeout='1500ms'");await db.query("SET LOCAL idle_in_transaction_session_timeout='3000ms'");
-    const a=(await db.query('SELECT * FROM core_dispatch.authorities WHERE authority_id=$1 FOR UPDATE',[c.authorityId])).rows[0];
+    const a=(await db.query('SELECT * FROM transfer_authority.lock_v8_anchor($1)',[c.authorityId])).rows[0];
     if(!a||a.lifecycle_store_id!==c.storeId||String(a.lifecycle_sequence)!==o.operation.head.sequence||a.lifecycle_head!==o.operation.head.hash)deny('TRANSFER_PRIMARY_ANCHOR_DIVERGED');
     const r=await fn(db);signal.throwIfAborted();committing=true;await db.query('COMMIT');active=false;committing=false;return r;
    }catch(e){if(committing)destroy=true;else if(active)try{await db.query('ROLLBACK')}catch{destroy=true;}throw e;}finally{db.release(destroy);}
   }
   async function lockedRows(db:DispatchStoreConnection){
-   const j=(await db.query('SELECT * FROM transfer_authority.jobs WHERE authority_id=$1 AND id=$2 FOR UPDATE',[c.authorityId,b.id])).rows[0];
-   const claim=(await db.query('SELECT * FROM transfer_authority.claims WHERE job_id=$1 AND request_id=$2 FOR UPDATE',[b.id,p.requestId])).rows[0];
+   const locked=(await db.query('SELECT * FROM transfer_authority.lock_v8_original($1,$2,$3)',[c.authorityId,b.id,p.requestId])).rows[0];
+   const j=locked?.job as Record<string,unknown>,claim=locked?.claim as Record<string,unknown>;
    if(!j||!claim||!same(j.binding,b)||String(j.epoch)!==String(l.epoch)||j.lease_hash!==sha(l.token)||claim.claim_id!==o.target.claim.claimId||String(claim.epoch)!==String(l.epoch)||claim.lease_hash!==sha(l.token)||claim.intent_hash!==o.target.claim.intentSha256||!same(claim.intent,p))deny('TRANSFER_PRIMARY_ORIGINAL_DIVERGED');
    return {j,claim};
   }
@@ -555,12 +555,9 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
     const expectedOffset=p.kind==='write'&&outcome==='APPLIED'?p.offset+p.length:p.offset;
     if(mutate&&claim.state!==outcome){
      if(j.state!=='ACTIVE'||j.pending_id!==p.requestId||Number(j.confirmed_offset)!==p.offset||!['ACTIVE','SETTLED','UNKNOWN','SEALED'].includes(String(claim.state)))deny('TRANSFER_PRIMARY_PENDING_DIVERGED');
-     if(outcome==='NO_EFFECT'&&claim.state==='ACTIVE')await db.query("UPDATE transfer_authority.claims SET state='SEALED' WHERE request_id=$1",[p.requestId]);
-     const changed=(await db.query("UPDATE transfer_authority.claims SET state=$2 WHERE request_id=$1 RETURNING request_id",[p.requestId,outcome])).rows;
-     if(changed.length!==1)deny('TRANSFER_PRIMARY_CLAIM_CAS');
-     const jobs=publish?await db.query("UPDATE transfer_authority.jobs SET state='COMPLETE',pending_id=NULL,final_receipt=$2::jsonb,final_commit=$3::jsonb WHERE id=$1 AND pending_id=$4 RETURNING id",[b.id,JSON.stringify(receipt),JSON.stringify(commit),p.requestId]):
-       await db.query("UPDATE transfer_authority.jobs SET confirmed_offset=$2,stage_created=stage_created OR $3,pending_id=NULL WHERE id=$1 AND pending_id=$4 RETURNING id",[b.id,expectedOffset,outcome==='APPLIED',p.requestId]);
-     if(jobs.rows.length!==1)deny('TRANSFER_PRIMARY_JOB_CAS');
+     // Dedicated EXECUTE-only primary role, not the legacy writer path.
+     const changed=(await db.query('SELECT transfer_authority.stage_v8_terminal($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9::jsonb,$10::jsonb) AS applied',[c.authorityId,b.id,p.requestId,JSON.stringify(b),JSON.stringify(p),o.target.claim.claimId,sha(l.token),outcome,JSON.stringify(receipt),JSON.stringify(publish?commit:null)])).rows[0];
+     if(changed?.applied!==true)deny('TRANSFER_PRIMARY_JOB_CAS');
     }else{
      if(claim.state!==outcome||j.pending_id!==null||Number(j.confirmed_offset)!==expectedOffset||(publish?(j.state!=='COMPLETE'||!same(j.final_receipt,receipt)||!same(j.final_commit,commit)):(j.state!=='ACTIVE'||j.final_receipt!==null||j.final_commit!==null||(outcome==='APPLIED'&&j.stage_created!==true))))deny('TRANSFER_PRIMARY_READBACK_DIVERGED');
     }

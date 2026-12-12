@@ -24,4 +24,6 @@ for f in agent-monotonic-witness agent-witness-delegation agent-witness-lifecycl
 "${primary[@]}" -c 'CREATE ROLE nx_lifecycle_ack_observer NOLOGIN; CREATE ROLE nx_fixture_ack LOGIN; GRANT nx_lifecycle_ack_observer TO nx_fixture_ack;' >/dev/null
 "${primary[@]}" -f sql/recovery-ack-issuance-lock-review.sql >/dev/null
 "${primary[@]}" -c 'GRANT USAGE ON SCHEMA helper_selection TO nx_lifecycle_ack_observer; GRANT EXECUTE ON FUNCTION helper_selection.lock_exact_consume_for_ack(jsonb,uuid,bigint,text) TO nx_lifecycle_ack_observer;' >/dev/null
+"${primary[@]}" -c 'CREATE ROLE nx_transfer_settlement_owner NOLOGIN; CREATE ROLE nx_transfer_settlement NOLOGIN; CREATE ROLE nx_fixture_transfer_settle LOGIN; GRANT nx_transfer_settlement TO nx_fixture_transfer_settle;' >/dev/null
+"${primary[@]}" -f sql/transfer-primary-settlement-v8.sql >/dev/null
 NX03_DISPOSABLE_ROOT="$root" node --import tsx --test test/ai03/primary-transfer-settlement-v8.integration.mjs
