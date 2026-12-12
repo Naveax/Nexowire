@@ -108,3 +108,43 @@ BOOL nx_mapped_inventory_verify(NX_MAPPED_MODULE_CUSTODY *const *approved,DWORD 
   if(!ok)for(DWORD i=0;i<count;i++)approved[i]->failed=TRUE;
   return ok;
 }
+
+/* Fixed approved set for one enclosing operation. Failure cannot be erased
+ * by swapping the caller's array or rebuilding a subset in this session. */
+struct NX_MAPPED_INVENTORY_CUSTODY {
+  struct NX_MAPPED_INVENTORY_CUSTODY *self;
+  DWORD owner_thread,count;
+  BOOL failed;
+  NX_MAPPED_MODULE_CUSTODY *modules[NX_MAPPED_INVENTORY_MAX];
+};
+static BOOL nx_inventory_session_owner(const NX_MAPPED_INVENTORY_CUSTODY *c){
+  return c&&c->self==c&&c->owner_thread==GetCurrentThreadId();
+}
+BOOL nx_mapped_inventory_checkpoint(NX_MAPPED_INVENTORY_CUSTODY *c){
+  if(!nx_inventory_session_owner(c)||c->failed)return FALSE;
+  if(!nx_mapped_inventory_verify(c->modules,c->count)){c->failed=TRUE;return FALSE;}
+  return TRUE;
+}
+BOOL nx_mapped_inventory_close(NX_MAPPED_INVENTORY_CUSTODY **slot){
+  if(!slot||!nx_inventory_session_owner(*slot))return FALSE;
+  NX_MAPPED_INVENTORY_CUSTODY *c=*slot;BOOL ok=TRUE;
+  for(DWORD i=0;i<c->count;i++)
+    if(c->modules[i]&&!nx_mapped_custody_close(&c->modules[i]))ok=FALSE;
+  SecureZeroMemory(c,sizeof(*c));HeapFree(GetProcessHeap(),0,c);*slot=NULL;return ok;
+}
+NX_MAPPED_INVENTORY_CUSTODY *nx_mapped_inventory_open(const NX_MAPPED_INVENTORY_ENTRY *approved,DWORD count){
+  if(!approved||!count||count>NX_MAPPED_INVENTORY_MAX)return NULL;
+  HMODULE modules[NX_MAPPED_INVENTORY_MAX];
+  for(DWORD i=0;i<count;i++)modules[i]=approved[i].module;
+  if(!nx_mapped_inventory_matches(modules,count))return NULL;
+  NX_MAPPED_INVENTORY_CUSTODY *c=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*c));
+  if(!c)return NULL;
+  c->self=c;c->owner_thread=GetCurrentThreadId();c->count=count;
+  for(DWORD i=0;i<count;i++){
+    if(approved[i].module!=modules[i]||
+       !(c->modules[i]=nx_mapped_custody_open(modules[i],&approved[i].pin)))goto denied;
+  }
+  if(nx_mapped_inventory_checkpoint(c))return c;
+denied:
+  nx_mapped_inventory_close(&c);return NULL;
+}

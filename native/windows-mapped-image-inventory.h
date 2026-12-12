@@ -18,4 +18,17 @@ BOOL nx_mapped_custody_close(NX_MAPPED_MODULE_CUSTODY **slot);
 /* Entire approved inventory must pass; unknown/missing modules deny. Does
  * not claim atomic or continuous absence between checkpoints, or cover JIT. */
 BOOL nx_mapped_inventory_verify(NX_MAPPED_MODULE_CUSTODY *const *approved,DWORD count);
+/* The trusted caller supplies the independently approved original pins,
+ * not an automatically enrolled loader snapshot. An opaque session copies
+ * the whole set once, retains all object/module guards, and never accepts
+ * a replacement set after begin. Keep it until the independent terminal
+ * fence; close is explicitly a local resource cleanup, not terminal proof. */
+typedef struct NX_MAPPED_INVENTORY_ENTRY {
+  HMODULE module;
+  NX_MAPPED_IMAGE_PIN pin;
+} NX_MAPPED_INVENTORY_ENTRY;
+typedef struct NX_MAPPED_INVENTORY_CUSTODY NX_MAPPED_INVENTORY_CUSTODY;
+NX_MAPPED_INVENTORY_CUSTODY *nx_mapped_inventory_open(const NX_MAPPED_INVENTORY_ENTRY *approved,DWORD count);
+BOOL nx_mapped_inventory_checkpoint(NX_MAPPED_INVENTORY_CUSTODY *session);
+BOOL nx_mapped_inventory_close(NX_MAPPED_INVENTORY_CUSTODY **slot);
 #endif
