@@ -3,7 +3,7 @@ BEGIN;
 ALTER TABLE witness_lifecycle_uses DROP CONSTRAINT witness_lifecycle_uses_operation_kind_check;
 ALTER TABLE witness_lifecycle_uses ADD CONSTRAINT witness_lifecycle_uses_operation_kind_check CHECK(operation_kind IN ('V3','TRANSFER_PUBLICATION','TRANSFER_WRITE'));
 ALTER TABLE witness_lifecycle_uses DROP CONSTRAINT witness_pending_terminal_kind;
-ALTER TABLE witness_lifecycle_uses ADD COLUMN primary_settlement_required boolean NOT NULL DEFAULT false;
+ALTER TABLE witness_lifecycle_uses ADD COLUMN primary_settlement_required boolean NOT NULL DEFAULT false, ADD COLUMN primary_stage_started boolean NOT NULL DEFAULT false, ADD CONSTRAINT witness_primary_stage_scope CHECK(NOT primary_stage_started OR primary_settlement_required);
 ALTER TABLE witness_lifecycle_uses ADD CONSTRAINT witness_pending_terminal_kind CHECK(
  (operation_kind='V3' AND pending_terminal IS NULL AND NOT primary_settlement_required) OR
  (operation_kind IN ('TRANSFER_PUBLICATION','TRANSFER_WRITE') AND ((state='CONSUMED')=(pending_terminal IS NOT NULL))));
