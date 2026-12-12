@@ -1,0 +1,131 @@
+name: AI01 authenticated host composition delta (isolated, no activation)
+on:
+  push:
+    branches: ['agent/nx-01-authenticated-host-composition-20261212']
+    paths:
+      - 'native/windows-protected-supervisor-host-composition.c'
+      - 'src/security/protected-supervisor-host-composition.py'
+      - 'test/ai01/host-transport-composition.py'
+      - 'native/windows-protected-supervisor-host.c'
+      - 'test/ai01/native-host-composition.c'
+      - '.github/workflows/ai01-authenticated-host-composition.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai01-authenticated-host-composition-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  native-host:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Exact source and unmodified native dependency pins
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -cne '${{ github.sha }}') { throw 'SOURCE_HEAD_MISMATCH' }
+          $pins=@{
+            'native/windows-protected-supervisor-host-owner.h'='122c0528c543834bbc86a5575b06e40051cdc120'
+            'src/security/protected-supervisor-transport.py'='8507df6133094238128641ca94261459ebe3b65c'
+            'native/windows-native-installer.c'='57eac00fe479c9d10e1f68bf81c70b60c1dc3b78'
+            'native/windows-installer-stage-retirement.h'='e407e3c37e128ff4677601681fc380ee07f39ef3'
+            'native/windows-recovery-precise-clock-load-custody.h'='907dd155901d9edb63891714d17d1df8a410a8ab'
+            'native/windows-protected-supervisor-worker-launch.h'='766a0669be799b23d73d1b0b4dee114d5cab7cc3'
+            'native/windows-protected-supervisor-service-custody.h'='fd607214c0749cfadb5b3cc9747e37f429c79683'
+          }
+          foreach($p in $pins.Keys){
+            if ((git rev-parse "HEAD:$p").Trim() -cne $pins[$p] -or
+                (git hash-object "--path=$p" $p).Trim() -cne $pins[$p]) {
+              throw "NATIVE_DEPENDENCY_PIN_DRIFT $p"
+            }
+          }
+      - name: Link host, exact AI05 installer, and delta test EXEs with MSVC CFG
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-host-composition'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(-not $vs){throw 'MSVC_TOOLCHAIN_MISSING'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $hostExe=Join-Path $out 'windows-protected-supervisor-host.exe'
+          $testExe=Join-Path $out 'native-host-composition.exe'
+          $installerExe=Join-Path $out 'windows-native-installer.exe'
+          $batch=Join-Path $out 'build.cmd'
+          $flags='/nologo /W4 /WX /wd4505 /MT /O2 /utf-8 /GS /guard:cf'
+          $link='/link /GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA'
+          $commands=@(
+            '@echo off',
+            ('call "'+$vc+'" >nul'),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fo:"'+(Join-Path $out 'host.obj')+'" /Fe:"'+$hostExe+'" "native\windows-protected-supervisor-host.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib '+$link),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fo:"'+(Join-Path $out 'test.obj')+'" /Fe:"'+$testExe+'" "test\ai01\native-host-composition.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib '+$link),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fo:"'+(Join-Path $out 'installer.obj')+'" /Fe:"'+$installerExe+'" "native\windows-native-installer.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib '+$link),
+            'exit /b %errorlevel%'
+          )
+          [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
+          & cmd.exe /d /c $batch
+          if($LASTEXITCODE -ne 0){throw "MSVC_NATIVE_LINK_FAILED $LASTEXITCODE"}
+          if(-not(Test-Path $hostExe) -or -not(Test-Path $testExe) -or -not(Test-Path $installerExe)){throw 'NATIVE_EXECUTABLE_MISSING'}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --disable-pip-version-check cryptography==46.0.4
+      - name: Existing mTLS and private pipe composition (disposable provider fixture)
+        shell: pwsh
+        run: |
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-host-composition'
+          python -u test/ai01/host-transport-composition.py | Tee-Object -FilePath (Join-Path $out 'transport-test.tap')
+          if($LASTEXITCODE -ne 0){throw "TRANSPORT_COMPOSITION_TEST_FAILED $LASTEXITCODE"}
+          $log=Get-Content (Join-Path $out 'transport-test.tap') -Raw
+          if($log -notmatch 'NX_TRANSPORT_COMPOSE_TOTAL 10' -or ([regex]::Matches($log,'NX_TRANSPORT_COMPOSE_PASS ')).Count -ne 10){throw 'TRANSPORT_TEST_SCOPE_MISMATCH'}
+      - name: Run only new host composition delta tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-host-composition'
+          & (Join-Path $out 'native-host-composition.exe') | Tee-Object -FilePath (Join-Path $out 'native-test.tap')
+          if($LASTEXITCODE -ne 0){throw "NATIVE_OWNER_TEST_FAILED $LASTEXITCODE"}
+          $log=Get-Content (Join-Path $out 'native-test.tap') -Raw
+          if($log -notmatch 'NX_COMPOSE_TOTAL 19' -or
+             ([regex]::Matches($log,'NX_COMPOSE_PASS ')).Count -ne 19 -or
+             $log -match 'NX_COMPOSE_FAIL '){throw 'LIFETIME_TEST_SCOPE_MISMATCH'}
+          & (Join-Path $out 'windows-protected-supervisor-host.exe') *> $null
+          if($LASTEXITCODE -ne 65){throw "UNSIGNED_HOST_CLI_DID_NOT_DENY $LASTEXITCODE"}
+          $files=@('windows-protected-supervisor-host.exe','windows-native-installer.exe','native-host-composition.exe','native-test.tap','transport-test.tap')
+          $receipt=[ordered]@{
+            source=(git rev-parse HEAD).Trim()
+            tree=(git rev-parse 'HEAD^{tree}').Trim()
+            actualMsvcHostLink='PASS'
+            nativeCompositionCases=19
+            existingTransportCases=10
+            realTlsAndPrivatePipe='FIXTURE_EXECUTED'
+            ai03ActualAuthorityAdapter='NOT_PROVISIONED'
+            actualMsvcInstallerLink='PASS'
+            scope='LOCAL_KERNEL_AND_MTLS_SIGNED_STATUS_FIXTURE_ONLY'
+            signedProviderBinding='NOT_PROVISIONED'
+            actualNodeWriterBridge='NOT_RUN'
+            noExternalProviderActivation='DENIED'
+            realSigner='NOT_PROVISIONED'
+            independentRecoveryAuthority='NOT_PROVISIONED'
+            installedSystemLifecycle='NOT_RUN'
+            productionAuthorized=$false
+            files=@($files | ForEach-Object {
+              $p=Join-Path $out $_
+              [ordered]@{name=$_;sha256=(Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant();bytes=(Get-Item $p).Length}
+            })
+          }
+          $receipt|ConvertTo-Json -Depth 5|Set-Content -Encoding utf8 (Join-Path $out 'receipt.json')
+          $receipt|ConvertTo-Json -Depth 5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai01-authenticated-host-composition-evidence
+          path: ${{ runner.temp }}/nx01-host-composition
+          if-no-files-found: error
+          retention-days: 7
