@@ -2,7 +2,7 @@
 BEGIN;
 CREATE OR REPLACE FUNCTION transfer_authority.assert_v8_role() RETURNS void
  LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
-DECLARE r record; owner_oid oid;
+DECLARE r record; owner_oid oid; rel_oid oid;
 BEGIN
  SELECT oid INTO STRICT owner_oid FROM pg_roles WHERE rolname='nx_transfer_settlement_owner' AND NOT (rolcanlogin OR rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls);
  IF EXISTS(SELECT 1 FROM pg_auth_members WHERE roleid=owner_oid OR member=owner_oid) OR
@@ -14,7 +14,8 @@ BEGIN
  has_schema_privilege(session_user,'transfer_authority','CREATE') OR has_schema_privilege(session_user,'core_dispatch','CREATE') OR has_schema_privilege(session_user,'helper_selection','CREATE')
  THEN RAISE EXCEPTION 'TRANSFER_V9_ROLE_DENIED'; END IF;
  FOR r IN SELECT tbl FROM (VALUES ('core_dispatch.authorities'),('core_dispatch.grants'),('core_dispatch.claims'),('core_dispatch.broker_credentials'),('core_dispatch.claim_credentials'),('helper_selection.leases'),('helper_selection.selections'),('transfer_authority.grants'),('transfer_authority.jobs'),('transfer_authority.claims')) AS t(tbl) LOOP
-  IF has_any_column_privilege(session_user,r.tbl,'INSERT,UPDATE,REFERENCES') OR has_table_privilege(session_user,r.tbl,'DELETE,TRUNCATE,TRIGGER') THEN RAISE EXCEPTION 'TRANSFER_V9_DIRECT_PRIVILEGE_DENIED'; END IF;
+  SELECT c.oid INTO STRICT rel_oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=split_part(r.tbl,'.',1) AND c.relname=split_part(r.tbl,'.',2);
+  IF has_any_column_privilege(session_user,rel_oid,'INSERT,UPDATE,REFERENCES') OR has_table_privilege(session_user,rel_oid,'DELETE,TRUNCATE,TRIGGER') THEN RAISE EXCEPTION 'TRANSFER_V9_DIRECT_PRIVILEGE_DENIED'; END IF;
  END LOOP;
 END $$;
 -- No dynamic SQL; explicit schema qualification; no writable search_path.
