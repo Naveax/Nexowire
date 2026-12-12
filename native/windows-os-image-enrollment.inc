@@ -4,10 +4,13 @@
 #include "windows-os-image-enrollment.h"
 #include <aclapi.h>
 #include <sddl.h>
+#pragma warning(push)
+#pragma warning(disable:4201) /* Windows SDK mssip.h anonymous union only */
 #include <wintrust.h>
 #include <softpub.h>
 #include <mscat.h>
 #include <wincrypt.h>
+#pragma warning(pop)
 #include <wchar.h>
 #pragma comment(lib,"advapi32.lib")
 #pragma comment(lib,"wintrust.lib")

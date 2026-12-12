@@ -115,7 +115,7 @@ int wmain(int argc,WCHAR **argv){
       if(verify==NX_OS_MATCH)matched++;else blocked++;
     }else blocked++;
 item:
-    wprintf(L"NX_OS_DLL %ls links=%lu collect=%d verify=%d alias=%ls\n",dlls[i],standard.NumberOfLinks,(int)collect,(int)verify,e.record.servicing_path);
+    printf("NX_OS_DLL %ls links=%lu collect=%d verify=%d alias=%ls\n",dlls[i],standard.NumberOfLinks,(int)collect,(int)verify,e.record.servicing_path);
     if(module)FreeLibrary(module);unpin(&pin);
   }
   printf("NX_OS_COUNTS observed=%lu strict_denied=%lu alias_observed=%lu matched=%lu blocked=%lu independent_production_enrollment=0\n",
