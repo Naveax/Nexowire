@@ -349,7 +349,7 @@ export function decodeTransferReceiptCompositionV1(raw:Uint8Array):Readonly<Larg
  if(bytes.length<1||bytes.length>TRANSFER_RECEIPT_COMPOSITION_V1_MAX_BYTES)deny('TRANSFER_WITNESS_EVIDENCE_SIZE');
  const parsed=JSON.parse(bytes.toString('utf8')) as LargeTransferFinalReceipt;
  const canonical={jobId:parsed.jobId,requestId:parsed.requestId,epoch:parsed.epoch,targetDeviceId:parsed.targetDeviceId,targetPath:parsed.targetPath,size:parsed.size,sha256:parsed.sha256,proof:parsed.proof};
- if(!bytes.equals(Buffer.from(JSON.stringify(canonical),'utf8')))deny('TRANSFER_WITNESS_RECEIPT_BYTES_DENIED');
+ if(!bytes.equals(Buffer.from(JSON.stringify(canonical),'utf8'))||![canonical.jobId,canonical.requestId,canonical.targetDeviceId].every(v=>typeof v==='string'&&uuid.test(v))||typeof canonical.targetPath!=='string'||!Number.isSafeInteger(canonical.epoch)||canonical.epoch<1||!Number.isSafeInteger(canonical.size)||canonical.size<0||typeof canonical.sha256!=='string'||!hex.test(canonical.sha256)||typeof canonical.proof!=='string'||! /^[A-Za-z0-9_-]{86}$/.test(canonical.proof))deny('TRANSFER_WITNESS_RECEIPT_BYTES_DENIED');
  return Object.freeze(canonical);
 }
 export type TransferPublicationConfig=Readonly<{
@@ -455,7 +455,7 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
    }
    await enrolled(db,a,o);await cfg.verifyOriginalLocked(db,structuredClone(o),signal);signal.throwIfAborted();
    const v=originalValue(o),p=o.target.intent;
-   if(p.kind==='write'&&!cfg.primarySettlement)deny('TRANSFER_PRIMARY_SETTLEMENT_REQUIRED');
+   if(!cfg.primarySettlement||cfg.primarySettlement===c.pool)deny('TRANSFER_PRIMARY_SETTLEMENT_REQUIRED');
    const rows=(await db.query("INSERT INTO witness_lifecycle_uses(authority_id,lease_id,device_id,installation_lineage_id,resource_id,generation,transaction_sha256,authorization_id,request_id,attempt_id,original_transition,state,operation_kind,primary_settlement_required) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10::jsonb,'PENDING',$11,$12) ON CONFLICT DO NOTHING RETURNING lease_id",[c.authorityId,p.requestId,o.target.scope.deviceId,o.installationLineageId,o.target.binding.id,o.owner.delegationGeneration,o.operation.intentSha256,o.target.claim.claimId,p.requestId,json(v),p.kind==='publish'?'TRANSFER_PUBLICATION':'TRANSFER_WRITE',!!cfg.primarySettlement])).rows;
    if(rows.length!==1)deny('TRANSFER_WITNESS_DUPLICATE');
    return Object.freeze({status:'PENDING' as const,reservationSha256:o.reservationSha256,effectAuthorized:false as const});
