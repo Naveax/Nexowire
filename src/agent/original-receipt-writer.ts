@@ -1,5 +1,4 @@
-import {createHash} from 'node:crypto';
-import {assertTransferReceiptExtentV1} from './transfer-receipt-cap.js';
+import {assertTransferReceiptBytesV1} from './transfer-receipt-cap.js';
 import {fstat,read,write,fsync,type BigIntStats} from 'node:fs';
 import type {LargeTransferBinding,LargeTransferIntent,LargeTransferFinalReceipt} from '../mcp/durable-large-transfer.js';
 
@@ -62,9 +61,7 @@ export class OriginalReceiptWriter {
   async adopt(r:Readonly<LargeTransferFinalReceipt>,extent:number,sha256:string){
     if(this.#phase!=='captured'||!this.#binding||!this.#intent||!this.#identity||!Object.isFrozen(r)||!/^[a-f0-9]{64}$/.test(sha256))throw Error('TRANSFER_ORIGINAL_WRITER_ADOPTION_DENIED');
     try{
-      assertTransferReceiptExtentV1(extent);
-      const bytes=Buffer.from(JSON.stringify(r),'utf8');
-      if(bytes.length!==extent||createHash('sha256').update(bytes).digest('hex')!==sha256)throw Error('TRANSFER_ORIGINAL_WRITER_BYTES_MISMATCH');
+      assertTransferReceiptBytesV1(Buffer.from(JSON.stringify(r),'utf8'),extent,sha256);
     }catch(e){this.#phase='unknown';throw e;}
     this.#phase='pending';
     try{this.#native.assertLive();await this.#host.adopt(this.#binding,this.#intent,this.#identity,r,extent,sha256);if(this.#phase!=='pending')throw Error('TRANSFER_ORIGINAL_WRITER_NOT_LIVE');this.#native.assertLive();this.#sha=sha256;this.#phase='adopted';}

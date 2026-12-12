@@ -100,6 +100,9 @@ export async function createWindowsProtectedTransferPublisher(config:Readonly<Wi
   };
   const publisher=new NativeTransferPublisher(c.deviceId,{
     async admit(b,l,p,effect,contentBase64){
+      // A finished/quarantined one-operation receiver cannot admit a new
+      // publication before the original writer is independently replaced.
+      if(p.kind==='publish')writer.assertReady();
       try{await c.authority.admit(b,l,p,effect,contentBase64);if(p.kind==='publish')writer.assertFinished(b,p);}
       catch(e){if(p.kind==='publish')writer.quarantine();throw e;}
     },

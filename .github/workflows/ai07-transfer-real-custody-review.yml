@@ -22,22 +22,22 @@ jobs:
           node-version: '22.16.0'
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
-      - name: Only four repaired and six new receipt checks
+      - name: Only new adoption bytes and missing writer checks
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
           if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_DRIFT'}
-          $out=Join-Path $env:RUNNER_TEMP 'nx07-receipt-v8'
+          $out=Join-Path $env:RUNNER_TEMP 'nx07-adoption-v8'
           New-Item -ItemType Directory -Path $out | Out-Null
-          node --import tsx --test test/ai07/transfer-receipt-byte-correspondence.test.cjs | Tee-Object -FilePath (Join-Path $out 'receipt.tap')
+          node --import tsx --test test/ai07/transfer-receipt-adoption-cap.test.cjs | Tee-Object -FilePath (Join-Path $out 'receipt.tap')
           if($LASTEXITCODE -ne 0){throw 'RECEIPT_TEST_FAILED'}
           $log=Get-Content (Join-Path $out 'receipt.tap') -Raw
-          if($log -notmatch '(?m)^# tests 10\r?$' -or $log -notmatch '(?m)^# pass 10\r?$' -or $log -notmatch '(?m)^# fail 0\r?$' -or $log -notmatch '(?m)^# skipped 0\r?$'){throw 'SCOPE_MISMATCH'}
-          $receipt=[ordered]@{source=(git rev-parse HEAD).Trim();tree=(git rev-parse 'HEAD^{tree}').Trim();platform=$env:RUNNER_OS;tests=10;cap=8192;scope='RECEIPT_FIXTURE_AND_BYTE_CAP_ONLY';productionVolumeFlush='NOT_RUN';authenticatedProvider='NOT_PROVISIONED';logSha256=(Get-FileHash (Join-Path $out 'receipt.tap') -Algorithm SHA256).Hash.ToLowerInvariant()}
+          if($log -notmatch '(?m)^# tests 2\r?$' -or $log -notmatch '(?m)^# pass 2\r?$' -or $log -notmatch '(?m)^# fail 0\r?$' -or $log -notmatch '(?m)^# skipped 0\r?$'){throw 'SCOPE_MISMATCH'}
+          $receipt=[ordered]@{source=(git rev-parse HEAD).Trim();tree=(git rev-parse 'HEAD^{tree}').Trim();platform=$env:RUNNER_OS;tests=2;cap=8192;scope='ADOPTION_BYTE_GATE_AND_NEGATIVE_FACTORY_ONLY';productionVolumeFlush='NOT_RUN';authenticatedProvider='NOT_PROVISIONED';logSha256=(Get-FileHash (Join-Path $out 'receipt.tap') -Algorithm SHA256).Hash.ToLowerInvariant()}
           $receipt|ConvertTo-Json|Set-Content -Encoding utf8 (Join-Path $out 'receipt.json')
       - uses: actions/upload-artifact@v4
         with:
-          name: ai07-receipt-v8-${{ matrix.os }}
-          path: ${{ runner.temp }}/nx07-receipt-v8
+          name: ai07-adoption-v8-${{ matrix.os }}
+          path: ${{ runner.temp }}/nx07-adoption-v8
           if-no-files-found: error
           retention-days: 7
