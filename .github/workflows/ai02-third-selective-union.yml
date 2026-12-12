@@ -1,0 +1,690 @@
+name: AI02 third selective union exact MSVC and targeted acceptance
+on:
+  push:
+    branches: [agent/nx-02-third-selective-union-20261212]
+    paths:
+      - '.github/workflows/ai02-third-selective-union.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai00-hardened-static-d654e47ba1b2c3ed1a1b86e8565c1f05b804ee1f
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d654e47ba1b2c3ed1a1b86e8565c1f05b804ee1f
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+          architecture: x64
+      - name: Read-only hosted path ancestor diagnostics
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $roots=[ordered]@{workspace=$env:GITHUB_WORKSPACE;runnerTemp=$env:RUNNER_TEMP;checkout=(Resolve-Path .).Path}
+          foreach($key in $roots.Keys){
+            $item=Get-Item -LiteralPath $roots[$key] -Force
+            while($null -ne $item){
+              $flags=$item.Attributes
+              $type=$item.GetType().FullName
+              Write-Host ("NX00_CI_PATH {0} path={1} type={2} container={3} attrs={4} reparse={5} linkType={6}" -f $key,$item.FullName,$type,$item.PSIsContainer,$flags,[bool]($flags -band [IO.FileAttributes]::ReparsePoint),$item.LinkType)
+              $item=$item.Parent
+            }
+          }
+      - name: Exact assembled checkout and source pins
+        id: pins
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD).Trim() -cne 'd654e47ba1b2c3ed1a1b86e8565c1f05b804ee1f') {throw 'SOURCE_HEAD'}
+          if ((git rev-parse 'HEAD^{tree}').Trim() -cne '66120b6f5ad8279099ad4f183a3055f7812e6d9e') {throw 'SOURCE_TREE'}
+          $pins=[ordered]@{
+            'native/windows-protected-supervisor-worker-launch.h'='766a0669be799b23d73d1b0b4dee114d5cab7cc3'
+            'native/windows-protected-supervisor-service-custody.h'='fd607214c0749cfadb5b3cc9747e37f429c79683'
+            'native/windows-protected-supervisor.h'='d4cc46358cbddb991c1cb9f88f3671d1d403938b'
+            'native/windows-protected-supervisor-worker.c'='ffcbf9d3abe509c27dd61b7d42e2c8cf16249f9b'
+            'src/security/protected-supervisor-transport.py'='8507df6133094238128641ca94261459ebe3b65c'
+            'scripts/build-windows-protected-supervisor.ps1'='96432ec00624a13ed5e184dd18eb30ab46e5412a'
+            'native/windows-native-installer.c'='57eac00fe479c9d10e1f68bf81c70b60c1dc3b78'
+            'native/windows-recovery-precise-clock-load-custody.h'='907dd155901d9edb63891714d17d1df8a410a8ab'
+            'native/windows-job-owner.c'='ce22026dbf327bf69871a8ef74f8b2b2dbdd300a'
+            'native/windows-installer-lifecycle-custody.h'='29433b914a4826dc5f17e7c335b24339997c4ea6'
+            'native/windows-installer-supervisor-binding.h'='6157639a074606afacafea36297808a5d4b6eeda'
+            'native/windows-ordinary-writer-fence-session.h'='61da28f12166ca0cd5f8244717f9ec1648036d35'
+            'native/windows-ordinary-writer-r5-boundary.h'='c53528a0b65b867c0ac0a2c46131a9197286042e'
+            'native/windows-ordinary-writer-r6-archive.h'='1a26f382ad10bfa53ec82bd9a6770049d2a6fccc'
+            'native/windows-ordinary-writer-r6-history.h'='d32e0a4ccfef2523b7d18373ca0432bba89a500b'
+            'native/windows-scheduled-v6-writer-fence.h'='fdd21c1e40fd646be38f0a82b928291701e9d883'
+            'native/windows-scheduled-v6-custody.c'='a4941f6b4b0c9dfdb331230a6c8b03c2323e00a9'
+            'native/recovery-precise-clock/binding.gyp'='17d76ca763efd11e9dc75d1e178da2596382839b'
+            'native/recovery-precise-clock/clock.c'='2d0bdef56fa3a798616de016eb6c81f426a86378'
+            'scripts/build-windows-native-installer.ps1'='c8d45adfa4b0b85093b099ad0fe538b4eb28048d'
+            'scripts/build-windows-job-owner.ps1'='6f4e36a7941c384e8e7c57868fc398ef4e14bf6e'
+            'src/agent/protected-transfer-startup.ts'='a1c611e87ef2642722dc5c8367bae1ddeaf462d3'
+            'src/agent/windows-protected-transfer-publisher.ts'='993c27f21da46cdf5949657b33c79b85b7d55961'
+            'src/agent/native-transfer-publisher.ts'='aa18070b05665bf6bdf92287310b581e57583f83'
+            'src/agent/protected-transfer-receipt-store.ts'='4afc79bc606b98cdc9ff92bdd7d4d767bc6a336e'
+            'src/agent/native-transfer-wire.ts'='b8501deb7ea4424fc8aa28b9c75adb78faac9995'
+            'src/security/protected-transfer-authority.ts'='27fd416e802ccef33011598f51c6736870fb89e8'
+            'src/security/postgres-protected-transfer-authority.ts'='4689119fd07a609fde8095f384c9e16d7539d00d'
+            'src/security/protected-transfer-services-startup.ts'='e5c8f93746cc6d3b9a93fadc14f858d8c3fedc38'
+            'src/security/protected-helper-services-startup.ts'='b16c33a6e0152fc13800dd30c86671656b9b7989'
+            'src/security/recovery-provider-runtime-admission.ts'='86e95c2a0e8dae590d51299b6bea9d4e9c8a4349'
+            'src/mcp/durable-large-transfer.ts'='f4a64f573d636a35ab525376310769f0753cdeee'
+            'src/agent/native-transfer-io.ts'='faaadab99afa205ccdff2791e0001fd1df7b0aa8'
+            'src/agent/windows-job-owner.ts'='1267f9ba98809d23562b4ca3987d0286a22deb59'
+            'src/agent/windows-scheduled-v6-provider-review.ts'='c4face81329298b75f77ea6213dccd54ddaa8154'
+            'src/agent/windows-scheduled-v6-evidence.ts'='7dfb569b7a08917b556ed92a624787359a6e028d'
+            'src/agent/windows-prelogin-lifecycle.ts'='07dcf85153710adc92502ecdbce1b4eb149cc7f5'
+            'src/agent/windows-scheduled-v6-registered-use.ts'='9ebd4e49b02e0bf55cbd0bf9d44363d4fd151e4e'
+            'src/agent/windows-scheduled-v6-use-ledger.ts'='3fc4b20ab6e8a67c7fe88f5262c558fea0f0fbe5'
+            'sql/scheduled-agent-v6-use-ledger.sql'='89c5bbb576a12c945c2413ea78fe36c54d2170dc'
+            'src/hub/system-hub-state-cutover.ts'='8dd68e4f9b6a5c08e50343d9518d969e68a28e4a'
+            'src/security/recovery-runtime-clock.ts'='ebc7a534ecda96428d0b2f726cc1df70e06d674b'
+            'package.json'='8f3e34452c41094ac921b9b2ca0fca3d7a8d10ce'
+            'package-lock.json'='5693196a6f10e94980ed41ba577d59a5ac999bf3'
+            'tsconfig.release.json'='4dcd8e919f3fcf5decc42cae804e8269dd033bc3'
+            'scripts/release-review-isolation.ts'='764daf92ea1dafbb23e76531c5579f1e0e594861'
+            'scripts/check-release-package.ts'='47995b4ad54b15905f21fc8da4b13aa144eb8c38'
+            'scripts/nx02-ci-build-evidence.ps1'='6ec0f048e78a74db41e5a1329a56aa9d0c1e95a2'
+            'test/ai02/cfg_dispatch_scan.py'='da0848d6fe56b593244d59d19c2cb16ad0b90906'
+            'test/ai02/test_cfg_dispatch_scan.py'='2b45ece086de8a0a7e4c9ef72c7c167cd98c684d'
+            'test/ai02/nx02-ci-build-evidence-negative.ps1'='eeed4f7336298496dc5a679f61aea0b3a8f5d91c'
+            'scripts/build-windows-user-bundle.ts'='85b34acf3bcb233d888d6c3e9be4b6d474d741c0'
+            'scripts/assert-windows-release-pe.ts'='1b686237198981d07edae15e96fc9a1d5470e428'
+            'scripts/windows-release-archive.ts'='438a66f7f65c352c15a4ab2b527d0149e5e73ed2'
+            'test/ai05/hardened-release-enforcement.test.ts'='b7eeafec9038d26e84d33944c2eb0935f0806983'
+            'docs/coord/NX_AI05_HARDENED_RELEASE_ENFORCEMENT_20261210.md'='0316037b03bfb3330c73897e223619e6fdf6e917'
+            'docs/coord/NX_AI02_ACCEPTED_RECEIVER_JOINT_SOURCE_INVENTORY_20261209.md'='7d6d57676d3dbf1d28afbec37c01938718aaabba'
+            'native/windows-protected-supervisor-host.c'='b66d9400d3c2b0b4d9098d74d30154e52fb36b5f'
+            'native/windows-protected-supervisor-host-owner.h'='6f4ce3765cd8022f2f5931ec3b0a5a8d449d80b3'
+            'native/windows-installer-stage-create.h'='595f540d50814e3f0f338d05944d3f750eaad11f'
+            'native/windows-installer-stage-retirement.h'='6d6399b991de422526f9a070175d6287d46db216'
+            'test/ai01/native-host-owner-lifetime.c'='adc06a09a9d6aba4607454891763ec89fc8ae58d'
+            'test/ai01/native-host-provider-binding.c'='44d99caad56c9c71fd2e2948b5af39b7db09c07f'
+            'test/ai05/native-host-installer-owner-negative.c'='4318e16718f7813d42c8ce8f7407a0275d1419ae'
+            'test/fixtures/windows-installer-original-stage-custody.c'='313caf473ed2460889272e506f08c05976fe2887'
+            'src/security/postgres-lifecycle-witness.ts'='4234f083482663727630af2562cbe7de7d731429'
+            'sql/agent-witness-lifecycle.sql'='00b5ba53cd25975b8aaeb3eb1ed15d1977fa6439'
+            'sql/agent-witness-scheduled-v6.sql'='04151b24e9724d347f423aea69b711f86d51defb'
+            'test/ai03/frozen-history.integration.mjs'='aaacb89bd446555b6eb8b230389c3159f460f4c4'
+            'test/ai03/run-frozen-history.sh'='5e131e8c2de1a88a45f97fc8d1fbaa29406f4008'
+            'test/windows-prelogin-lifecycle.test.ts'='dc22447fa2155622c26ca219c899554e9b3b4451'
+            'test/release-review-isolation.test.ts'='ebdd109f79899dc038abc7adcadcd493b114cd7e'
+            'scripts/installer-scheduled-witness-composition.ts'='f4393d5e36285496f97c302d017fbcd9eed633b7'
+            'scripts/installer-signing-byte-correspondence.ts'='96c82e9d7ee7e2baeb7ee026f083868fee966200'
+            'test/ai05/installer-signing-byte-correspondence.test.ts'='53c7a34fd414c0297da395b7a529c944d7eec9c6'
+            'test/ai05/installer-signing-preparation.test.ts'='45b67077ce53328f4f19905bc77f93e5a62af5b0'
+            'test/ai05/prelogin-failed-stage-cleanup.test.ts'='8160b42713e9f0460bae6dc45b60fa161706acc8'
+            'test/ai04/protected-production-effect-boundary.test.ts'='b86a0bd89c6250301a6d19c2e00751f4dc35f4ef'
+            'test/ai03/production-authority-boundary.test.ts'='dd245103067acec5cf4d242df83d5ac87aa5afaf'
+            'test/ai05/protected-helper-startup-rollback.test.ts'='88558636cf6dd1c7da8f4884b0d99a403087b19a'
+            'test/mcp/ai07-transfer-startup.test.ts'='b41e42ffdd7cf494d8d892ca59bab9db62346b43'
+            'test/ai07/transfer-receipt-byte-correspondence.test.cjs'='9111ca070cb28ee0b1015800350d09942cea3d43'
+            'test/ai01/nwjob6-installed-lifecycle-negative.test.mjs'='6fa1f28bf75505e8563fe40b1461a7507b9995b2'
+            'scripts/Install-Nexowire-SystemHubRuntime.ps1'='3f51aeb8708ddff89fc19df30f67768bc1d35dc9'
+            'test/ai04/system-runtime-private-acl-negative.ps1'='787d8375f9a367af56cc4f6edd7c74034ca91266'
+          }
+          foreach($path in $pins.Keys){
+            if((git rev-parse "HEAD:$path").Trim() -cne $pins[$path]){throw "PIN $path"}
+            if((git hash-object "--path=$path" $path).Trim() -cne $pins[$path]){throw "WORKTREE_PIN $path"}
+          }
+          if($pins.Count -ne 85){throw 'PIN_COUNT'}
+          Write-Host "NX02_WINDOWS_BUILD_SOURCE_PINS_PASS 85"
+      - name: Disposable Windows evidence and MSVC selection negative tests
+        id: negatives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & ./test/ai02/nx02-ci-build-evidence-negative.ps1
+      - name: Install pinned build dependencies without lifecycle scripts
+        id: dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          npm ci --ignore-scripts --no-audit --no-fund
+          if($LASTEXITCODE -ne 0){throw 'DEPENDENCIES'}
+          git diff --exit-code
+          if($LASTEXITCODE -ne 0){throw 'TRACKED_SOURCE_DRIFT'}
+      - name: Initialize corrected fail-closed evidence root
+        id: evidence_root
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          . ./scripts/nx02-ci-build-evidence.ps1
+          $root=Initialize-NxCiBuildRoot (Resolve-Path .).Path
+          "NX02_BUILD_ROOT=$root" >> $env:GITHUB_ENV
+          $cfg=Join-Path $root 'cfg-evidence'
+          New-Item -ItemType Directory -Path $cfg | Out-Null
+          "NX02_CFG_DIR=$cfg" >> $env:GITHUB_ENV
+          foreach($key in @('CL','_CL_','LINK','_LINK_')){
+            "$key=" >> $env:GITHUB_ENV
+          }
+          Write-Host 'NX00_CI_EVIDENCE_ROOT_PASS'
+      - name: Existing supervisor worker link and loader TU compile
+        id: supervisor
+        if: ${{ !cancelled() && steps.pins.outcome == 'success' && steps.negatives.outcome == 'success' && steps.dependencies.outcome == 'success' && steps.evidence_root.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $repo=(Resolve-Path .).Path
+          $out=Join-Path $env:NX02_BUILD_ROOT 'supervisor'
+          & ./scripts/build-windows-protected-supervisor.ps1 -OutputDirectory $out -InstallerSourceRoot $repo -ClockSourceRoot $repo -CiBuildEvidence
+          if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $out 'windows-protected-supervisor-worker.exe') -PathType Leaf)){throw 'SUPERVISOR_BUILD_FAILED'}
+          Write-Host 'NX02_SUPERVISOR_WORKER_COMPILE_LINK_PASS'
+          Write-Host 'NX02_PROTECTED_LOADER_TU_COMPILE_PASS'
+      - name: Existing NWJOB6 build (MSVC only, no execution)
+        id: jobowner
+        if: ${{ !cancelled() && steps.pins.outcome == 'success' && steps.negatives.outcome == 'success' && steps.dependencies.outcome == 'success' && steps.evidence_root.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          # Explicit selection, not PATH manipulation. Zig may remain installed.
+          Write-Host 'NX02_EXPLICIT_MSVC_ONLY'
+          $out=Join-Path $env:NX02_BUILD_ROOT 'windows-job-owner.exe'
+          & ./scripts/build-windows-job-owner.ps1 -OutputPath $out -MsvcOnly -CiBuildEvidence
+          if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $out -PathType Leaf)){throw 'NWJOB6_BUILD_FAILED'}
+          $digest=(Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
+          if((Get-Content -LiteralPath ([IO.Path]::ChangeExtension($out,'.sha256')) -Raw).Trim() -cne $digest){throw 'NWJOB6_HASH'}
+          Write-Host 'NX02_NWJOB6_COMPILE_LINK_PASS'
+      - name: Exact native installer and protected service host MSVC link (unsigned)
+        id: installer
+        if: ${{ !cancelled() && steps.pins.outcome == 'success' && steps.negatives.outcome == 'success' && steps.dependencies.outcome == 'success' && steps.evidence_root.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=$env:NX02_BUILD_ROOT
+          $cfg=$env:NX02_CFG_DIR
+          $vswhere=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(!$vs){throw 'MSVC_TOOLCHAIN_MISSING'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $batch=Join-Path $cfg 'host-installer-build.cmd'
+          $flags='/nologo /W4 /WX /wd4505 /MT /O2 /utf-8 /GS /guard:cf'
+          $link='/link /GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA'
+          $cmd=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1',
+            ('cl.exe /nologo /std:c11 /O2 /MT /W4 /WX /utf-8 /GS /guard:cf /DUNICODE /D_UNICODE /Fo:"'+(Join-Path $cfg 'installer.obj')+'" /Fe:"'+(Join-Path $root 'windows-native-installer.exe')+'" "native\windows-native-installer.c" '+$link+' /SUBSYSTEM:CONSOLE wintrust.lib crypt32.lib bcrypt.lib'),
+            'if errorlevel 1 exit /b 2',
+            ('cl.exe '+$flags+' /Fo:"'+(Join-Path $cfg 'host.obj')+'" /Fe:"'+(Join-Path $root 'windows-protected-supervisor-host.exe')+'" "native\windows-protected-supervisor-host.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib '+$link),
+            'exit /b %errorlevel%')
+          [IO.File]::WriteAllLines($batch,[string[]]$cmd,[Text.Encoding]::ASCII)
+          & cmd.exe /d /c $batch
+          if($LASTEXITCODE -ne 0){throw 'HOST_INSTALLER_LINK_FAILED'}
+          foreach($n in @('windows-native-installer.exe','windows-protected-supervisor-host.exe')){
+            if(!(Test-Path -LiteralPath (Join-Path $root $n) -PathType Leaf)){throw "MISSING_IMAGE $n"}
+          }
+          Write-Host 'NX02_NATIVE_INSTALLER_AND_HOST_COMPILE_LINK_PASS'
+      - name: Existing precise clock binding.gyp compile and link
+        id: clock
+        if: ${{ !cancelled() && steps.pins.outcome == 'success' && steps.negatives.outcome == 'success' && steps.dependencies.outcome == 'success' && steps.evidence_root.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          # Use the node-gyp bundled with setup-node's npm; no project npm install or audit.
+          $npm=(Get-Command npm.cmd -ErrorAction Stop).Source
+          $gyp=Join-Path (Split-Path -Parent $npm) 'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js'
+          if(!(Test-Path -LiteralPath $gyp -PathType Leaf)){throw 'BUNDLED_NODE_GYP_MISSING'}
+          $dir=(Resolve-Path 'native/recovery-precise-clock').Path
+          & node $gyp configure --directory $dir --arch=x64 --msvs_version=2022
+          if($LASTEXITCODE -ne 0){throw 'CLOCK_CONFIGURE_FAILED'}
+          $project=Get-Content -LiteralPath (Join-Path $dir 'build/nx_recovery_clock.vcxproj') -Raw
+          if($project -notmatch '<WarningLevel>Level4</WarningLevel>' -or $project -notmatch '<TreatWarningAsError>true</TreatWarningAsError>'){throw 'CLOCK_WARNING_POLICY'}
+          foreach($flag in @('/guard:cf','/GUARD:CF','/DYNAMICBASE','/NXCOMPAT','/HIGHENTROPYVA')){
+            if(!$project.Contains($flag)){throw "CLOCK_PROJECT_OPTION $flag"}
+          }
+          if($project -notmatch '<BufferSecurityCheck>true</BufferSecurityCheck>'){throw 'CLOCK_GS'}
+          [IO.File]::Copy((Join-Path $dir 'build/nx_recovery_clock.vcxproj'),(Join-Path $env:NX02_CFG_DIR 'nx_recovery_clock.vcxproj'),$false)
+          & node $gyp build --directory $dir --arch=x64 --msvs_version=2022 --verbose
+          if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
+          $built=Join-Path $dir 'build/Release/nx_recovery_clock.node'
+          if(!(Test-Path -LiteralPath $built -PathType Leaf)){throw 'CLOCK_BINARY_MISSING'}
+          Copy-Item -LiteralPath $built -Destination (Join-Path $env:NX02_BUILD_ROOT 'nx_recovery_clock.node')
+          foreach($tool in @('CL','link')){
+            $logs=@(Get-ChildItem -LiteralPath (Join-Path $dir 'build') -Recurse -File -Filter "$tool.command.1.tlog")
+            if($logs.Count -ne 1){throw "CLOCK_COMMAND_LOG_COUNT $tool $($logs.Count)"}
+            $cmd=Get-Content -LiteralPath $logs[0].FullName -Raw
+            if($cmd -notmatch '(?i)/guard:cf(?:\s|$)' -or $cmd -match '(?i)/guard:cf-|/GS-|/DYNAMICBASE:NO|/NXCOMPAT:NO|/HIGHENTROPYVA:NO'){throw "CLOCK_EFFECTIVE_CFG $tool"}
+            if($tool -eq 'CL' -and ($cmd -notmatch '(?i)/W4(?:\s|$)' -or $cmd -notmatch '(?i)/WX(?:\s|$)')){throw 'CLOCK_EFFECTIVE_WARNING'}
+            if($tool -eq 'link'){
+              foreach($flag in @('/DYNAMICBASE','/NXCOMPAT','/HIGHENTROPYVA')){if($cmd -notmatch ([regex]::Escape($flag))){throw "CLOCK_EFFECTIVE_LINK $flag"}}
+            }
+            [IO.File]::Copy($logs[0].FullName,(Join-Path $env:NX02_CFG_DIR "$tool.command.1.tlog"),$false)
+            Write-Host "NX02_CLOCK_EFFECTIVE_COMMAND $tool $cmd"
+          }
+          Write-Host 'NX02_PRECISE_CLOCK_COMPILE_LINK_PASS'
+      - name: Independent unsigned inventory and SHA256 verification
+        id: verified
+        if: ${{ !cancelled() && steps.supervisor.outcome == 'success' && steps.jobowner.outcome == 'success' && steps.installer.outcome == 'success' && steps.clock.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=$env:NX02_BUILD_ROOT
+          $stage=Join-Path $root 'supervisor'
+          $manifestPath=Join-Path $stage 'supervisor-staging-manifest.json'
+          $m=Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if($m.domain -cne 'nexowire.protected-supervisor.staging.v1' -or $m.sourceSha -cne 'd654e47ba1b2c3ed1a1b86e8565c1f05b804ee1f' -or
+             $m.runtimeAuthorized -isnot [bool] -or $m.runtimeAuthorized -or
+             $m.effectAuthorized -isnot [bool] -or $m.effectAuthorized -or
+             $m.productionReady -isnot [bool] -or $m.productionReady){throw 'STAGING_AUTHORIZATION'}
+          $expected=@('windows-protected-supervisor-worker.exe','protected-supervisor-transport.py','windows-protected-supervisor-worker-launch.h','windows-protected-supervisor-service-custody.h')
+          $entries=@(Get-ChildItem -LiteralPath $stage -Force)
+          if($entries.Count -ne 5 -or @($entries | Where-Object {$_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)}).Count){throw 'STAGING_ENTRY_TYPE'}
+          if(@(Compare-Object ($expected+@('supervisor-staging-manifest.json') | Sort-Object) ($entries.Name | Sort-Object) -CaseSensitive).Count){throw 'STAGING_EXTRA_FILES'}
+          if(@($m.files).Count -ne 4 -or @((Compare-Object ($expected | Sort-Object) (@($m.files.name) | Sort-Object) -CaseSensitive)).Count){throw 'MANIFEST_INVENTORY'}
+          foreach($f in $m.files){
+            $path=Join-Path $stage $f.name
+            $actual=Get-Item -LiteralPath $path
+            $sha=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            if($actual.Length -le 0 -or $actual.Length -ne $f.length -or $sha -cne $f.sha256){throw "STAGE_HASH $($f.name)"}
+            Write-Host "NX02_UNSIGNED_STAGE_FILE $($f.name) $($actual.Length) $sha"
+          }
+          $copies=@{
+            'protected-supervisor-transport.py'='src/security/protected-supervisor-transport.py'
+            'windows-protected-supervisor-worker-launch.h'='native/windows-protected-supervisor-worker-launch.h'
+            'windows-protected-supervisor-service-custody.h'='native/windows-protected-supervisor-service-custody.h'
+          }
+          foreach($n in $copies.Keys){
+            if((Get-FileHash -LiteralPath (Join-Path $stage $n)).Hash -cne (Get-FileHash -LiteralPath $copies[$n]).Hash){throw "STAGE_SOURCE_COPY $n"}
+          }
+          function Assert-UnsignedX64PE([string]$file,[bool]$dll){
+            $b=[IO.File]::ReadAllBytes($file)
+            if($b.Length -lt 256 -or [BitConverter]::ToUInt16($b,0) -ne 0x5a4d){throw 'PE_MZ'}
+            $p=[BitConverter]::ToInt32($b,60)
+            if($p -lt 64 -or $p -gt ($b.Length-256) -or [BitConverter]::ToUInt32($b,$p) -ne 0x4550 -or [BitConverter]::ToUInt16($b,$p+4) -ne 0x8664){throw 'PE_X64'}
+            $o=$p+24
+            if([BitConverter]::ToUInt16($b,$o) -ne 0x20b -or [BitConverter]::ToUInt16($b,$p+20) -lt 152){throw 'PE_OPTIONAL'}
+            $flags=[BitConverter]::ToUInt16($b,$p+22)
+            if(($flags -band 2) -eq 0 -or ((($flags -band 0x2000) -ne 0) -ne $dll)){throw 'PE_IMAGE_KIND'}
+            if([BitConverter]::ToUInt32($b,$o+144) -ne 0 -or [BitConverter]::ToUInt32($b,$o+148) -ne 0){throw 'UNEXPECTED_CERTIFICATE_TABLE'}
+          }
+          Assert-UnsignedX64PE (Join-Path $stage 'windows-protected-supervisor-worker.exe') $false
+          Assert-UnsignedX64PE (Join-Path $root 'windows-job-owner.exe') $false
+          Assert-UnsignedX64PE (Join-Path $root 'windows-native-installer.exe') $false
+          Assert-UnsignedX64PE (Join-Path $root 'nx_recovery_clock.node') $true
+          Assert-UnsignedX64PE (Join-Path $root 'windows-protected-supervisor-host.exe') $false
+          foreach($name in @('windows-job-owner.exe','windows-job-owner.sha256','windows-native-installer.exe','nx_recovery_clock.node')){
+            $file=Get-Item -LiteralPath (Join-Path $root $name)
+            $sha=(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "NX02_UNSIGNED_BUILD_FILE $name $($file.Length) $sha"
+          }
+          Write-Host "NX02_UNSIGNED_STAGE_MANIFEST_SHA256 $((Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant())"
+          Write-Host 'NX02_UNSIGNED_STAGE_INVENTORY_PASS 4+1'
+          Write-Host 'NX02_UNSIGNED_X64_PE_PASS 5'
+          Write-Host 'NX02_BUILD_ONLY_FLAGS_FALSE PASS'
+
+      - name: CFG static evidence and compiler command custody
+        id: cfg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          . ./scripts/nx02-ci-build-evidence.ps1
+          $root=Get-NxCiBuildRoot (Resolve-Path .).Path
+          Assert-NxCiPrivateRoot $root
+          if($root -ine $env:NX02_BUILD_ROOT){throw 'CFG_ROOT_BINDING'}
+          $cfg=Join-Path $root 'cfg-evidence'
+          if($cfg -ine $env:NX02_CFG_DIR){throw 'CFG_ROOT_BINDING'}
+          Assert-NxCiPlainDirectory $cfg
+          foreach($kind in @('supervisor','job-owner')){
+            $capture=Join-Path $root ('cfg-capture-'+$kind)
+            Assert-NxCiPlainDirectory $capture
+            $names=@(Get-NxCiEvidenceNames $kind)
+            $actual=@(Get-ChildItem -LiteralPath $capture -Force)
+            if($actual.Count -ne $names.Count -or @(Compare-Object ($actual.Name | Sort-Object) ($names | Sort-Object) -CaseSensitive).Count){throw "CFG_CAPTURE_INVENTORY $kind"}
+            foreach($name in $names){
+              $source=Join-Path $capture $name
+              Assert-NxCiEvidenceFile $source
+              [IO.File]::Copy($source,(Join-Path $cfg $name),$false)
+            }
+          }
+          foreach($name in @('supervisor-build.cmd','job-owner-build.cmd','host-installer-build.cmd')){
+            $cmd=Get-Content -LiteralPath (Join-Path $cfg $name) -Raw
+            foreach($line in ($cmd -split '\r?\n' | Where-Object {$_ -match '^cl.exe '})){
+              if($line -notmatch '(?i)/guard:cf\s' -or $line -notmatch '/GS\s' -or $line -notmatch '/W4\s' -or $line -notmatch '/WX\s'){throw "CFG_COMPILER_COMMAND $name"}
+              if($line -notmatch ' /c '){
+                foreach($flag in @('/GUARD:CF','/DYNAMICBASE','/NXCOMPAT','/HIGHENTROPYVA')){
+                  if(!$line.Contains($flag)){throw "CFG_LINK_COMMAND $name $flag"}
+                }
+              }
+              Write-Host "NX02_CFG_EXECUTED_BATCH_COMMAND $line"
+            }
+          }
+          $vswhere=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          $version=(Get-Content -LiteralPath (Join-Path $vs 'VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt') -Raw).Trim()
+          $dump=Join-Path $vs "VC/Tools/MSVC/$version/bin/Hostx64/x64/dumpbin.exe"
+          if(!(Test-Path -LiteralPath $dump)){throw 'DUMPBIN_MISSING'}
+          $images=[ordered]@{
+            'windows-protected-supervisor-worker.exe'=(Join-Path $root 'supervisor/windows-protected-supervisor-worker.exe')
+            'windows-job-owner.exe'=(Join-Path $root 'windows-job-owner.exe')
+            'windows-native-installer.exe'=(Join-Path $root 'windows-native-installer.exe')
+            'nx_recovery_clock.node'=(Join-Path $root 'nx_recovery_clock.node')
+            'windows-protected-supervisor-host.exe'=(Join-Path $root 'windows-protected-supervisor-host.exe')
+          }
+          foreach($name in $images.Keys){
+            & $dump /headers /loadconfig $images[$name] | Set-Content -LiteralPath (Join-Path $cfg "$name.headers.txt") -Encoding utf8
+            if($LASTEXITCODE -ne 0){throw "DUMPBIN_HEADERS $name"}
+            & $dump /disasm $images[$name] | Set-Content -LiteralPath (Join-Path $cfg "$name.disasm.txt") -Encoding utf8
+            if($LASTEXITCODE -ne 0){throw "DUMPBIN_DISASM $name"}
+          }
+          foreach($name in @('supervisor-worker.obj','supervisor-protected-loader.obj','job-owner.obj','host.obj','installer.obj')){
+            & $dump /headers /symbols /relocations /directives (Join-Path $cfg $name) | Set-Content -LiteralPath (Join-Path $cfg "$name.coff.txt") -Encoding utf8
+            if($LASTEXITCODE -ne 0){throw "DUMPBIN_COFF $name"}
+          }
+          Write-Host "NX02_CFG_COMMAND_AND_COFF_CAPTURE_PASS"
+      - name: Decoder regression tests (synthetic only)
+        shell: python
+        run: |
+          import pathlib,sys,unittest
+          directory=pathlib.Path.cwd()/'test'/'ai02'
+          sys.path.insert(0,str(directory))
+          suite=unittest.defaultTestLoader.discover(str(directory),pattern='test_cfg_dispatch_scan.py')
+          if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful(): raise SystemExit(1)
+      - name: Parse real PE load configuration and disassembled CFG references
+        id: pe_cfg
+        shell: python
+        run: |
+          import hashlib,json,os,pathlib,struct,sys
+          sys.path.insert(0,str(pathlib.Path.cwd()/'test'/'ai02'))
+          from cfg_dispatch_scan import parse_guard_reference
+          root=pathlib.Path(os.environ['NX02_BUILD_ROOT'])
+          cfg=pathlib.Path(os.environ['NX02_CFG_DIR'])
+          def need(x,msg):
+              if not x: raise ValueError(msg)
+          def read_pe(path):
+              b=path.read_bytes()
+              def u(off,n):
+                  need(0<=off<=len(b)-n,'PE bounds')
+                  return int.from_bytes(b[off:off+n],'little')
+              p=u(60,4); o=p+24
+              need(b[:2]==b'MZ' and u(p,4)==0x4550 and u(p+4,2)==0x8664 and u(o,2)==0x20b,'PE kind')
+              opt=u(p+20,2); need(opt>=240 and u(o+108,4)>=16,'optional size')
+              base=u(o+24,8); size=u(o+56,4); chars=u(o+70,2)
+              need(chars&0x4160==0x4160,'ASLR NX HEVA CFG '+path.name)
+              need(u(o+144,4)==0 and u(o+148,4)==0,'unsigned')
+              sections=[]
+              for i in range(u(p+6,2)):
+                  q=o+opt+40*i
+                  sections.append((u(q+12,4),u(q+8,4),u(q+20,4),u(q+16,4),u(q+36,4)))
+              def offset(r,n):
+                  need(0<=r<size and n>0 and r+n<=size,'RVA image')
+                  hits=[raw+r-va for va,vs,raw,rs,fl in sections if va<=r and r+n<=va+min(vs,rs) and raw+r-va+n<=len(b)]
+                  need(len(hits)==1,'RVA raw mapping')
+                  return hits[0]
+              def executable(r):
+                  return any(va<=r<va+min(vs,rs) and fl&0x20000000 for va,vs,raw,rs,fl in sections)
+              lc=u(o+112+10*8,4); lsize=u(o+116+10*8,4)
+              q=offset(lc,lsize); need(lsize>=148 and 148<=u(q,4)<=lsize,'LC size')
+              cookie=u(q+88,8); check=u(q+112,8); dispatch=u(q+120,8)
+              table=u(q+128,8); count=u(q+136,8); guard=u(q+144,4); stride=4+(guard>>28)
+              need(guard&0x500==0x500 and 0<count<=100000 and table>=base,'GFID metadata')
+              for v in (cookie,check,dispatch):
+                  need(v>=base,'LC pointer'); offset(v-base,8)
+              tr=offset(table-base,count*stride); ids=[u(tr+i*stride,4) for i in range(count)]
+              need(ids==sorted(set(ids)) and all(executable(r) for r in ids),'GFID target RVAs')
+              reloc=u(o+112+5*8,4); rsize=u(o+116+5*8,4)
+              need(reloc and rsize and not u(p+22,2)&1,'reloc'); offset(reloc,rsize)
+              # Match disassembled RIP-relative indirect calls/jumps to the actual load-config dispatch/check pointer VAs.
+              lines=(cfg/(path.name+'.disasm.txt')).read_text(encoding='utf-8-sig',errors='strict').splitlines()
+              hits=[]
+              seen=set()
+              for i,line in enumerate(lines):
+                  hit=parse_guard_reference(line,{check,dispatch},lines[i+1] if i+1<len(lines) else None)
+                  if hit is None: continue
+                  addr,ins=hit
+                  need(addr not in seen and executable(addr-base),'instruction RVA/duplicate')
+                  off=offset(addr-base,len(ins)); need(b[off:off+len(ins)]==ins,'instruction bytes')
+                  seen.add(addr)
+                  hits.append({'address':hex(addr),'bytes':ins.hex(),'disassembly':line.strip()})
+              result={'name':path.name,'sha256':hashlib.sha256(b).hexdigest(),'length':len(b),'dllCharacteristics':hex(chars),'guardFlags':hex(guard),'loadConfigSize':lsize,'gfidCount':count,'gfidStride':stride,'gfidRVAs':ids,'securityCookieVA':hex(cookie),'guardCheckVA':hex(check),'guardDispatchVA':hex(dispatch),'guardReferenceSites':hits,'guardReferenceCount':len(hits)}
+              print('NX02_CFG_PE',path.name,hex(chars),hex(guard),count,'guardReferences',len(hits))
+              return result
+          paths=[root/'supervisor/windows-protected-supervisor-worker.exe',root/'windows-job-owner.exe',root/'windows-native-installer.exe',root/'nx_recovery_clock.node',root/'windows-protected-supervisor-host.exe']
+          results=[read_pe(p) for p in paths]
+          for name in ('supervisor-worker.obj','supervisor-protected-loader.obj','job-owner.obj','host.obj','installer.obj'):
+              b=(cfg/name).read_bytes()
+              machine,sections,timestamp,ptr,n,opts,flags=struct.unpack_from('<HHIIIHH',b)
+              need(machine==0x8664 and opts==0 and ptr+18*n<=len(b),'COFF')
+              features=[]
+              i=0
+              while i<n:
+                  off=ptr+i*18
+                  if b[off:off+8].rstrip(b'\0')==b'@feat.00':
+                      features.append(struct.unpack_from('<I',b,off+8)[0])
+                  i+=1+b[off+17]
+              need(len(features)==1 and features[0]&0x800,'COFF CFG '+name)
+              print('NX02_CFG_COFF',name,hex(features[0]))
+          result={'schema':'nexowire.ai02.cfg-static.v2','sourceSha':'d654e47ba1b2c3ed1a1b86e8565c1f05b804ee1f','sourceTree':'66120b6f5ad8279099ad4f183a3055f7812e6d9e','workflowSha':os.environ['GITHUB_WORKFLOW_SHA'],'runId':os.environ['GITHUB_RUN_ID'],'runAttempt':os.environ['GITHUB_RUN_ATTEMPT'],'runtimeAuthorized':False,'effectAuthorized':False,'productionReady':False,'images':results,'scope':'MSVC static only; RIP-relative guard reference count is diagnostic, includes CRT, is not product/function coverage; runtime not run'}
+          (cfg/'cfg-static-report.json').write_text(json.dumps(result,indent=2)+'\n',encoding='utf-8')
+          print('NX02_CFG_METADATA_PASS 5/5')
+      - name: Verify actual NWJOB6 bytes through release PE parser (no execution)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $binary=Join-Path $env:NX02_BUILD_ROOT 'windows-job-owner.exe'
+          node --import tsx --input-type=module -e "import {readFileSync} from 'node:fs'; import {assertWindowsReleasePe} from './scripts/assert-windows-release-pe.ts'; assertWindowsReleasePe(readFileSync(process.argv[1])); console.log('AI05_ACTUAL_PE_GATE_PASS');" $binary
+          if($LASTEXITCODE -ne 0){throw 'ACTUAL_RELEASE_PE_GATE'}
+      - name: Bind CFG evidence to exact native artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          . ./scripts/nx02-ci-build-evidence.ps1
+          $root=Get-NxCiBuildRoot (Resolve-Path .).Path
+          Assert-NxCiPrivateRoot $root
+          $cfg=Join-Path $root 'cfg-evidence'
+          if($cfg -ine $env:NX02_CFG_DIR){throw 'CFG_ROOT_BINDING'}
+          Assert-NxCiPlainDirectory $cfg
+          $expected=@('cfg-static-report.json','CL.command.1.tlog','link.command.1.tlog','nx_recovery_clock.vcxproj',
+            'supervisor-build.cmd','supervisor-worker.obj','supervisor-protected-loader.obj','job-owner-build.cmd','job-owner.obj',
+            'supervisor-worker.obj.coff.txt','supervisor-protected-loader.obj.coff.txt','job-owner.obj.coff.txt','host-installer-build.cmd','host.obj','installer.obj','host.obj.coff.txt','installer.obj.coff.txt')
+          foreach($name in @('windows-protected-supervisor-worker.exe','windows-job-owner.exe','windows-native-installer.exe','nx_recovery_clock.node','windows-protected-supervisor-host.exe')){
+            $expected+=@("$name.headers.txt","$name.disasm.txt")
+          }
+          $items=@(Get-ChildItem -LiteralPath $cfg -Force | Sort-Object Name)
+          if($items.Count -ne 27 -or @(Compare-Object ($items.Name | Sort-Object) ($expected | Sort-Object) -CaseSensitive).Count){throw 'CFG_FINAL_INVENTORY'}
+          foreach($item in $items){Assert-NxCiEvidenceFile $item.FullName}
+          $rows=@(foreach($f in $items){[ordered]@{name=$f.Name;length=$f.Length;sha256=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}})
+          $manifest=[ordered]@{schema='nexowire.ai02.cfg-evidence.v1';sourceSha='d654e47ba1b2c3ed1a1b86e8565c1f05b804ee1f';sourceTree='66120b6f5ad8279099ad4f183a3055f7812e6d9e';workflowSha=$env:GITHUB_WORKFLOW_SHA;runId=$env:GITHUB_RUN_ID;runAttempt=$env:GITHUB_RUN_ATTEMPT;runtimeAuthorized=$false;effectAuthorized=$false;productionReady=$false;files=$rows}
+          $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $cfg 'cfg-provenance.json') -Encoding utf8NoBOM
+          Get-ChildItem -LiteralPath $cfg -File | Sort-Object Name | ForEach-Object {"{0}  {1}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(),$_.Name} | Set-Content -LiteralPath (Join-Path $cfg 'SHA256SUMS.txt') -Encoding utf8NoBOM
+      - name: Upload CFG static evidence (not a release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: nx02-cfg-static-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.NX02_CFG_DIR }}
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+      - name: Collect exact unsigned build evidence
+        id: evidence
+        if: ${{ success() && steps.verified.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          . ./scripts/nx02-ci-build-evidence.ps1
+          $root=Get-NxCiBuildRoot (Resolve-Path .).Path
+          Assert-NxCiPrivateRoot $root
+          if($root -ine $env:NX02_BUILD_ROOT){throw 'NATIVE_ROOT_BINDING'}
+          $stage=Join-Path $root 'supervisor'
+          Assert-NxCiPlainDirectory $stage
+          $out=Join-Path $root 'native-evidence'
+          if(Test-Path -LiteralPath $out){throw 'EVIDENCE_ROOT_EXISTS'}
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $files=[ordered]@{
+            'windows-protected-supervisor-worker.exe'=(Join-Path $stage 'windows-protected-supervisor-worker.exe')
+            'protected-supervisor-transport.py'=(Join-Path $stage 'protected-supervisor-transport.py')
+            'windows-protected-supervisor-worker-launch.h'=(Join-Path $stage 'windows-protected-supervisor-worker-launch.h')
+            'windows-protected-supervisor-service-custody.h'=(Join-Path $stage 'windows-protected-supervisor-service-custody.h')
+            'supervisor-staging-manifest.json'=(Join-Path $stage 'supervisor-staging-manifest.json')
+            'windows-job-owner.exe'=(Join-Path $root 'windows-job-owner.exe')
+            'windows-job-owner.sha256'=(Join-Path $root 'windows-job-owner.sha256')
+            'windows-native-installer.exe'=(Join-Path $root 'windows-native-installer.exe')
+            'nx_recovery_clock.node'=(Join-Path $root 'nx_recovery_clock.node')
+            'windows-protected-supervisor-host.exe'=(Join-Path $root 'windows-protected-supervisor-host.exe')
+          }
+          $records=@(foreach($name in $files.Keys){
+            $src=Get-Item -LiteralPath $files[$name] -Force
+            if($src.PSIsContainer -or ($src.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $src.Length -le 0){throw "EVIDENCE_INPUT $name"}
+            $hash=(Get-FileHash -LiteralPath $src.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $dst=Join-Path $out $name
+            [IO.File]::Copy($src.FullName,$dst,$false)
+            $copy=Get-Item -LiteralPath $dst -Force
+            if($copy.PSIsContainer -or ($copy.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $copy.Length -ne $src.Length -or (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash){throw "EVIDENCE_COPY $name"}
+            [ordered]@{name=$name;length=$copy.Length;sha256=$hash}
+          })
+          if($records.Count -ne 10){throw 'EVIDENCE_COUNT'}
+          $source=(git rev-parse HEAD).Trim()
+          $tree=(git rev-parse 'HEAD^{tree}').Trim()
+          $lock=(git rev-parse 'HEAD:package-lock.json').Trim()
+          $package=(git rev-parse 'HEAD:package.json').Trim()
+          if($LASTEXITCODE -ne 0 -or $source -cne 'd654e47ba1b2c3ed1a1b86e8565c1f05b804ee1f' -or $tree -cne '66120b6f5ad8279099ad4f183a3055f7812e6d9e' -or $lock -cne '5693196a6f10e94980ed41ba577d59a5ac999bf3' -or $package -cne '8f3e34452c41094ac921b9b2ca0fca3d7a8d10ce'){throw 'EVIDENCE_EXACT'}
+          $m=Get-Content -LiteralPath (Join-Path $out 'supervisor-staging-manifest.json') -Raw | ConvertFrom-Json
+          if($m.sourceSha -cne $source -or $m.runtimeAuthorized -isnot [bool] -or $m.runtimeAuthorized -or $m.effectAuthorized -isnot [bool] -or $m.effectAuthorized -or $m.productionReady -isnot [bool] -or $m.productionReady){throw 'EVIDENCE_STAGE_BINDING'}
+          $vswhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vsVersion=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion | Select-Object -First 1)
+          if($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($vsVersion)){throw 'EVIDENCE_VS_VERSION'}
+          $nodeVersion=(& node --version).Trim()
+          if($LASTEXITCODE -ne 0){throw 'EVIDENCE_NODE_VERSION'}
+          $nodeArch=(& node -p 'process.arch').Trim()
+          if($LASTEXITCODE -ne 0 -or $nodeArch -cne 'x64'){throw 'EVIDENCE_NODE_ARCH'}
+          $p=[ordered]@{
+            schema='nexowire.ai02.unsigned-build-evidence.v2'
+            sourceSha=$source;sourceTree=$tree;packageBlob=$package;lockBlob=$lock
+            workflowSha=$env:GITHUB_WORKFLOW_SHA;triggerSha=$env:GITHUB_SHA;workflowRef=$env:GITHUB_WORKFLOW_REF
+            repository=$env:GITHUB_REPOSITORY;runId=$env:GITHUB_RUN_ID;runAttempt=$env:GITHUB_RUN_ATTEMPT
+            runnerOS=$env:RUNNER_OS;runnerArch=$env:RUNNER_ARCH;imageOS=$env:ImageOS;imageVersion=$env:ImageVersion
+            visualStudioInstallationVersion=$vsVersion;nodeVersion=$nodeVersion;nodeArch=$nodeArch
+            runtimeAuthorized=$false;effectAuthorized=$false;productionReady=$false
+            files=$records
+          }
+          $p | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $out 'build-provenance.json') -Encoding utf8NoBOM
+          $all=@($files.Keys)+@('build-provenance.json')
+          $checksums=foreach($name in ($all | Sort-Object -CaseSensitive)){
+            "{0}  {1}" -f (Get-FileHash -LiteralPath (Join-Path $out $name) -Algorithm SHA256).Hash.ToLowerInvariant(),$name
+          }
+          $checksums | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding utf8NoBOM
+          $expected=$all+@('SHA256SUMS.txt')
+          $actual=@(Get-ChildItem -LiteralPath $out -Force)
+          if($actual.Count -ne 12 -or @(Compare-Object ($actual.Name | Sort-Object) ($expected | Sort-Object) -CaseSensitive).Count){throw 'EVIDENCE_FINAL_COUNT'}
+          foreach($item in $actual){Assert-NxCiEvidenceFile $item.FullName}
+          "NX02_EVIDENCE_DIR=$out" >> $env:GITHUB_ENV
+          Write-Host "NX02_UNSIGNED_EVIDENCE_READY $source $tree 12"
+      - name: Upload unsigned build evidence (not a release)
+        if: ${{ success() && steps.evidence.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nx02-cfg-unsigned-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.NX02_EVIDENCE_DIR }}
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+      - name: Targeted source and native fixture regressions (no service installation)
+        if: ${{ !cancelled() && steps.pins.outcome == 'success' && steps.dependencies.outcome == 'success' && steps.evidence_root.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=$env:NX02_BUILD_ROOT
+          $ev=Join-Path $root 'targeted-evidence'
+          New-Item -ItemType Directory -Path $ev -ErrorAction Stop | Out-Null
+          "NX02_TEST_DIR=$ev" >> $env:GITHUB_ENV
+          $failed=$false
+          npm run typecheck 2>&1 | Tee-Object -FilePath (Join-Path $ev 'typecheck.txt')
+          if($LASTEXITCODE -ne 0){$failed=$true}
+          npm run build 2>&1 | Tee-Object -FilePath (Join-Path $ev 'build.txt')
+          if($LASTEXITCODE -ne 0){$failed=$true}
+          node --import tsx --test test/windows-prelogin-lifecycle.test.ts test/release-review-isolation.test.ts test/ai05/installer-signing-byte-correspondence.test.ts test/ai05/installer-signing-preparation.test.ts test/ai05/prelogin-failed-stage-cleanup.test.ts test/ai05/hardened-release-enforcement.test.ts test/ai04/protected-production-effect-boundary.test.ts test/ai03/production-authority-boundary.test.ts test/ai05/protected-helper-startup-rollback.test.ts test/mcp/ai07-transfer-startup.test.ts test/ai07/transfer-receipt-byte-correspondence.test.cjs test/ai01/nwjob6-installed-lifecycle-negative.test.mjs | Tee-Object -FilePath (Join-Path $ev 'targeted.tap')
+          if($LASTEXITCODE -ne 0){$failed=$true}
+          $vswhere=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(!$vs){throw 'MSVC_TOOLCHAIN_MISSING'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $fixture=Join-Path $root 'fixtures'
+          New-Item -ItemType Directory -Path $fixture -ErrorAction Stop | Out-Null
+          $batch=Join-Path $fixture 'build-fixtures.cmd'
+          $cases=[ordered]@{'owner-lifetime'='test\ai01\native-host-owner-lifetime.c';'provider-binding'='test\ai01\native-host-provider-binding.c';'installer-owner-negative'='test\ai05\native-host-installer-owner-negative.c';'installer-original-stage'='test\fixtures\windows-installer-original-stage-custody.c'}
+          $commands=@('@echo off',('call "'+$vc+'" >nul'),'if errorlevel 1 exit /b 1')
+          foreach($n in $cases.Keys){
+            $commands+=('cl.exe /nologo /W4 /WX /wd4505 /MT /O2 /utf-8 /GS /guard:cf /Fo:"'+(Join-Path $fixture "$n.obj")+'" /Fe:"'+(Join-Path $fixture "$n.exe")+'" "'+$cases[$n]+'" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib /link /GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA')
+            $commands+='if errorlevel 1 exit /b 2'
+          }
+          $commands+='exit /b %errorlevel%'
+          [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
+          & cmd.exe /d /c $batch 2>&1 | Tee-Object -FilePath (Join-Path $ev 'fixture-build.txt')
+          if($LASTEXITCODE -ne 0){throw 'NATIVE_FIXTURE_LINK_FAILED'}
+          $dir=Join-Path $fixture 'original-stage-disposable'
+          New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+          foreach($n in $cases.Keys){
+            $a=@();if($n -eq 'installer-original-stage'){$a=@($dir)}
+            & (Join-Path $fixture "$n.exe") @a | Tee-Object -FilePath (Join-Path $ev "$n.txt")
+            if($LASTEXITCODE -ne 0){$failed=$true}
+          }
+          $counts=@{'owner-lifetime'=@('^NX_HOST_PASS ',30);'provider-binding'=@('^NX_HOST_BIND_PASS ',18);'installer-owner-negative'=@('^NX_AI05_',3);'installer-original-stage'=@('^NX_AI05_',4)}
+          foreach($n in $counts.Keys){
+            $hits=@(Select-String -LiteralPath (Join-Path $ev "$n.txt") -Pattern $counts[$n][0])
+            if($hits.Count -ne $counts[$n][1]){$failed=$true}
+          }
+          $head=(git rev-parse HEAD).Trim()
+          $tree=(git rev-parse 'HEAD^{tree}').Trim()
+          git diff --exit-code
+          if($LASTEXITCODE -ne 0){$failed=$true}
+          [ordered]@{source=$head;tree=$tree;workflow=$env:GITHUB_WORKFLOW_SHA;run=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;scope='DISPOSABLE_TARGETED_ONLY';failed=$failed;productionReady=$false;runtimeAuthorized=$false;effectAuthorized=$false} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ev 'receipt.json') -Encoding utf8NoBOM
+          if($failed){throw 'TARGETED_REGRESSION_FAILURE'}
+      - name: Seal targeted evidence
+        if: ${{ !cancelled() && env.NX02_TEST_DIR != '' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          Get-ChildItem -LiteralPath $env:NX02_TEST_DIR -File | Sort-Object Name | ForEach-Object {"{0}  {1}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(),$_.Name} | Set-Content -LiteralPath (Join-Path $env:NX02_TEST_DIR 'SHA256SUMS.txt') -Encoding utf8NoBOM
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && env.NX02_TEST_DIR != '' }}
+        with:
+          name: nx02-third-targeted-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.NX02_TEST_DIR }}
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+  isolated-pg:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d654e47ba1b2c3ed1a1b86e8565c1f05b804ee1f
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+      - name: Exact source and locked dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = d654e47ba1b2c3ed1a1b86e8565c1f05b804ee1f
+          test "$(git rev-parse 'HEAD^{tree}')" = 66120b6f5ad8279099ad4f183a3055f7812e6d9e
+          test "$(git rev-parse HEAD:src/security/postgres-lifecycle-witness.ts)" = 4234f083482663727630af2562cbe7de7d731429
+          test "$(git rev-parse HEAD:package-lock.json)" = 5693196a6f10e94980ed41ba577d59a5ac999bf3
+          npm ci --ignore-scripts --no-audit --no-fund
+      - name: Actual isolated two-cluster READ_FROZEN regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/nx03-evidence"
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          printf 'source=%s\ntree=%s\nworkflow=%s\nrun=%s\nattempt=%s\nproductionReady=false\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" "$GITHUB_WORKFLOW_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/nx03-evidence/provenance.txt"
+          bash test/ai03/run-frozen-history.sh 2>&1 | tee "$RUNNER_TEMP/nx03-evidence/transactions.tap"
+          test "$(grep -c 'NX03_PASS ' "$RUNNER_TEMP/nx03-evidence/transactions.tap")" = 7
+          grep -Fx '# pass 1' "$RUNNER_TEMP/nx03-evidence/transactions.tap"
+          (cd "$RUNNER_TEMP/nx03-evidence" && sha256sum provenance.txt transactions.tap > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nx02-third-read-frozen-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nx03-evidence
+          if-no-files-found: warn
+          overwrite: false
+          retention-days: 14
