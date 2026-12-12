@@ -45,7 +45,6 @@ function fixture(t:TestContext){
     buildChecksumsSha256:sha(data.get('SHA256SUMS.txt')!),hostSha256:sha(data.get(names[4]!)!)});
   return {root,data,rebuild,external};
 }
-}
 
 test('combined intake requires one exact five-image provenance and never authorizes release',t=>{
   const f=fixture(t),r=prepareCombinedWindowsInstallerSigning(f.root,pins,f.external());
