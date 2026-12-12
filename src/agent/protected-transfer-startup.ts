@@ -115,7 +115,8 @@ export function createTransferRuntimeLeaseAuthority(transport:HelperSelectionLea
  * A guard must await both callbacks while holding original native custody. */
 export function guardProtectedTransferRuntime(runtimeDrain:ProtectedRuntimeDrain,
   guard:Parameters<typeof createProtectedNativeTransferAdmission>[1],
-  checkActive?:()=>Promise<void>):Parameters<typeof createProtectedNativeTransferAdmission>[1]{
+  checkActive?:()=>Promise<void>,
+  finishOriginalReceiptWhileHeld?:(binding:Parameters<Parameters<typeof createProtectedNativeTransferAdmission>[1]>[0],intent:Parameters<Parameters<typeof createProtectedNativeTransferAdmission>[1]>[2])=>Promise<void>):Parameters<typeof createProtectedNativeTransferAdmission>[1]{
   return async(b,l,p,claim,effect,contentBase64,settleCompletedWhileHeld)=>{
     let called=false,completed=false,settlementCalled=false,settlementDone=false,active=true,invalid=false;
     const reject=():never=>{invalid=true;runtimeDrain.markUnknown();throw Error('PROTECTED_RUNTIME_CALLBACK_INVALID');};
@@ -132,6 +133,15 @@ export function guardProtectedTransferRuntime(runtimeDrain:ProtectedRuntimeDrain
           if(!active||invalid)reject();
           await settleCompletedWhileHeld();
           if(checkActive)await checkActive();
+          if(!active||invalid)reject();
+          // The acknowledged RPC alone is not native terminal authority.
+          // Only the enrolled writer's authenticated finish can close its
+          // original slot, while the same native/selection guard is held.
+          if(p.kind==='publish'&&finishOriginalReceiptWhileHeld){
+            await finishOriginalReceiptWhileHeld(b,p);
+            if(checkActive)await checkActive();
+            if(!active||invalid)reject();
+          }
         });
         if(!active||invalid)reject();settlementDone=true;
       });
@@ -181,7 +191,11 @@ export async function runProtectedTransferNativeAgent(config:ProtectedTransferNa
     // The actual selected runtime lease spans effect, settlement RPC and
     // guard finish. The OS owner still must retain its original native
     // process/job/namespace; a live Helper lease is not that proof.
-    const admission=createProtectedNativeTransferAdmission(client,guardProtectedTransferRuntime(runtimeDrain,config.withProtectedEffect,check));
+    let finishOriginalReceipt:NonNullable<Parameters<typeof guardProtectedTransferRuntime>[3]>|undefined;
+    const admission=createProtectedNativeTransferAdmission(client,guardProtectedTransferRuntime(runtimeDrain,config.withProtectedEffect,check,async(b,p)=>{
+      if(!finishOriginalReceipt)throw Error('PROTECTED_RUNTIME_ORIGINAL_FINISH_REQUIRED');
+      await finishOriginalReceipt(b,p);
+    }));
     const runtime=await createWindowsProtectedTransferPublisher({...config.publisher,...binding,
       async assertInstalledRuntime(){await check();await config.publisher.assertInstalledRuntime();await check();},
       authority:{async admit(b,l,p,effect,contentBase64){
@@ -203,6 +217,7 @@ export async function runProtectedTransferNativeAgent(config:ProtectedTransferNa
         });
       }},
     });
+    finishOriginalReceipt=runtime.finishOriginalReceipt;
     await check();
     try{
       await runNativeAgent(env,config.nativeMutationProvider,config.coreConsentProvider,runtime.publisher,config.publisher.deviceId,scope.signal,()=>runtimeDrain.seal(),config.shutdownSignal);

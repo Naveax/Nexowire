@@ -8,6 +8,7 @@ import {verifyWindowsPrivateAcl,verifyWindowsStackOuterAncestorAcl,protectedWind
 import {inspectProtectedSecretFile,readProtectedSecretFile} from '../security/protected-secret-files.js';
 import {assertNoPrivilegedNodeStartupFlags,assertWindowsPrivilegedRuntimeTrusted} from '../security/windows-privileged-runtime-trust.js';
 import type {LargeTransferBinding} from '../mcp/durable-large-transfer.js';
+import {OriginalReceiptWriter} from './original-receipt-writer.js';
 import {ProtectedTransferReceiptStore} from './protected-transfer-receipt-store.js';
 
 const run=promisify(execFile),uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -56,6 +57,9 @@ export interface WindowsProtectedTransferConfig {
   authority:Pick<NativeTransferAdmission,'admit'>;
   /** Native bootstrap/installed-signer witness, not an MCP input. */
   assertInstalledRuntime:()=>Promise<void>;
+  /** Enrolled one-operation receiver. Missing writer denies before ACL/I/O.
+   * Optional only for compile compatibility with old callers, not fallback. */
+  originalReceiptWriter?:OriginalReceiptWriter;
 }
 /** Production composition for the intentionally narrow private C: NTFS root.
  * No directory creation, ACL weakening, key generation, helper download or
@@ -63,6 +67,9 @@ export interface WindowsProtectedTransferConfig {
 export async function createWindowsProtectedTransferPublisher(config:Readonly<WindowsProtectedTransferConfig>){
   if(process.platform!=='win32'||!config.deviceId||typeof config.authority?.admit!=='function'||typeof config.assertInstalledRuntime!=='function')deny('WINDOWS_TRANSFER_PROTECTED_BOOTSTRAP_REQUIRED');
   const c=Object.freeze({...config});
+  const writer=c.originalReceiptWriter;
+  if(!(writer instanceof OriginalReceiptWriter))return deny('WINDOWS_TRANSFER_ORIGINAL_WRITER_REQUIRED');
+  writer.assertReady();
   assertNoPrivilegedNodeStartupFlags(process.execArgv);
   assertWindowsPrivilegedRuntimeTrusted({executable:process.execPath,cliEntrypoint:process.argv[1]??'',env:process.env});
   await c.assertInstalledRuntime();
@@ -82,7 +89,7 @@ export async function createWindowsProtectedTransferPublisher(config:Readonly<Wi
     const r=await run(c.flushHelper,[dir],{cwd:'C:\\Windows\\System32',env:protectedWindowsAclEnvironment(),windowsHide:true,timeout:30000,maxBuffer:1024});
     if(r.stderr.trim()||r.stdout.trim()!=='NEXOWIRE_NTFS_VOLUME_FLUSH_OK')deny('WINDOWS_TRANSFER_FLUSH_UNVERIFIED');
   };
-  const receipts=new ProtectedTransferReceiptStore(receiptRoot,pub,flush);
+  const receipts=new ProtectedTransferReceiptStore(receiptRoot,pub,flush,writer);
   const paths=async(b:Readonly<LargeTransferBinding>)=>{
     if(b.targetDeviceId!==c.deviceId||!uuid.test(b.id)||canonicalProtectedPath(b.targetPath)!==b.targetPath||canonicalProtectedPath(b.stagePath)!==b.stagePath||
       path.win32.dirname(b.targetPath)!==targetRoot||path.win32.dirname(b.stagePath)!==targetRoot||b.stagePath!==b.targetPath+'.nexowire-upload-'+b.id+'.part')deny('WINDOWS_TRANSFER_PATH_DENIED');
@@ -92,12 +99,18 @@ export async function createWindowsProtectedTransferPublisher(config:Readonly<Wi
     return {stage:b.stagePath,target:b.targetPath};
   };
   const publisher=new NativeTransferPublisher(c.deviceId,{
-    admit:(b,l,p,effect,contentBase64)=>c.authority.admit(b,l,p,effect,contentBase64),
+    async admit(b,l,p,effect,contentBase64){
+      // A finished/quarantined one-operation receiver cannot admit a new
+      // publication before the original writer is independently replaced.
+      if(p.kind==='publish')writer.assertReady();
+      try{await c.authority.admit(b,l,p,effect,contentBase64);if(p.kind==='publish')writer.assertFinished(b,p);}
+      catch(e){if(p.kind==='publish')writer.quarantine();throw e;}
+    },
     resolveProtectedPaths:paths,flushDirectory:flush,
     async signFinal(data){return sign(null,data,key).toString('base64url');},
     persistFinalReceipt:(b,p,r)=>receipts.persist(b,p,r),
   });
   // Read-only recovery still needs current authenticated external grant before
   // the independent service calls this private lookup. Never expose as MCP.
-  return Object.freeze({publisher,receipts});
+  return Object.freeze({publisher,receipts,finishOriginalReceipt:writer.finish.bind(writer)});
 }

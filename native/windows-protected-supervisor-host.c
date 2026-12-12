@@ -9,6 +9,7 @@
 #include "windows-recovery-precise-clock-load-custody.h"
 #include "windows-protected-supervisor-worker-launch.h"
 #include "windows-protected-supervisor-host-owner.h"
+#include "windows-protected-supervisor-host-composition.c"
 
 /* The installer/AI03 owner must supply both functions in the same native
  * service composition, not through a public transport or user-controlled
@@ -86,8 +87,10 @@ static void WINAPI nx_host_service_main(DWORD argc,LPWSTR *argv){
    * A terminal owner may be released; a deferred owner remains resident.
    */
   for(;;){
+    if(owner->phase==NX_HOST_TERMINAL&&!nx_host_composition_release_ready(owner))
+      nx_host_defer(owner);
     if(owner->phase==NX_HOST_TERMINAL&&
-       nx_host_owner_release_terminal(&owner))break;
+       nx_host_composition_release_ready(owner)&&nx_host_owner_release_terminal(&owner))break;
     if(owner->phase!=NX_HOST_TERMINAL)
       (void)nx_host_provision_reconcile(owner);
     Sleep(250);
