@@ -117,7 +117,7 @@ export class PostgresLifecycleWitness {
     if(!verifier||!evidence||state!=='FROZEN'||!a.transition)deny('WITNESS_HISTORY_NOT_AVAILABLE');
     historical=validateWitnessTransition(a.transition as Transition,this.#c);strictScope(historical.scope);
     if(!same(head,historical.next)||digest!==pendingHash(historical)||(!same(r.local,historical.previous)&&!same(r.local,historical.next)))deny('WITNESS_HISTORY_DIVERGED');
-    const use=(await db.query('SELECT * FROM witness_lifecycle_uses WHERE authority_id=$1 AND lease_id=$2 AND operation_kind='V3' FOR UPDATE',[r.authorityId,historical.leaseId])).rows[0];
+    const use=(await db.query("SELECT * FROM witness_lifecycle_uses WHERE authority_id=$1 AND lease_id=$2 AND operation_kind='V3' FOR UPDATE",[r.authorityId,historical.leaseId])).rows[0];
     if(!use||(historical.kind==='CONSUME'?use.state!=='CONSUMED'||!same(use.original_transition,historical):use.state!=='TERMINAL'||!same(use.terminal_transition,historical)))deny('WITNESS_HISTORY_TOMBSTONE_DENIED');
     await verifier(db,historical,r.local,evidence,peerSpki,signal);signal.throwIfAborted();
     const checked=await readNow();if(!Number.isSafeInteger(checked)||checked<now)deny('WITNESS_CLOCK_REWIND');now=checked;
@@ -134,7 +134,7 @@ export class PostgresLifecycleWitness {
     await this.#c.verifyTransitionLocked(db,t,peerSpki,signal);
     signal.throwIfAborted();const checkedNow=await readNow();if(!Number.isSafeInteger(checkedNow)||checkedNow<now)deny('WITNESS_CLOCK_REWIND');now=checkedNow;
     if(!freeze&&t.kind==='CONSUME'&&s.deadlineMs<=now)deny('WITNESS_LEASE_EXPIRED');
-    const use=(await db.query('SELECT * FROM witness_lifecycle_uses WHERE authority_id=$1 AND lease_id=$2 AND operation_kind='V3' FOR UPDATE',[s.authorityId,t.leaseId])).rows[0];
+    const use=(await db.query("SELECT * FROM witness_lifecycle_uses WHERE authority_id=$1 AND lease_id=$2 AND operation_kind='V3' FOR UPDATE",[s.authorityId,t.leaseId])).rows[0];
     if(action==='PREPARE_PENDING'){
      if(state!=='COMMITTED'||!same(head,t.previous))deny('WITNESS_HEAD_OR_PENDING_DENIED');
      if(t.kind==='CONSUME'){
