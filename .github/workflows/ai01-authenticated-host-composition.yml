@@ -28,6 +28,7 @@ jobs:
         run: |
           if ((git rev-parse HEAD).Trim() -cne '${{ github.sha }}') { throw 'SOURCE_HEAD_MISMATCH' }
           $pins=@{
+            'native/windows-original-receipt-writer-bridge.h'='b978c87834f038f8993ac8034a5579e2f58a2a93'
             'native/windows-protected-supervisor-host-owner.h'='122c0528c543834bbc86a5575b06e40051cdc120'
             'src/security/protected-supervisor-transport.py'='8507df6133094238128641ca94261459ebe3b65c'
             'native/windows-native-installer.c'='57eac00fe479c9d10e1f68bf81c70b60c1dc3b78'
@@ -93,8 +94,8 @@ jobs:
           & (Join-Path $out 'native-host-composition.exe') | Tee-Object -FilePath (Join-Path $out 'native-test.tap')
           if($LASTEXITCODE -ne 0){throw "NATIVE_OWNER_TEST_FAILED $LASTEXITCODE"}
           $log=Get-Content (Join-Path $out 'native-test.tap') -Raw
-          if($log -notmatch 'NX_COMPOSE_TOTAL 19' -or
-             ([regex]::Matches($log,'NX_COMPOSE_PASS ')).Count -ne 19 -or
+          if($log -notmatch 'NX_COMPOSE_TOTAL 20' -or
+             ([regex]::Matches($log,'NX_COMPOSE_PASS ')).Count -ne 20 -or
              $log -match 'NX_COMPOSE_FAIL '){throw 'LIFETIME_TEST_SCOPE_MISMATCH'}
           & (Join-Path $out 'windows-protected-supervisor-host.exe') *> $null
           if($LASTEXITCODE -ne 65){throw "UNSIGNED_HOST_CLI_DID_NOT_DENY $LASTEXITCODE"}
@@ -103,7 +104,7 @@ jobs:
             source=(git rev-parse HEAD).Trim()
             tree=(git rev-parse 'HEAD^{tree}').Trim()
             actualMsvcHostLink='PASS'
-            nativeCompositionCases=19
+            nativeCompositionCases=20
             existingTransportCases=10
             realTlsAndPrivatePipe='FIXTURE_EXECUTED'
             ai03ActualAuthorityAdapter='NOT_PROVISIONED'

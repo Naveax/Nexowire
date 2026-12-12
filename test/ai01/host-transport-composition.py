@@ -1,6 +1,7 @@
 """Actual private OS pipes, TLS1.3 mutual authentication and signed status.
 Disposable provider/worker fixture, not PG or operator authority."""
 import base64
+import contextlib
 import datetime as dt
 import http.client
 import importlib.util
@@ -74,7 +75,7 @@ def certs(root):
     return result
 
 def post(port,ctx,pin,path,raw):
-    with http.client.HTTPSConnection('127.0.0.1',port,context=ctx,timeout=3) as con:
+    with contextlib.closing(http.client.HTTPSConnection('127.0.0.1',port,context=ctx,timeout=3)) as con:
         con.connect()
         assert con.sock.version()=='TLSv1.3' and t.spki(con.sock.getpeercert(binary_form=True))==pin
         con.request('POST',path,body=raw,headers={'Content-Type':'application/json','Connection':'close'})

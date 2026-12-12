@@ -58,8 +58,9 @@ int wmain(int argc,wchar_t **argv){
     c->process&&c->job&&c->process_guard&&c->job_guard&&c->failed&&o->phase==NX_HOST_DEFERRED,
     "failed_peer_admission_retains_original_process_job");
   CHECK(!nx_host_composition_attach_python(c,&p,&j,&read_remote,&write_remote),"failed_composition_not_reused");
-  CHECK(!nx_host_composition_writer_capture(c,pi.hProcess,c->job,ends[0],NULL),"unbound_producer_capture_denied");
-  CHECK(!nx_host_composition_writer_adopt(c,NULL,4,op),"unbound_producer_adopt_denied");
+  CHECK(!nx_host_composition_writer_capture(c,pi.hProcess,c->job,ends[0],0,0,0,NULL),"unbound_producer_capture_denied");
+  CHECK(!nx_host_composition_writer_adopt(c,NULL,0,0,0,NULL,4,op),"unbound_producer_adopt_denied");
+  CHECK(!nx_host_composition_writer_finish(c,NULL,0,0,0,NULL,op,term),"unbound_producer_finish_denied");
   /* Fixture-only real private channel traffic; no production relay is authorized. */
   if(ResumeThread(pi.hThread)!=1||!WriteFile(c->to_python.write_end,"ping",4,&got,NULL)||got!=4)goto done;
   CHECK(WaitForSingleObject(pi.hProcess,3000)==WAIT_OBJECT_0&&GetExitCodeProcess(pi.hProcess,&code)&&code==0,"actual_peer_executes_private_channel");
@@ -72,7 +73,7 @@ int wmain(int argc,wchar_t **argv){
   CHECK(nx_host_composition_retire(c,term)&&c->retired&&!c->process&&!c->job,"fixture_fence_and_exact_drain_retire");
   pi.hProcess=NULL;
   CHECK(nx_host_composition_release_ready(o),"retired_composition_allows_owner_release_gate");
-  printf("NX_COMPOSE_TOTAL %d\n",count);result=count==19?0:2;
+  printf("NX_COMPOSE_TOTAL %d\n",count);result=count==20?0:2;
 done:
   if(pi.hProcess){TerminateProcess(pi.hProcess,1);WaitForSingleObject(pi.hProcess,3000);}
   if(pi.hThread)CloseHandle(pi.hThread);
