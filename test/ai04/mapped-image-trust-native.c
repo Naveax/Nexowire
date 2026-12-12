@@ -141,7 +141,7 @@ static BOOL fixture_full_inventory(HMODULE loaded,const NX_MAPPED_IMAGE_PIN *pin
   printf("NX_LAB_FULL_INVENTORY total=%lu eligible=%lu denied=%lu independently_approved=0\n",count,eligible,denied);
   session=nx_mapped_inventory_open(entries,count);
   if(denied){
-    if(!check(!session,"full_session_ineligible_module_fail_closed"))goto done;
+    if(!check(!session,"full_session_exact_policy_fail_closed"))goto done;
   }else{
     if(!session||!nx_mapped_inventory_checkpoint(session))goto done;
     printf("NX_LAB_FULL_SESSION_MATCH unsigned_fixture_only\n");
@@ -152,7 +152,7 @@ static BOOL fixture_full_inventory(HMODULE loaded,const NX_MAPPED_IMAGE_PIN *pin
     BOOL rejected=!nx_mapped_inventory_checkpoint(session);
     UnmapViewOfFile(view);CloseHandle(image);
     if(!rejected||nx_mapped_inventory_checkpoint(session))goto done;
-    if(!check(TRUE,"full_session_ineligible_module_fail_closed"))goto done;
+    if(!check(TRUE,"full_session_exact_policy_fail_closed"))goto done;
   }
   ok=TRUE;
 done:
