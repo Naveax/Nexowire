@@ -173,22 +173,41 @@ export class PostgresLifecycleWitness {
  * mTLS peer pin is configured out of band. READ_FROZEN requires an enrolled
  * independent operator/native history verifier and a committed frozen tombstone.
  */
-export function createLifecycleWitnessServer(witness:PostgresLifecycleWitness,config:{tls:ServerOptions;peerSpkiSha256:string;signer:KeyObject;signerSpkiSha256:string}){
+export function createLifecycleWitnessServer(witness:PostgresLifecycleWitness,config:{tls:ServerOptions;peerSpkiSha256:string;signer:KeyObject;signerSpkiSha256:string;ackIssuance?:Readonly<{peerSpkiSha256:string;config:RecoveryAckSignerConfig}>}){
  const {signer,peerSpkiSha256,signerSpkiSha256}=config;
  if(signer.type!=='private'||signer.asymmetricKeyType!=='ed25519'||sha(createPublicKey(signer).export({type:'spki',format:'der'}))!==signerSpkiSha256||!hex.test(peerSpkiSha256))deny('WITNESS_SIGNER_DENIED');
+ const issuance=config.ackIssuance;
+ if(issuance&&(!nonzeroHash(issuance.peerSpkiSha256)||issuance.config.witnessSpkiSha256!==signerSpkiSha256||issuance.peerSpkiSha256===issuance.config.signerSpkiSha256))deny('ACK_ENDPOINT_ENROLLMENT_DENIED');
+ const issuer=issuance?witness.bindRecoveryAck(issuance.config):undefined;
  return createServer({...config.tls,requestCert:true,rejectUnauthorized:true,minVersion:'TLSv1.3',maxVersion:'TLSv1.3'},async(req,res)=>{
   const ac=new AbortController(),timer=setTimeout(()=>{ac.abort();req.destroy();},3000);
   res.once('close',()=>ac.abort());
   try{
-   const sock=req.socket as TLSSocket,cert=sock.getPeerCertificate();
-   if(!sock.authorized||!cert.raw||sha(new X509Certificate(cert.raw).publicKey.export({type:'spki',format:'der'}))!==peerSpkiSha256||
+   const sock=req.socket as TLSSocket,cert=sock.getPeerCertificate(),ackRoute=req.url==='/v1/lifecycle/ack-issuance';
+   const peerPin=ackRoute?issuance?.peerSpkiSha256:peerSpkiSha256;
+   if(!peerPin||!sock.authorized||!cert.raw||sha(new X509Certificate(cert.raw).publicKey.export({type:'spki',format:'der'}))!==peerPin||
       req.method!=='POST'||req.headers['content-type']!=='application/json'||req.headers['transfer-encoding']||req.headers['content-encoding'])deny('WITNESS_PEER_DENIED');
    const n=Number(req.headers['content-length']);if(!Number.isSafeInteger(n)||n<1||n>32768)deny('WITNESS_SIZE_DENIED');
    const parts:Buffer[]=[];let size=0;for await(const c of req){const b=Buffer.from(c);size+=b.length;if(size>n)deny('WITNESS_SIZE_DENIED');parts.push(b);}
    if(!req.complete||size!==n)deny('WITNESS_SIZE_DENIED');
    const raw=Buffer.concat(parts),r=JSON.parse(raw.toString('utf8'));
-   if(req.url!==(r.action==='READBACK'?'/v1/lifecycle/readback':'/v1/lifecycle/transition'))deny('WITNESS_ROUTE_DENIED');
-   const payload=Buffer.from(json(await witness.exchange(raw,peerSpkiSha256,ac.signal)));
+   let reply:unknown;
+   if(ackRoute){
+    if(!issuer||!r||!raw.equals(Buffer.from(json(r))))deny('ACK_ENDPOINT_DENIED');
+    exactKeys(r,['domain','action','authorityId','storeId','nonce','payload']);
+    if(r.domain!=='nexowire.lifecycle.consume-ack-issuance.provider.v1'||r.action!=='ISSUE_COMMITTED_ACK'||!nonzeroHash(r.nonce))deny('ACK_ENDPOINT_DENIED');
+    exactKeys(r.payload,['transition','ack']);const a=r.payload.ack as EffectAck;
+    const t=validateWitnessTransition(r.payload.transition,{authorityId:r.authorityId,storeId:r.storeId});
+    if(t.kind!=='CONSUME'||!same(a.scope,t.scope)||a.leaseId!==t.leaseId||!same(a.head,t.next)||a.scope.authorityId!==r.authorityId||a.scope.storeId!==r.storeId)deny('ACK_ENDPOINT_TRANSITION_DENIED');
+    ac.signal.throwIfAborted();
+    const signed=await issuer.signCommitted(a);ac.signal.throwIfAborted();
+    const now=Date.now(),expiresMs=Math.min(now+2000,a.expiresMs);if(expiresMs<=now)deny('ACK_ENDPOINT_EXPIRED');
+    reply={domain:r.domain,action:r.action,authorityId:r.authorityId,storeId:r.storeId,nonce:r.nonce,requestSha256:sha(raw),issuedMs:now,expiresMs,result:{status:'ACK_ISSUED_ONCE',ack:JSON.parse(Buffer.from(signed).toString('utf8')),issuanceSha256:sha(json(a))}};
+   }else{
+    if(req.url!==(r.action==='READBACK'?'/v1/lifecycle/readback':'/v1/lifecycle/transition'))deny('WITNESS_ROUTE_DENIED');
+    reply=await witness.exchange(raw,peerSpkiSha256,ac.signal);
+   }
+   const payload=Buffer.from(json(reply));
    ac.signal.throwIfAborted();const body=Buffer.from(JSON.stringify({payload:payload.toString('base64url'),signature:sign(null,payload,signer).toString('base64url')}));
    if(body.length>32768)deny('WITNESS_REPLY_SIZE_DENIED');
    res.writeHead(200,{'content-type':'application/json','content-length':body.length,connection:'close'});res.end(body);
@@ -322,7 +341,7 @@ type TransferEnvelope=Readonly<{payload:string;signature:string}>;
 type TransferOriginal=Readonly<{
  operation:OrdinaryWriterOperation;target:TargetExpectation;
  installationId:string;installationLineageId:string;owner:CurrentOwner;
- reservationSha256:string;nativeOwnerSha256:string;
+ reservationSha256:string;nativeOwnerSha256:string;nativeOperationSha256:string;
 }>;
 export type TransferPublicationConfig=Readonly<{
  // Resolve against actual original locked primary grant/job/claim + existing
@@ -366,7 +385,7 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
  function originalValue(o:TransferOriginal){
   const x=o.target,b=x.binding,p=x.intent;
   // Store only the lease digest, never the raw token or any private key.
-  return {operation:o.operation,installationId:o.installationId,installationLineageId:o.installationLineageId,owner:o.owner,reservationSha256:o.reservationSha256,nativeOwnerSha256:o.nativeOwnerSha256,
+  return {operation:o.operation,installationId:o.installationId,installationLineageId:o.installationLineageId,owner:o.owner,reservationSha256:o.reservationSha256,nativeOwnerSha256:o.nativeOwnerSha256,nativeOperationSha256:o.nativeOperationSha256,
    targetSha256:sha(json({...x,lease:{epoch:x.lease.epoch,tokenSha256:sha(x.lease.token)}})),jobId:b.id,requestId:p.requestId,claimId:x.claim.claimId,stageIdentitySha256:x.stageIdentitySha256,registrationSha256:x.scope.registrationSha256,deviceId:b.targetDeviceId};
  }
  async function enrolled(db:DispatchStoreConnection,a:Record<string,unknown>,o:TransferOriginal){
@@ -383,7 +402,7 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
   x.scope.authorityId!==c.authorityId||x.scope.storeId!==c.storeId||x.scope.deviceId!==b.targetDeviceId||x.scope.nativeIdentitySha256!==o.nativeOwnerSha256||
   x.scope.participantSignerSpkiSha256!==cfg.targetSigner.spkiSha256||x.targetReceiptSignerSpkiSha256!==cfg.receiptSigner.spkiSha256||
   ![o.installationId,o.installationLineageId,p.requestId,b.id,x.claim.claimId,b.targetDeviceId].every(v=>uuid.test(v))||
-  ![o.reservationSha256,o.nativeOwnerSha256,x.stageIdentitySha256,x.scope.registrationSha256,x.operationNonce,x.operationIntentSha256].every(nonzeroHash))deny('TRANSFER_WITNESS_SCOPE_DENIED');
+  ![o.reservationSha256,o.nativeOwnerSha256,o.nativeOperationSha256,x.stageIdentitySha256,x.scope.registrationSha256,x.operationNonce,x.operationIntentSha256].every(nonzeroHash))deny('TRANSFER_WITNESS_SCOPE_DENIED');
  }
  const provider={
  async reserveReviewed(primary:DispatchStoreConnection,input:LockedTransferOperationReviewInput,raw:TransferOriginal,signal:AbortSignal){
@@ -415,9 +434,9 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
    return Object.freeze({status:'PENDING' as const,reservationSha256:o.reservationSha256,effectAuthorized:false as const});
   });
  },
- async prepareTerminal(raw:TransferOriginal,publication:TransferEnvelope,receiptBytes:Uint8Array,proofBytes:Uint8Array,signal:AbortSignal){
+ async prepareTerminal(raw:TransferOriginal,publication:TransferEnvelope,receiptBytes:Uint8Array,nativeReceiptIdentitySha256:string,proofBytes:Uint8Array,signal:AbortSignal){
   const o=structuredClone(raw),env=structuredClone(publication),bytes=Buffer.from(receiptBytes),proof=Buffer.from(proofBytes);shape(o);
-  if(bytes.length<1||bytes.length>8192||proof.length<32||proof.length>8192)deny('TRANSFER_WITNESS_EVIDENCE_SIZE');
+  if(bytes.length<1||bytes.length>8192||proof.length<32||proof.length>8192||!nonzeroHash(nativeReceiptIdentitySha256))deny('TRANSFER_WITNESS_EVIDENCE_SIZE');
   return tx(signal,async(db,_a,now)=>{
    const row=await record(db,o.target.intent.requestId),v=originalValue(o);
    if(row.state!=='PENDING'||!same(row.original_transition,v))deny('TRANSFER_WITNESS_ORIGINAL_DIVERGED');
@@ -425,14 +444,17 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
    const canonical={jobId:parsed.jobId,requestId:parsed.requestId,epoch:parsed.epoch,targetDeviceId:parsed.targetDeviceId,targetPath:parsed.targetPath,size:parsed.size,sha256:parsed.sha256,proof:parsed.proof};
    if(!bytes.equals(Buffer.from(JSON.stringify(canonical),'utf8')))deny('TRANSFER_WITNESS_RECEIPT_BYTES_DENIED');
    const evidence=verifyTransferPublicationEvidence(env,cfg.targetSigner,cfg.receiptSigner,o.target,canonical,canonical,now);
-   const terminal=Object.freeze({outcome:'APPLIED',reservationSha256:o.reservationSha256,operationSha256:o.operation.intentSha256,receiptBytesSha256:sha(bytes),receiptSemanticSha256:evidence.receiptSha256,publicationEvidenceSha256:evidence.evidenceSha256,nativeOwnerSha256:o.nativeOwnerSha256,stageIdentitySha256:o.target.stageIdentitySha256});
+   const terminal=Object.freeze({outcome:'APPLIED',reservationSha256:o.reservationSha256,operationSha256:o.operation.intentSha256,receiptBytesSha256:sha(bytes),receiptSemanticSha256:evidence.receiptSha256,publicationEvidenceSha256:evidence.evidenceSha256,nativeOwnerSha256:o.nativeOwnerSha256,nativeOperationSha256:o.nativeOperationSha256,nativeReceiptIdentitySha256,stageIdentitySha256:o.target.stageIdentitySha256});
    await cfg.verifyTerminalLocked(db,Object.freeze(structuredClone(v)),terminal,proof,signal);signal.throwIfAborted();
    const fresh=Number((await db.query('SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint AS ms')).rows[0]?.ms);
    if(!Number.isSafeInteger(fresh)||fresh<now)deny('TRANSFER_WITNESS_CLOCK_DENIED');
    verifyTransferPublicationEvidence(env,cfg.targetSigner,cfg.receiptSigner,o.target,canonical,canonical,fresh);
-   const rows=(await db.query("UPDATE witness_lifecycle_uses SET state='CONSUMED',pending_terminal=$3::jsonb WHERE authority_id=$1 AND lease_id=$2 AND operation_kind='TRANSFER_PUBLICATION' AND state='PENDING' RETURNING lease_id",[c.authorityId,o.target.intent.requestId,json(terminal)])).rows;
+   // AI01's signed_terminal_sha binds the actual proof bytes, not the
+   // digest of the semantic terminal object or the receipt signature.
+   const archived=Object.freeze({...terminal,signedTerminalSha256:sha(proof)});
+   const rows=(await db.query("UPDATE witness_lifecycle_uses SET state='CONSUMED',pending_terminal=$3::jsonb WHERE authority_id=$1 AND lease_id=$2 AND operation_kind='TRANSFER_PUBLICATION' AND state='PENDING' RETURNING lease_id",[c.authorityId,o.target.intent.requestId,json(archived)])).rows;
    if(rows.length!==1)deny('TRANSFER_WITNESS_TERMINAL_CAS');
-   return Object.freeze({status:'PENDING_TERMINAL' as const,terminalSha256:sha(json(terminal)),effectAuthorized:false as const});
+   return Object.freeze({status:'PENDING_TERMINAL' as const,terminalSha256:sha(json(archived)),effectAuthorized:false as const});
   });
  },
  async confirmTerminal(requestId:string,terminalSha256:string,proofBytes:Uint8Array,signal:AbortSignal){
@@ -446,10 +468,26 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
    if(rows.length!==1)deny('TRANSFER_WITNESS_CONFIRM_CAS');
    return Object.freeze({status:'SETTLED' as const,terminalSha256,effectAuthorized:false as const});
   });
+ },
+ // Native owner callback correspondence only, invoked over the existing
+ // protected host composition. Never use the returned object as a BOOL
+ // permission: the native owner must independently hold original HANDLEs,
+ // verify current permanent fence and prove drain before releasing.
+ async verifyTerminalForNativeOwner(input:Readonly<{requestId:string;nativeOperationSha256:string;signedTerminalSha256:string;nativeOwnerSha256:string;installationId:string;stageIdentitySha256:string;nativeReceiptIdentitySha256:string;receiptBytesSha256:string}>,proofBytes:Uint8Array,signal:AbortSignal){
+  const x=structuredClone(input),proof=Buffer.from(proofBytes);
+  exactKeys(x,['requestId','nativeOperationSha256','signedTerminalSha256','nativeOwnerSha256','installationId','stageIdentitySha256','nativeReceiptIdentitySha256','receiptBytesSha256']);
+  if(!uuid.test(x.requestId)||!uuid.test(x.installationId)||![x.nativeOperationSha256,x.signedTerminalSha256,x.nativeOwnerSha256,x.stageIdentitySha256,x.nativeReceiptIdentitySha256,x.receiptBytesSha256].every(nonzeroHash)||proof.length<32||proof.length>8192)deny('TRANSFER_NATIVE_TERMINAL_INPUT_DENIED');
+  return tx(signal,async(db)=>{
+   const row=await record(db,x.requestId),original=row.original_transition as Readonly<Record<string,unknown>>,terminal=row.terminal_transition as Readonly<Record<string,unknown>>;
+   if(row.state!=='TERMINAL'||!terminal||!original||original.installationId!==x.installationId||
+     !(['nativeOperationSha256','signedTerminalSha256','nativeOwnerSha256','stageIdentitySha256','nativeReceiptIdentitySha256','receiptBytesSha256'] as const).every(k=>terminal[k]===x[k]))deny('TRANSFER_NATIVE_TERMINAL_DIVERGED');
+   await cfg.confirmTerminalLocked(db,Object.freeze(structuredClone(original)),Object.freeze(structuredClone(terminal)),proof,signal);signal.throwIfAborted();
+   return Object.freeze({status:'NATIVE_TERMINAL_CORRESPONDENCE_MATCHED_ONLY' as const,terminalSha256:sha(json(terminal)),effectAuthorized:false as const,releaseAuthorized:false as const});
+  });
  }
  };
  // Raw reserve is private: production composition cannot omit original primary review.
- return Object.freeze({reserveReviewed:provider.reserveReviewed,prepareTerminal:provider.prepareTerminal,confirmTerminal:provider.confirmTerminal});
+ return Object.freeze({reserveReviewed:provider.reserveReviewed,prepareTerminal:provider.prepareTerminal,confirmTerminal:provider.confirmTerminal,verifyTerminalForNativeOwner:provider.verifyTerminalForNativeOwner});
 }
 
 export type RecoveryAckSignerConfig=Readonly<{

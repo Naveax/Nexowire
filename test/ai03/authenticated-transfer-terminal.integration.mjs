@@ -81,7 +81,7 @@ test('real PG witness, existing CAS and restore divergence',async()=>{
   const c={claimId:uid(),jobId:b.id,requestId:p.requestId,epoch:1,intentSha256:transferNativeClaimDigest(b,l,p)};
   const scope={authorityId:s.authorityId,storeId:s.storeId,tenantId:uid(),deviceId:s.deviceId,registrationSha256:sha(uid()),principalSha256:sha(uid()),nativeIdentitySha256:sha(uid()),participantSignerSpkiSha256:pin(tk.publicKey),head:headT};
   const target={scope,operationNonce:sha(uid()),operationIntentSha256:sha(uid()),binding:b,lease:l,intent:p,claim:c,sourceEvidenceSha256:sha(uid()),sourceVersionSha256:sha(uid()),targetReceiptSignerSpkiSha256:pin(rk.publicKey),namespaceIdentitySha256:sha(uid()),receiptNamespaceIdentitySha256:sha(uid()),stageIdentitySha256:sha(uid()),targetReadbackSha256:sha(uid())};
-  const o={operation:{writer:'TRANSFER_TARGET',operationId:p.requestId,operationNonce:target.operationNonce,intentSha256:target.operationIntentSha256,head:headT},target,installationId:uid(),installationLineageId:s.installationLineageId,owner:{...f.op,deviceEpoch:f.deviceEpoch,sessionEpoch:s.sessionEpoch,delegationGeneration:'1'},reservationSha256:sha(uid()),nativeOwnerSha256:scope.nativeIdentitySha256};
+  const o={operation:{writer:'TRANSFER_TARGET',operationId:p.requestId,operationNonce:target.operationNonce,intentSha256:target.operationIntentSha256,head:headT},target,installationId:uid(),installationLineageId:s.installationLineageId,owner:{...f.op,deviceEpoch:f.deviceEpoch,sessionEpoch:s.sessionEpoch,delegationGeneration:'1'},reservationSha256:sha(uid()),nativeOwnerSha256:scope.nativeIdentitySha256,nativeOperationSha256:sha(uid())};
   const common={authorityId:s.authorityId,storeId:s.storeId,ownerAccountId:s.ownerAccountId,ownerEpoch:'1',directoryHead:s.directoryHead,directoryId:uid(),directoryGeneration:'1',restoreEpoch:uid(),grantOwnerId:b.ownerId,generation:'1'};
   const reg={...common,deviceId:s.deviceId,deviceEpoch:f.deviceEpoch,sessionEpoch:s.sessionEpoch,installationLineageId:o.installationLineageId,installationId:o.installationId,registrationSha256:scope.registrationSha256,resourceId:uid(),bootId:uid(),enrollmentId:uid()};
   const sourceReg={...common,deviceId:b.sourceDeviceId,deviceEpoch:uid(),sessionEpoch:uid(),installationLineageId:uid(),installationId:uid(),registrationSha256:sha(uid()),resourceId:uid(),bootId:uid(),enrollmentId:uid()};
@@ -117,17 +117,24 @@ test('real PG witness, existing CAS and restore divergence',async()=>{
   const receiptSemanticSha256=sha(JSON.stringify(['jobId','requestId','epoch','targetDeviceId','targetPath','size','sha256','proof'].map(k=>rec[k])));
   const now=Date.now(),payload=Buffer.from(JSON.stringify(['nexowire.transfer.target-publication.v1','TRANSFER_TARGET',tf,target.stageIdentitySha256,'STAGE_ABSENT','TARGET_SAME_FILE','TARGET_FLUSHED','ORIGINAL_RECEIPT_FLUSHED',pin(rk.publicKey),receiptSemanticSha256,now,now+2000]));
   const pub={payload:payload.toString('base64url'),signature:sign(null,payload,tk.privateKey).toString('base64url')};
-  const terminal={outcome:'APPLIED',reservationSha256:o.reservationSha256,operationSha256:o.operation.intentSha256,receiptBytesSha256:sha(raw),receiptSemanticSha256,publicationEvidenceSha256:sha(payload),nativeOwnerSha256:o.nativeOwnerSha256,stageIdentitySha256:target.stageIdentitySha256};
+  const nativeReceiptIdentitySha256=sha(uid());
+  const terminal={outcome:'APPLIED',reservationSha256:o.reservationSha256,operationSha256:o.operation.intentSha256,receiptBytesSha256:sha(raw),receiptSemanticSha256,publicationEvidenceSha256:sha(payload),nativeOwnerSha256:o.nativeOwnerSha256,nativeOperationSha256:o.nativeOperationSha256,nativeReceiptIdentitySha256,stageIdentitySha256:target.stageIdentitySha256};
   terminalProof=sign(null,Buffer.from(json(terminal)),evidence.privateKey);
-  confirmProof=sign(null,Buffer.from(json(['CONFIRM',terminal])),evidence.privateKey);
-  await assert.rejects(provider.prepareTerminal(o,pub,Buffer.from(JSON.stringify(rec,null,2)),terminalProof,signal()),/RECEIPT_BYTES/);
-  await assert.rejects(provider.prepareTerminal(o,pub,raw,Buffer.alloc(64),signal()),/LAB_TERMINAL_DENIED/);ok('raw receipt bytes and native terminal signature denial');
-  const result=await provider.prepareTerminal(o,pub,raw,terminalProof,signal());assert.equal(result.status,'PENDING_TERMINAL');assert.equal(result.effectAuthorized,false);assert.equal((await f.uses())[0].state,'CONSUMED');
+  const archived={...terminal,signedTerminalSha256:sha(terminalProof)};
+  confirmProof=sign(null,Buffer.from(json(['CONFIRM',archived])),evidence.privateKey);
+  await assert.rejects(provider.prepareTerminal(o,pub,Buffer.from(JSON.stringify(rec,null,2)),nativeReceiptIdentitySha256,terminalProof,signal()),/RECEIPT_BYTES/);
+  await assert.rejects(provider.prepareTerminal(o,pub,raw,nativeReceiptIdentitySha256,Buffer.alloc(64),signal()),/LAB_TERMINAL_DENIED/);ok('raw receipt bytes and native terminal signature denial');
+  const result=await provider.prepareTerminal(o,pub,raw,nativeReceiptIdentitySha256,terminalProof,signal());assert.equal(result.status,'PENDING_TERMINAL');assert.equal(result.effectAuthorized,false);assert.equal((await f.uses())[0].state,'CONSUMED');
   // Simulate caller loss of prepared response by refusing any second prepare.
-  await assert.rejects(provider.prepareTerminal(o,pub,raw,terminalProof,signal()));
+  await assert.rejects(provider.prepareTerminal(o,pub,raw,nativeReceiptIdentitySha256,terminalProof,signal()));
   await assert.rejects(f.w.current());await assert.rejects(provider.confirmTerminal(p.requestId,result.terminalSha256,Buffer.alloc(64),signal()),/LAB_CONFIRM_DENIED/);ok('terminal pending excludes other writer after discarded reply');
   await provider.confirmTerminal(p.requestId,result.terminalSha256,confirmProof,signal());
   await assert.rejects(provider.confirmTerminal(p.requestId,result.terminalSha256,confirmProof,signal()));assert.equal((await f.uses())[0].state,'TERMINAL');assert.equal((await f.w.current()).state,'COMMITTED');ok('explicit terminal settlement durable, replay denied');
+  const nativeInput={requestId:p.requestId,nativeOperationSha256:o.nativeOperationSha256,signedTerminalSha256:sha(terminalProof),nativeOwnerSha256:o.nativeOwnerSha256,installationId:o.installationId,stageIdentitySha256:target.stageIdentitySha256,nativeReceiptIdentitySha256,receiptBytesSha256:sha(raw)};
+  const nativeStatus=await provider.verifyTerminalForNativeOwner(nativeInput,confirmProof,signal());assert.equal(nativeStatus.releaseAuthorized,false);
+  await assert.rejects(provider.verifyTerminalForNativeOwner({...nativeInput,nativeOperationSha256:o.operation.intentSha256},confirmProof,signal()));
+  await assert.rejects(provider.verifyTerminalForNativeOwner({...nativeInput,signedTerminalSha256:receiptSemanticSha256},confirmProof,signal()));
+  await assert.rejects(provider.verifyTerminalForNativeOwner({...nativeInput,receiptBytesSha256:receiptSemanticSha256},confirmProof,signal()));ok('native operation, raw terminal and receipt identity correspondence only');
   const a=await seed(true),at=a.authorize(transition(a.s));
   await stageConsume(consume,a.boundary(consume),a.s,at.leaseId);
   const signerConfig={primary:ackPool,signer:ack.privateKey,signerSpkiSha256:pin(ack.publicKey),witnessSpkiSha256:pin(wkey.publicKey),originalAuthorizationSpkiSha256:pin(evidence.publicKey),verifyNativeLocked:async(_db,expected)=>{assert.deepEqual(expected.scope,a.s);}};
@@ -138,6 +145,6 @@ test('real PG witness, existing CAS and restore divergence',async()=>{
   assert.equal((await a.uses())[0].ack_issuance_sha256,sha(json(expected)));ok('existing ACK codec and durable issuance with distinct LAB key');
   await assert.rejects(issuer.signCommitted(expected),/ALREADY_ISSUED/);await assert.rejects(issuer.verifyForNativeEffect(Buffer.from('{}'),expected));ok('discarded ACK cannot be reissued; altered envelope denied');
   await a.w.freezeUnknown(at,'ACK_UNKNOWN');await assert.rejects(issuer.verifyForNativeEffect(signed,expected),/WITNESS_DIVERGED/);ok('frozen witness invalidates native ACK verification');
-  assert.equal(passed,8);console.log('NX03_TERMINAL_NEW 8 PASS; LAB_EVIDENCE_ONLY');
+  assert.equal(passed,9);console.log('NX03_TERMINAL_CASES 9 PASS; LAB_EVIDENCE_ONLY');
  }finally{for(const s of servers){s.closeAllConnections();await new Promise(r=>s.close(r));}for(const p of pools)await p.end();}
 });
