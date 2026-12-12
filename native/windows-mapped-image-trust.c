@@ -15,7 +15,7 @@ typedef LONG (NTAPI *NX_ARE_SAME)(PVOID,PVOID);
 static BOOL nx_mapped_nonzero(const BYTE *p){
   BYTE bits=0;for(DWORD i=0;i<32;i++)bits|=p[i];return bits!=0;
 }
-static BOOL nx_mapped_file_live(const NX_MAPPED_IMAGE_PIN *p,ULONGLONG *size){
+static BOOL nx_mapped_file_live(const NX_MAPPED_IMAGE_PIN *p,ULONGLONG *size,DWORD links){
   FILE_ID_INFO id={0};FILE_STANDARD_INFO standard={0};
   FILE_ATTRIBUTE_TAG_INFO tag={0};DWORD flags=0;
   if(!p||!size||!p->original_file||p->original_file==INVALID_HANDLE_VALUE||
@@ -25,7 +25,7 @@ static BOOL nx_mapped_file_live(const NX_MAPPED_IMAGE_PIN *p,ULONGLONG *size){
      id.VolumeSerialNumber!=p->file_id.VolumeSerialNumber||
      memcmp(id.FileId.Identifier,p->file_id.FileId.Identifier,16)||
      !GetFileInformationByHandleEx(p->original_file,FileStandardInfo,&standard,sizeof(standard))||
-     standard.Directory||standard.DeletePending||standard.NumberOfLinks!=1||
+     standard.Directory||standard.DeletePending||standard.NumberOfLinks!=links||
      standard.EndOfFile.QuadPart<=0||standard.EndOfFile.QuadPart>NX_MAPPED_MAX||
      !GetFileInformationByHandleEx(p->original_file,FileAttributeTagInfo,&tag,sizeof(tag))||
      (tag.FileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))return FALSE;
@@ -165,14 +165,14 @@ static BOOL nx_mapped_exec_inventory(const BYTE *base,DWORD size,
   }
   return TRUE;
 }
-NX_MAPPED_RESULT nx_mapped_image_verify(HMODULE module,const NX_MAPPED_IMAGE_PIN *pin){
+static NX_MAPPED_RESULT nx_mapped_image_verify_internal(HMODULE module,const NX_MAPPED_IMAGE_PIN *pin,DWORD links){
   if(!module||!pin)return NX_MAPPED_INPUT_DENIED;
   NX_MAPPED_IMAGE_PIN p=*pin;ULONGLONG size=0,after=0;
   HANDLE mapping=NULL;const BYTE *raw=NULL;BYTE *expected=NULL;HMODULE heldModule=NULL;
   NX_MAPPED_RESULT result=NX_MAPPED_FILE_DENIED;
   MEMORY_BASIC_INFORMATION mbi={0};MODULEINFO info={0};
   IMAGE_DOS_HEADER dos={0};IMAGE_NT_HEADERS64 nt={0};
-  if(!nx_mapped_file_live(&p,&size))goto done;
+  if(!nx_mapped_file_live(&p,&size,links))goto done;
   mapping=CreateFileMappingW(p.original_file,NULL,PAGE_READONLY,0,0,NULL);
   if(!mapping||(raw=(const BYTE*)MapViewOfFile(mapping,FILE_MAP_READ,0,0,0))==NULL||
      !nx_mapped_hash(raw,(DWORD)size,p.sha256))goto done;
@@ -249,7 +249,7 @@ NX_MAPPED_RESULT nx_mapped_image_verify(HMODULE module,const NX_MAPPED_IMAGE_PIN
   result=NX_MAPPED_BACKING_DENIED;
   if(same(module,(PVOID)raw)!=0)goto done;
   result=NX_MAPPED_FILE_DENIED;
-  if(!nx_mapped_file_live(&p,&after)||after!=size||
+  if(!nx_mapped_file_live(&p,&after,links)||after!=size||
      !nx_mapped_hash(raw,(DWORD)size,p.sha256))goto done;
   result=NX_MAPPED_MATCH;
 done:
@@ -259,3 +259,9 @@ done:
   if(mapping)CloseHandle(mapping);
   return result;
 }
+
+/* Product ABI remains single-link, with no caller-supplied exemption. */
+NX_MAPPED_RESULT nx_mapped_image_verify(HMODULE module,const NX_MAPPED_IMAGE_PIN *pin){
+  return nx_mapped_image_verify_internal(module,pin,1);
+}
+#include "windows-os-image-enrollment.inc"
