@@ -1,0 +1,28 @@
+{
+  "schema": "nexowire.ai06.v14-published-execution.v1",
+  "source": "988aae61af69f944d91c2669d152e729cadfb8a4",
+  "tree": "b836008ef20d6aa39f2fb8cb38fad4f2110fc70f",
+  "zip": {
+    "path": "docs/coord/evidence/NX-AI06-V14-execution.zip",
+    "blob": "39df81c818b04e560d89f730d48e1158ed699b1b",
+    "bytes": 10688,
+    "sha256": "070643865e486401d6a57dc996f1fc69d34fcfe158bf9ada9eb7cc1c8f380323",
+    "entries": 8,
+    "manifest": 7
+  },
+  "tests": {
+    "newCreationScenarios": 28,
+    "nodeTestsIncludingSuite": 29,
+    "priorCheckerRegressionReplay": 45,
+    "historicalOwnerFixtureReplay": 12,
+    "fail": 0
+  },
+  "creationObservations": 3,
+  "checkerExit": 1,
+  "semanticAcceptedRows": 0,
+  "acceptedCreationRows": 0,
+  "finalManifestSource": null,
+  "ai08": "PENDING",
+  "trustedEvidenceDigest": null,
+  "productionAuthorized": false
+}
