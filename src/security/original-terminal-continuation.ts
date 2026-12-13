@@ -1,6 +1,7 @@
 import {createHash,createPublicKey,verify} from 'node:crypto';
 import {assertRecoveryRuntimeClock,type RuntimeClock} from './recovery-runtime-clock.js';
 import {parseOriginalReceiptRequest,type ReceiptRequest,type ReceiptIssuerEnrollment} from './original-receipt-ack-issuer.js';
+import type {FreshTerminalObserver} from './fresh-primary-terminal-readback.js';
 
 /** Private AI03 terminal-continuation adapter. Never provision from a request.
  * It does not mint a settlement authorization, sign a terminal or implement
@@ -36,10 +37,9 @@ export type PreparedOriginalTerminal=Readonly<{
   confirmationProof:Uint8Array;
   receiptBytes:Uint8Array;
 }>;
-export interface PrimaryTerminalContinuation<Original extends OriginalTransferTerminalScope>{
+export interface PrimaryTerminalContinuation<Original extends OriginalTransferTerminalScope> extends FreshTerminalObserver<Original>{
   prepareTerminal(original:Original,publication:Readonly<{payload:string;signature:string}>,receiptBytes:Uint8Array,nativeReceiptIdentitySha256:string,terminalProof:Uint8Array,signal:AbortSignal):Promise<unknown>;
   settlePrimary(original:Original,terminalSha256:string,receiptBytes:Uint8Array|null,confirmationProof:Uint8Array,signal:AbortSignal):Promise<unknown>;
-  verifyTerminalForNativeOwner(input:PrimaryNativeTerminalInput,confirmationProof:Uint8Array,signal:AbortSignal):Promise<unknown>;
 }
 export type TerminalContinuationEnrollment<Original extends OriginalTransferTerminalScope>=Readonly<{
   original:Original;sessionBinding:string;bindingSha256:string;intentSha256:string;
@@ -75,7 +75,7 @@ function matchingResult(v:unknown,status:string,terminalSha256:string){
  * response is never transformed into a signature or effect permission. */
 export class OriginalTerminalContinuation<Original extends OriginalTransferTerminalScope>{
   #state:'READY'|'IN_PROGRESS'|'SETTLED'|'VERIFYING'|'CONFIRMED'|'UNKNOWN'='READY';
-  #retained?:Readonly<{proof:Buffer;confirmation:Buffer;receipt:Buffer;terminalSha256:string;input:PrimaryNativeTerminalInput;extent:number;adoptNonce:string}>;
+  #retained?:Readonly<{proof:Buffer;confirmation:Buffer;receipt:Buffer;terminalSha256:string;terminal:Readonly<Record<string,unknown>>;input:PrimaryNativeTerminalInput;extent:number;adoptNonce:string}>;
   readonly #e:TerminalContinuationEnrollment<Original>;
   readonly #key:ReturnType<typeof createPublicKey>;
   readonly #provider:PrimaryTerminalContinuation<Original>;
@@ -90,14 +90,14 @@ export class OriginalTerminalContinuation<Original extends OriginalTransferTermi
        ![e.sessionBinding,e.bindingSha256,e.intentSha256,e.producerSha256,e.nativeReceiptIdentitySha256,
          e.terminalSignerSpkiSha256,o.reservationSha256,o.operation.intentSha256,o.nativeOwnerSha256,o.nativeOperationSha256,o.target.stageIdentitySha256].every(nz)||
        hash(canonical(b))!==e.bindingSha256||hash(canonical(p))!==e.intentSha256||
-       !provider||typeof provider.prepareTerminal!=='function'||typeof provider.settlePrimary!=='function'||typeof provider.verifyTerminalForNativeOwner!=='function'||
+       !provider||typeof provider.prepareTerminal!=='function'||typeof provider.settlePrimary!=='function'||typeof provider.withFreshTerminalForNativeOwner!=='function'||
        !boundary||!['assertLive','prepared','retainUnknown'].every(k=>typeof (boundary as unknown as Record<string,unknown>)[k]==='function'))
       deny('NX10_TERMINAL_ENROLLMENT');
     this.#key=createPublicKey(e.terminalSignerPublicKeyPem);
     if(this.#key.asymmetricKeyType!=='ed25519'||hash(this.#key.export({type:'spki',format:'der'}))!==e.terminalSignerSpkiSha256)
       deny('NX10_TERMINAL_SIGNER');
     this.#e=e;
-    this.#provider=Object.freeze({prepareTerminal:provider.prepareTerminal.bind(provider),settlePrimary:provider.settlePrimary.bind(provider),verifyTerminalForNativeOwner:provider.verifyTerminalForNativeOwner.bind(provider)});
+    this.#provider=Object.freeze({prepareTerminal:provider.prepareTerminal.bind(provider),settlePrimary:provider.settlePrimary.bind(provider),withFreshTerminalForNativeOwner:provider.withFreshTerminalForNativeOwner.bind(provider)});
     this.#boundary=Object.freeze({assertLive:boundary.assertLive.bind(boundary),prepared:boundary.prepared.bind(boundary),retainUnknown:boundary.retainUnknown.bind(boundary)});
     this.#boundary.assertLive();
   }
@@ -145,7 +145,7 @@ export class OriginalTerminalContinuation<Original extends OriginalTransferTermi
       const input=Object.freeze({requestId:o.target.intent.requestId,nativeOperationSha256:o.nativeOperationSha256,
         signedTerminalSha256:expectedProofSha256,nativeOwnerSha256:o.nativeOwnerSha256,installationId:o.installationId,
         stageIdentitySha256:o.target.stageIdentitySha256,nativeReceiptIdentitySha256:e.nativeReceiptIdentitySha256,receiptBytesSha256:q.receiptBytesSha256});
-      this.#retained=Object.freeze({proof:Buffer.from(proof),confirmation:Buffer.from(confirmation),receipt:Buffer.from(receipt),terminalSha256,input,extent:q.receiptBytes,adoptNonce:q.nonce});
+      this.#retained=Object.freeze({proof:Buffer.from(proof),confirmation:Buffer.from(confirmation),receipt:Buffer.from(receipt),terminalSha256,terminal:Object.freeze(structuredClone(t)),input,extent:q.receiptBytes,adoptNonce:q.nonce});
       // No automatic retry or confirmPrimary recovery on ambiguity. The
       // provider must be the corrected independent SQL implementation.
       const pending=await this.#provider.prepareTerminal(structuredClone(o),publication,Buffer.from(receipt),e.nativeReceiptIdentitySha256,Buffer.from(proof),signal);live();
@@ -161,8 +161,9 @@ export class OriginalTerminalContinuation<Original extends OriginalTransferTermi
       this.#state='SETTLED';
     }catch{this.invalidate();return deny('NX10_TERMINAL_UNKNOWN');}
   }
-  /** FINISH only performs fresh readback, never primary settlement twice. */
-  async verifyFinish(raw:Buffer,expectedProofSha256:string,signal:AbortSignal,assertOriginalHeld:()=>void):Promise<Buffer>{
+  /** FINISH performs a single native dispatch inside fresh primary/external
+   * correspondence. No detached proof-return API and no second settlement. */
+  async dispatchFinish<T>(raw:Buffer,expectedProofSha256:string,signal:AbortSignal,assertOriginalHeld:()=>void,dispatch:(proof:Buffer)=>Promise<T>):Promise<T>{
     const saved=this.#retained;
     if(this.#state!=='SETTLED'||!saved){this.invalidate();return deny('NX10_TERMINAL_UNKNOWN');}
     this.#state='VERIFYING';
@@ -175,9 +176,20 @@ export class OriginalTerminalContinuation<Original extends OriginalTransferTermi
          q.receiptBytes!==saved.extent||q.receiptBytesSha256!==saved.input.receiptBytesSha256||hash(saved.receipt)!==q.receiptBytesSha256||
          expectedProofSha256!==saved.input.signedTerminalSha256||hash(saved.proof)!==expectedProofSha256)
         deny('NX10_FINISH_CORRESPONDENCE');
-      const readback=await this.#provider.verifyTerminalForNativeOwner(saved.input,Buffer.from(saved.confirmation),signal);live();
-      if(!matchingResult(readback,'NATIVE_TERMINAL_CORRESPONDENCE_MATCHED_ONLY',saved.terminalSha256))deny('NX10_NATIVE_TERMINAL_DIVERGED');
-      this.#state='CONFIRMED';return Buffer.from(saved.proof);
+      const {signedTerminalSha256:_proofSha,...semantic}=saved.terminal;
+      if(hash(canonical(saved.terminal))!==saved.terminalSha256||
+         !verify(null,canonical(semantic),this.#key,saved.proof)||
+         !verify(null,canonical(['CONFIRM',saved.terminal]),this.#key,saved.confirmation))deny('NX11_RETAINED_SIGNATURE');
+      let calls=0,completed=false;
+      const result=await this.#provider.withFreshTerminalForNativeOwner({
+        original:structuredClone(o),input:Object.freeze({...saved.input}),terminalSha256:saved.terminalSha256,
+        receiptBytes:Buffer.from(saved.receipt),terminalProof:Buffer.from(saved.proof),confirmationProof:Buffer.from(saved.confirmation)
+      },signal,async()=>{
+        live();if(++calls!==1)return deny('NX11_FINISH_REPLAY');
+        const r=await dispatch(Buffer.from(saved.proof));live();completed=true;return r;
+      });live();
+      if(calls!==1||!completed)deny('NX11_FINISH_DISPATCH_NOT_CONFIRMED');
+      this.#state='CONFIRMED';return result;
     }catch{this.invalidate();return deny('NX10_TERMINAL_UNKNOWN');}
   }
 }

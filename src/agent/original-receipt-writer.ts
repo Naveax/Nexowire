@@ -1,3 +1,4 @@
+import {assertRecoveryRuntimeClock,type RuntimeClock} from '../security/recovery-runtime-clock.js';
 import {VerifiedOriginalReceiptHostSession,type OriginalReceiptSessionEnrollment,type OriginalReceiptAuthenticatedExchange} from './original-receipt-host-session.js';
 import {assertTransferReceiptBytesV1} from './transfer-receipt-cap.js';
 import {fstat,read,write,fsync,type BigIntStats} from 'node:fs';
@@ -35,11 +36,13 @@ export class OriginalReceiptWriter {
   #sha?:string;
   readonly #native:NativeOriginalReceiptWriter;
   readonly #host:OriginalReceiptHostSession;
-  constructor(native:NativeOriginalReceiptWriter,host:OriginalReceiptHostSession){
+  readonly #notifyUnknown?:()=>void;
+  constructor(native:NativeOriginalReceiptWriter,host:OriginalReceiptHostSession,notifyUnknown?:()=>void){
     if(process.platform!=='win32'||!native||!(host instanceof VerifiedOriginalReceiptHostSession)||Object.getPrototypeOf(host)!==VerifiedOriginalReceiptHostSession.prototype||typeof native.create!=='function'||typeof native.assertLive!=='function'||typeof native.closeAfterFinish!=='function'||typeof host.capture!=='function'||typeof host.adopt!=='function'||typeof host.finish!=='function')throw Error('TRANSFER_ORIGINAL_WRITER_REQUIRED');
     this.#native=Object.freeze({create:native.create.bind(native),assertLive:native.assertLive.bind(native),closeAfterFinish:native.closeAfterFinish.bind(native)});
     const verified=VerifiedOriginalReceiptHostSession.prototype;
     this.#host=Object.freeze({capture:verified.capture.bind(host),adopt:verified.adopt.bind(host),finish:verified.finish.bind(host)});
+    this.#notifyUnknown=notifyUnknown;
     Object.freeze(this);
   }
   async open(file:string,b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>){
@@ -58,17 +61,21 @@ export class OriginalReceiptWriter {
         sync:async()=>{live();await new Promise<void>((ok,no)=>fsync(fd,e=>e?no(e):ok()));live();},
         read:async(buffer:Buffer,offset:number,length:number,position:number)=>{live();const n=await new Promise<number>((ok,no)=>read(fd,buffer,offset,length,position,(e,v)=>e?no(e):ok(v)));live();return {bytesRead:n};}
       });
-    }catch(e){this.#phase='unknown';throw e;}
+    }catch(e){this.quarantine();throw e;}
   }
-  quarantine(){if(this.#phase!=='finished')this.#phase='unknown';}
+  quarantine(){
+    if(this.#phase==='finished'||this.#phase==='unknown')return;
+    this.#phase='unknown';
+    try{this.#notifyUnknown?.();}catch{/* retain original; never close or retry */}
+  }
   async adopt(r:Readonly<LargeTransferFinalReceipt>,extent:number,sha256:string){
     if(this.#phase!=='captured'||!this.#binding||!this.#intent||!this.#identity||!Object.isFrozen(r)||!/^[a-f0-9]{64}$/.test(sha256))throw Error('TRANSFER_ORIGINAL_WRITER_ADOPTION_DENIED');
     try{
       assertTransferReceiptBytesV1(Buffer.from(JSON.stringify(r),'utf8'),extent,sha256);
-    }catch(e){this.#phase='unknown';throw e;}
+    }catch(e){this.quarantine();throw e;}
     this.#phase='pending';
     try{this.#native.assertLive();await this.#host.adopt(this.#binding,this.#intent,this.#identity,r,extent,sha256);if(this.#phase!=='pending')throw Error('TRANSFER_ORIGINAL_WRITER_NOT_LIVE');this.#native.assertLive();this.#sha=sha256;this.#phase='adopted';}
-    catch(e){this.#phase='unknown';throw e;}
+    catch(e){this.quarantine();throw e;}
   }
   /** Exact original scalar operation, never merely the current request ID. */
   #matches(b:Readonly<LargeTransferBinding>,p:Readonly<LargeTransferIntent>){
@@ -95,13 +102,19 @@ export class OriginalReceiptWriter {
     if(!this.#matches(b,p)||this.#phase!=='adopted'||!this.#binding||!this.#intent||!this.#identity||!this.#sha)throw Error('TRANSFER_ORIGINAL_WRITER_FINISH_DENIED');
     this.#phase='pending';
     try{this.#native.assertLive();await this.#host.finish(this.#binding,this.#intent,this.#identity,this.#sha);if(this.#phase!=='pending')throw Error('TRANSFER_ORIGINAL_WRITER_NOT_LIVE');this.#native.assertLive();this.#native.closeAfterFinish();this.#phase='finished';}
-    catch(e){this.#phase='unknown';throw e;}
+    catch(e){this.quarantine();throw e;}
   }
 }
 
 /** Protected bootstrap only: exact AI01 verifier, not arbitrary void callbacks.
  * Enrollment and the native addon must come from the independently verified
  * installed runtime/owner. No automatic loading or transport provisioning. */
-export function createVerifiedOriginalReceiptWriter(native:NativeOriginalReceiptWriter,enrollment:OriginalReceiptSessionEnrollment,transport:OriginalReceiptAuthenticatedExchange):OriginalReceiptWriter{
-  return new OriginalReceiptWriter(native,new VerifiedOriginalReceiptHostSession(enrollment,transport));
+const protectedWriters=new WeakSet<OriginalReceiptWriter>();
+export function createVerifiedOriginalReceiptWriter(native:NativeOriginalReceiptWriter,enrollment:OriginalReceiptSessionEnrollment,transport:OriginalReceiptAuthenticatedExchange,clock:RuntimeClock):OriginalReceiptWriter{
+  const verifiedClock=assertRecoveryRuntimeClock(clock);
+  const writer=new OriginalReceiptWriter(native,new VerifiedOriginalReceiptHostSession(enrollment,transport,verifiedClock),transport.invalidate.bind(transport));
+  protectedWriters.add(writer);return writer;
+}
+export function assertProtectedOriginalReceiptWriter(writer:OriginalReceiptWriter):void{
+  if(!protectedWriters.has(writer))throw Error('TRANSFER_ORIGINAL_WRITER_CLOCK_ENROLLMENT_REQUIRED');
 }

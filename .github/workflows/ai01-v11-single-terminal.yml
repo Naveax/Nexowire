@@ -1,0 +1,205 @@
+name: AI01 V11 single terminal dispatcher and disposable Windows PG chain
+on:
+  push:
+    branches: ['agent/nx-01-v11-single-terminal-20261213']
+    paths:
+      - 'src/security/original-terminal-continuation.ts'
+      - 'src/security/exact-original-receipt-ack-issuer.ts'
+      - 'src/security/fresh-primary-terminal-readback.ts'
+      - 'test/ai01/v11-**'
+      - 'test/ai01/native-v11-lab-host.c'
+      - '.github/workflows/ai01-v11-single-terminal.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai01-v11-terminal-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows-pg:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: c9b8e06eb4413425719f7bd0ead140429a34aba9
+          path: ai03-pg
+          persist-credentials: false
+      - name: Exact pins, owner SQL and common header unchanged
+        shell: pwsh
+        run: |
+          if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'HEAD_DRIFT'}
+          if((git -C ai03-pg rev-parse HEAD).Trim() -cne 'c9b8e06eb4413425719f7bd0ead140429a34aba9' -or (git -C ai03-pg rev-parse 'HEAD^{tree}').Trim() -cne '25437da6d386c436a8e4f5ba8a90f617e02f88e5'){throw 'AI03_DONOR_DRIFT'}
+          $pins=@{
+            'native/windows-protected-supervisor-host-owner.h'='6f4ce3765cd8022f2f5931ec3b0a5a8d449d80b3'
+            'native/windows-protected-supervisor-receipt-wire.c'='b0dca2224883610b1da0f705a625f38ff4b695c3'
+            'src/agent/original-receipt-writer.ts'='d9e22d5e9f23f7dc8f5e0e3a244534de3eeb4be3'
+            'src/agent/protected-original-receipt-factory.ts'='a13b913c67d6041949d7f92214a225d460f4462a'
+            'native/original-receipt-writer/writer.c'='f3fdb5e9538091bb02fbb1241e8d1504ad2c02d2'
+            'native/recovery-precise-clock/clock.c'='2d0bdef56fa3a798616de016eb6c81f426a86378'
+          }
+          foreach($p in $pins.Keys){
+            if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p] -or (git hash-object "--path=$p" $p).Trim() -cne $pins[$p]){throw "PIN_DRIFT $p"}
+          }
+          $pins=@{
+            'sql/transfer-primary-settlement-v11.sql'='ee85af0c58973d4c17a4b053d585b49e63cf1ae1'
+            'sql/transfer-primary-settlement-v10.sql'='1c55da2f1e65b2484ffde07dd630200a98e62285'
+            'sql/agent-witness-primary-authorization-v10.sql'='e8f71043e75a14a2648dd94fb2001f08709261e8'
+            'src/security/postgres-lifecycle-witness.ts'='6f0bad5c8c7a50265dc1855c1e72a593a4970c22'
+          }
+          foreach($p in $pins.Keys){
+            if((git -C ai03-pg rev-parse "HEAD:$p").Trim() -cne $pins[$p] -or (git -C ai03-pg hash-object "--path=$p" $p).Trim() -cne $pins[$p]){throw "AI03_PIN_DRIFT $p"}
+          }
+          $paths=@('src/agent/original-receipt-host-session.ts','src/agent/original-receipt-writer.ts','src/agent/protected-original-receipt-factory.ts','src/agent/transfer-receipt-cap.ts','src/security/original-receipt-ack-issuer.ts','src/security/original-terminal-continuation.ts','src/security/exact-original-receipt-ack-issuer.ts','src/security/fresh-primary-terminal-readback.ts','test/ai01/v11-pg-fixture.mjs','test/ai01/v11-pg-readback.mjs','test/ai01/v11-windows-pg.mjs','test/ai01/v11-windows-pg.py')
+          foreach($p in $paths){
+            $to=Join-Path 'ai03-pg' $p
+            New-Item -ItemType Directory -Path (Split-Path $to) -Force|Out-Null
+            Copy-Item -LiteralPath $p -Destination $to -Force
+            if((Get-FileHash -LiteralPath $p).Hash -cne (Get-FileHash -LiteralPath $to).Hash){throw "OVERLAY_DRIFT $p"}
+          }
+      - name: Link unchanged product host/installer and separate V11 native LAB host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-v11-terminal'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(-not $vs){throw 'MSVC_TOOLCHAIN_MISSING'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $hostExe=Join-Path $out 'windows-protected-supervisor-host.exe'
+          $testExe=Join-Path $out 'native-v11-lab-host.exe'
+          $installerExe=Join-Path $out 'windows-native-installer.exe'
+          $batch=Join-Path $out 'build.cmd'
+          $flags='/nologo /W4 /WX /wd4505 /MT /O2 /utf-8 /GS /guard:cf'
+          $link='/link /GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA'
+          $commands=@(
+            '@echo off',
+            ('call "'+$vc+'" >nul'),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fo:"'+(Join-Path $out 'host.obj')+'" /Fe:"'+$hostExe+'" "native\windows-protected-supervisor-host.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib '+$link),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fo:"'+(Join-Path $out 'test.obj')+'" /Fe:"'+$testExe+'" "test\ai01\native-v11-lab-host.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib '+$link),
+            'if errorlevel 1 exit /b 1',
+            ('cl.exe '+$flags+' /Fo:"'+(Join-Path $out 'installer.obj')+'" /Fe:"'+$installerExe+'" "native\windows-native-installer.c" bcrypt.lib advapi32.lib wintrust.lib crypt32.lib shell32.lib '+$link),
+            'exit /b %errorlevel%'
+          )
+          [IO.File]::WriteAllLines($batch,[string[]]$commands,[Text.Encoding]::ASCII)
+          & cmd.exe /d /c $batch
+          if($LASTEXITCODE -ne 0){throw "MSVC_NATIVE_LINK_FAILED $LASTEXITCODE"}
+          if(-not(Test-Path $hostExe) -or -not(Test-Path $testExe) -or -not(Test-Path $installerExe)){throw 'NATIVE_EXECUTABLE_MISSING'}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Exact locked dependencies, scoped TypeScript, native addon and clock
+        shell: pwsh
+        run: |
+          Push-Location ai03-pg
+          try{
+            npm ci --ignore-scripts --no-audit --no-fund
+            if($LASTEXITCODE -ne 0){throw 'NPM_FAILED'}
+            & node node_modules/typescript/bin/tsc --noEmit --target ES2022 --module NodeNext --moduleResolution NodeNext --strict --noUncheckedIndexedAccess --skipLibCheck src/security/original-terminal-continuation.ts src/security/exact-original-receipt-ack-issuer.ts src/security/fresh-primary-terminal-readback.ts
+            if($LASTEXITCODE -ne 0){throw 'TYPECHECK_FAILED'}
+          }finally{Pop-Location}
+          $gyp=Join-Path (Split-Path (Get-Command node.exe).Source) 'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js'
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-v11-terminal'
+          foreach($name in @('original-receipt-writer','recovery-precise-clock')){
+            $dir=(Resolve-Path "native/$name").Path
+            & node $gyp rebuild --directory $dir
+            if($LASTEXITCODE -ne 0){throw "ADDON_BUILD_FAILED $name"}
+            $module=if($name -eq 'original-receipt-writer'){'original_receipt_writer.node'}else{'nx_recovery_clock.node'}
+            Copy-Item (Join-Path $dir "build/Release/$module") $out
+          }
+          python -m pip install --disable-pip-version-check cryptography==46.0.4
+          if($LASTEXITCODE -ne 0){throw 'PYTHON_DEPENDENCY_FAILED'}
+      - name: Actual Windows producer addon plus exact AI03 primary and external PG, restore and lost ACK
+        shell: pwsh
+        run: |
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-v11-terminal'
+          & ./test/ai01/run-v11-windows-pg.ps1 -Ai03Root (Resolve-Path ai03-pg).Path -ArtifactDir $out
+          & (Join-Path $out 'windows-protected-supervisor-host.exe') *> $null
+          if($LASTEXITCODE -ne 65){throw 'UNSIGNED_PRODUCT_HOST_DID_NOT_DENY'}
+          $files=@('windows-protected-supervisor-host.exe','windows-native-installer.exe','native-v11-lab-host.exe','original_receipt_writer.node','nx_recovery_clock.node','windows-pg.tap','positive.json','restore.json','lost.json')
+          $receipt=[ordered]@{
+            source=(git rev-parse HEAD).Trim()
+            tree=(git rev-parse 'HEAD^{tree}').Trim()
+            ai03Source=(git -C ai03-pg rev-parse HEAD).Trim()
+            ai03Tree=(git -C ai03-pg rev-parse 'HEAD^{tree}').Trim()
+            scope='DISPOSABLE_WINDOWS_ADDON_NATIVE_LAB_AND_AI03_V11_PRIMARY_EXTERNAL_PG'
+            uniqueCases=16
+            actualPrimaryPgSettlement='PASS'
+            restoreAfterConfirmationBeforeFinish='PASS_LOGICAL_SNAPSHOT_RESTORED_TO_DISPOSABLE_DB'
+            actualNativeLabDispatch='PASS'
+            nativeWireDispatcherPositive='NOT_RUN'
+            installedSystem='NOT_RUN'
+            productionAuthorized=$false
+            files=@($files | ForEach-Object {
+              $p=Join-Path $out $_
+              [ordered]@{name=$_;sha256=(Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant();bytes=(Get-Item $p).Length}
+            })
+          }
+          $receipt|ConvertTo-Json -Depth 5|Set-Content -Encoding utf8 (Join-Path $out 'receipt.json')
+          $receipt|ConvertTo-Json -Depth 5
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai01-v11-windows-pg-evidence
+          path: ${{ runner.temp }}/nx01-v11-terminal
+          if-no-files-found: error
+          retention-days: 7
+  linux-pg:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: c9b8e06eb4413425719f7bd0ead140429a34aba9
+          path: ai03-pg
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Actual exact AI03 V11 migrations and readback restore regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C ai03-pg rev-parse HEAD)" = c9b8e06eb4413425719f7bd0ead140429a34aba9
+          test "$(git -C ai03-pg rev-parse 'HEAD^{tree}')" = 25437da6d386c436a8e4f5ba8a90f617e02f88e5
+          out="$RUNNER_TEMP/nx11-pg-evidence"
+          mkdir -p "$out"
+          git rev-parse HEAD 'HEAD^{tree}' > "$out/exact.txt"
+          git -C ai03-pg rev-parse HEAD 'HEAD^{tree}' >> "$out/exact.txt"
+          for p in 'src/agent/original-receipt-host-session.ts' 'src/agent/original-receipt-writer.ts' 'src/agent/protected-original-receipt-factory.ts' 'src/agent/transfer-receipt-cap.ts' 'src/security/original-receipt-ack-issuer.ts' 'src/security/original-terminal-continuation.ts' 'src/security/exact-original-receipt-ack-issuer.ts' 'src/security/fresh-primary-terminal-readback.ts' 'test/ai01/v11-pg-fixture.mjs' 'test/ai01/v11-pg-readback.mjs' 'test/ai01/v11-windows-pg.mjs' 'test/ai01/v11-windows-pg.py'; do
+            mkdir -p "ai03-pg/$(dirname "$p")"
+            cp "$p" "ai03-pg/$p"
+            cmp "$p" "ai03-pg/$p"
+          done
+          cd ai03-pg
+          npm ci --ignore-scripts --no-audit --no-fund
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          initdb --version
+          # Preserve the exact historical runner; generate a disposable
+          # runner with ONLY its final test invocation replaced.
+          sed 's@node --import tsx --test test/ai03/primary-authorization-v11.integration.mjs@node --import tsx test/ai01/v11-pg-readback.mjs@' test/ai03/run-primary-authorization-v11.sh > "$RUNNER_TEMP/nx11-run-pg.sh"
+          bash "$RUNNER_TEMP/nx11-run-pg.sh" 2>&1 | tee "$out/pg.tap"
+          test "$(grep -c '^NX11_PG_PASS ' "$out/pg.tap")" = 10
+          test "$(grep '^NX11_PG_PASS ' "$out/pg.tap" | sort -u | wc -l)" = 10
+          grep -Fx 'NX11_PG_TOTAL 10' "$out/pg.tap"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai01-v11-linux-pg-evidence
+          path: ${{ runner.temp }}/nx11-pg-evidence
+          if-no-files-found: error
+          retention-days: 7
