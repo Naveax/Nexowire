@@ -1,0 +1,96 @@
+name: AI02 V13 Windows runner reliability acceptance
+on:
+  push:
+    branches: [agent/nx-02-v13-windows-runner-20261213]
+    paths:
+      - '.github/workflows/ai02-v13-windows-runner-reliability.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ai02-v13-windows-runner-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows-runner-reliability:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: c9b8e06eb4413425719f7bd0ead140429a34aba9
+          path: ai03-pg
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Exact source, fixture and unchanged owner pins
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows'){throw 'HOST_SCOPE_DENIED'}
+          if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or (git rev-parse HEAD^).Trim() -cne '6df57f1141cd41d158a9fb3a28e3a3f8169ae152'){throw 'SOURCE_DRIFT'}
+          if((git -C ai03-pg rev-parse HEAD).Trim() -cne 'c9b8e06eb4413425719f7bd0ead140429a34aba9' -or (git -C ai03-pg rev-parse 'HEAD^{tree}').Trim() -cne '25437da6d386c436a8e4f5ba8a90f617e02f88e5'){throw 'SQL_FIXTURE_DRIFT'}
+          $pins=@{'test/ai01/windows-pg-command.py'='ed04e733c54a5023eb8b012dbe8bb9fe38c6c8d2';'test/ai01/windows-pg-command-test.py'='828f57d18ba41368d2317472a581613720ddde86';'native/windows-protected-supervisor-host-owner.h'='6f4ce3765cd8022f2f5931ec3b0a5a8d449d80b3'}
+          foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p] -or (git hash-object "--path=$p" $p).Trim() -cne $pins[$p]){throw 'OWNER_PIN_DRIFT'}}
+          foreach($p in @('test/ai01/run-v11-windows-pg.ps1','test/ai01/verify-windows-runner-receipt.py','.github/workflows/ai02-v13-windows-runner-reliability.yml')){if((git hash-object "--path=$p" $p).Trim() -cne (git rev-parse "HEAD:$p").Trim()){throw 'RUNNER_WORKTREE_DRIFT'}}
+          git -C ai03-pg diff --quiet HEAD --
+          if($LASTEXITCODE -ne 0){throw 'SQL_WORKTREE_DRIFT'}
+          $out=Join-Path $env:RUNNER_TEMP 'nx02-v13-runner-evidence'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $tokens=$null;$errors=$null
+          $null=[System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path test/ai01/run-v11-windows-pg.ps1).Path,[ref]$tokens,[ref]$errors)
+          if($errors.Count){throw 'RUNNER_PARSE_FAILED'}
+      - name: Portable process lifecycle tests (Windows)
+        id: units
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'nx02-v13-runner-evidence'
+          $code=@'
+          import importlib.util,json,pathlib,sys,unittest
+          spec=importlib.util.spec_from_file_location("runner_tests",pathlib.Path("test/ai01/windows-pg-command-test.py"))
+          mod=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          suite=unittest.defaultTestLoader.loadTestsFromModule(mod)
+          result=unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.testsRun!=4 or result.skipped or result.expectedFailures or result.unexpectedSuccesses:
+              raise SystemExit("PORTABLE_UNIT_FAILED")
+          pathlib.Path(sys.argv[1]).write_text(json.dumps({"status":"PASS","tests":result.testsRun,"failures":len(result.failures)+len(result.errors)}),encoding="utf-8")
+          '@
+          python -B -c $code (Join-Path $out 'portable-unit.json')
+          if($LASTEXITCODE -ne 0){throw 'PORTABLE_UNIT_FAILED'}
+      - name: Real disposable Windows PG runner, migration and cleanup only
+        id: runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'nx02-v13-runner-evidence'
+          try {
+            & ./test/ai01/run-v11-windows-pg.ps1 -Ai03Root (Resolve-Path ai03-pg).Path -ArtifactDir $out -RunnerReliabilityOnly
+          } catch { throw 'NX13_RUNNER_UNCONFIRMED_SEE_SANITIZED_PHASES' }
+      - name: Validate sanitized phases, source and tree (including failure evidence)
+        if: always()
+        shell: pwsh
+        env:
+          RUNNER_STEP_OUTCOME: ${{ steps.runner.outcome }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'nx02-v13-runner-evidence'
+          if(!(Test-Path $out)){New-Item -ItemType Directory -Path $out | Out-Null}
+          python test/ai01/verify-windows-runner-receipt.py $out (Resolve-Path ai03-pg).Path $env:RUNNER_STEP_OUTCOME
+          if($LASTEXITCODE -ne 0){throw 'NX13_PHASE_RECEIPT_UNCONFIRMED'}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai02-v13-windows-runner-receipt
+          path: |
+            ${{ runner.temp }}/nx02-v13-runner-evidence/portable-unit.json
+            ${{ runner.temp }}/nx02-v13-runner-evidence/runner-phases.jsonl
+            ${{ runner.temp }}/nx02-v13-runner-evidence/runner-phases.sha256
+            ${{ runner.temp }}/nx02-v13-runner-evidence/receipt.json
+          if-no-files-found: error
+          retention-days: 7

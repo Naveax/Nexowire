@@ -1,6 +1,6 @@
 # Windows hosted CI only. Exact AI03 V11 SQL, disposable loopback PG.
 # V12: wait for process exit, never inherited-pipe EOF. Keep private raw logs.
-param([Parameter(Mandatory=$true)][string]$Ai03Root,[Parameter(Mandatory=$true)][string]$ArtifactDir)
+param([Parameter(Mandatory=$true)][string]$Ai03Root,[Parameter(Mandatory=$true)][string]$ArtifactDir,[switch]$RunnerReliabilityOnly)
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows'){throw 'NX11_DISPOSABLE_HOST_REQUIRED'}
 $root=Join-Path $env:RUNNER_TEMP ('nx11-pg-'+[guid]::NewGuid().ToString('N'))
@@ -64,6 +64,10 @@ function Ready-Cluster($c){
   $actual=[IO.Path]::GetFullPath((Get-Content -LiteralPath $r.Stdout -Raw).Trim())
   $expected=[IO.Path]::GetFullPath($c.dir)
   if(![string]::Equals($actual,$expected,[StringComparison]::OrdinalIgnoreCase)){throw "NX12_PG_IDENTITY_DENIED $($c.name)"}
+  $v=Run-Native -Phase ($c.name+'.version') -Exe 'psql.exe' -Arguments @('-X','-w','-h','127.0.0.1','-p',"$($c.port)",'-U','nx_fixture_admin','-d','postgres','-Atq','-v','ON_ERROR_STOP=1','-c','SHOW server_version_num') -TimeoutSec 10
+  $serverVersion=(Get-Content -LiteralPath $v.Stdout -Raw).Trim()
+  if($serverVersion -cnotmatch '^[0-9]{5,6}$' -or [int]$serverVersion -ne $script:pgVersionNum){throw "NX13_PG_SERVER_VERSION_DIVERGED $($c.name)"}
+  Write-Phase ($c.name+'.version') 'CHECK' 'SERVER_VERSION_MATCH'
   Write-Phase ($c.name+'.readiness') 'CHECK' 'READY_EXACT_DATA_DIR'
 }
 function Stop-Cluster($c){
@@ -98,7 +102,13 @@ try{
   $primary=Free-Port
   do {$external=Free-Port}while($external -eq $primary)
   $clusters=@(@{name='primary';port=$primary;dir=(Join-Path $root 'primary')},@{name='external';port=$external;dir=(Join-Path $root 'external')})
-  $null=Run-Native -Phase 'pg.version' -Exe 'initdb.exe' -Arguments @('--version') -TimeoutSec 8
+  $versionResult=Run-Native -Phase 'pg.version' -Exe 'initdb.exe' -Arguments @('--version') -TimeoutSec 8
+  $versionText=(Get-Content -LiteralPath $versionResult.Stdout -Raw).Trim()
+  if($versionText -cnotmatch '^initdb \(PostgreSQL\) ([1-9][0-9]?)\.([0-9]{1,3})(?:[ ]+[^\r\n]*)?$'){throw 'NX13_PG_VERSION_UNCONFIRMED'}
+  $pgMajor=[int]$Matches[1];$pgMinor=[int]$Matches[2]
+  if($pgMajor -lt 10){throw 'NX13_PG_VERSION_UNSUPPORTED'}
+  $script:pgVersionNum=$pgMajor*10000+$pgMinor
+  Write-Phase 'pg.version' 'CHECK' ("POSTGRESQL_"+$pgMajor+"."+$pgMinor)
   foreach($c in $clusters){
     $null=Run-Native -Phase ($c.name+'.initdb') -Exe 'initdb.exe' -Arguments @('-D',$c.dir,'-U','nx_fixture_admin','--auth=trust','--locale=C','--encoding=UTF8') -TimeoutSec 45
     $attempted+=@($c)
@@ -128,6 +138,10 @@ try{
     Sql $primary 'CREATE ROLE nx_fixture_guest LOGIN; CREATE SCHEMA nx_transfer_crypto; CREATE EXTENSION pgcrypto WITH SCHEMA nx_transfer_crypto;'
     Migration $primary 'transfer-primary-settlement-v10'
     Migration $primary 'transfer-primary-settlement-v11'
+    if($RunnerReliabilityOnly){
+      Write-Phase 'runner.reliability' 'CHECK' 'MIGRATIONS_COMPLETED_NATIVE_E2E_NOT_RUN'
+      return
+    }
     $clock=Join-Path $ArtifactDir 'nx_recovery_clock.node'
     $pin=(Get-FileHash $clock -Algorithm SHA256).Hash.ToLowerInvariant()
     $r=Run-Native -Phase 'windows.e2e' -Exe 'python.exe' -Arguments @('-u','test/ai01/v11-windows-pg.py',(Join-Path $ArtifactDir 'original_receipt_writer.node'),(Join-Path $ArtifactDir 'native-v11-lab-host.exe'),'test/ai01/v11-windows-pg.mjs',$ArtifactDir,$clock,$pin,$root,"$primary","$external") -TimeoutSec 240 -KillTree -CaptureFailure
