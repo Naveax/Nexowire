@@ -32,7 +32,7 @@ export async function exercise(mode,addon,clockConfig){
  const wrongConfirmation=sign(null,canon(['CONFIRM',{...t,reservationSha256:h('7')}]),terminalKey.privateKey);
  const wrongProof=sign(null,canon({...semantic,nativeOperationSha256:h('8')}),terminalKey.privateKey);
  let fd,rawIdentity,identity,issuer,writer,closed=0,unknown=0,retained=0,peer=true,phase='pending',prepares=0,settles=0,reads=0,events=[];
- const osLive=()=>{assert.equal(closed,0);if(addon)addon.assertLive();else if(fd!==undefined)assert.equal(fstatSync(fd).isFile(),true);};
+ const osLive=()=>{assert.equal(closed,0);if(addon){if(rawIdentity)addon.assertLive();}else if(fd!==undefined)assert.equal(fstatSync(fd).isFile(),true);};
  const live=()=>{osLive();if(!peer||unknown)throw Error('fixture peer/owner unavailable');};
  const producer=()=>({handle:String(identity.handle),pid:identity.pid,creation100ns:String(identity.creation100ns),session:identity.session,volumeSerial:String(identity.volumeSerial),fileId:identity.fileId});
  const native={

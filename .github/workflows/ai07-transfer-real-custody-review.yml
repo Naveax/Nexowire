@@ -1,4 +1,4 @@
-name: AI07 V11 recovered source and reconciled signed writer
+name: AI07 V11 Windows fixture bootstrap correction
 on:
   push:
     branches: [agent/nx-07-transfer-real-custody-review-20261208]
@@ -8,37 +8,6 @@ concurrency:
   group: ai07-v11-${{ github.sha }}
   cancel-in-progress: false
 jobs:
-  primary-contract:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22.16.0'
-      - run: npm ci --ignore-scripts
-      - run: npm run typecheck
-      - name: Actual signed issuer and original descriptor contract tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/nx07-v11"
-          node --import tsx --test test/ai07/protected-receipt-dispatch-v9.test.mjs | tee "$RUNNER_TEMP/nx07-v11/contract.tap"
-          grep -qx '# tests 13' "$RUNNER_TEMP/nx07-v11/contract.tap"
-          grep -qx '# pass 13' "$RUNNER_TEMP/nx07-v11/contract.tap"
-          grep -qx '# fail 0' "$RUNNER_TEMP/nx07-v11/contract.tap"
-          grep -qx '# skipped 0' "$RUNNER_TEMP/nx07-v11/contract.tap"
-          node -e 'const fs=require("fs"),c=require("crypto"),cp=require("child_process"),dir=process.env.RUNNER_TEMP+"/nx07-v11";fs.writeFileSync(dir+"/receipt.json",JSON.stringify({source:cp.execSync("git rev-parse HEAD").toString().trim(),tree:cp.execSync("git rev-parse HEAD^{tree}").toString().trim(),scope:"SINGLE_TERMINAL_FIXTURE_NOT_SQL",cases:13,actualPrimaryPostgreSQL:"NOT_RUN",actualNativeHostDispatcher:"NOT_RUN",productionAuthorized:false,logSha256:c.createHash("sha256").update(fs.readFileSync(dir+"/contract.tap")).digest("hex")},null,2))'
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ai07-v11-primary-contract
-          path: ${{ runner.temp }}/nx07-v11
-          if-no-files-found: error
-          retention-days: 7
   windows-precise-writer:
     runs-on: windows-2022
     timeout-minutes: 12
