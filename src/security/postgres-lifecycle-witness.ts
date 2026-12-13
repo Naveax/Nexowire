@@ -697,6 +697,49 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
  // protected host composition. Never use the returned object as a BOOL
  // permission: the native owner must independently hold original HANDLEs,
  // verify current permanent fence and prove drain before releasing.
+ // Final FINISH boundary: primary -> external lock order, both transactions
+ // held continuously across exactly one enrolled native callback. No settlement.
+ async withFreshTerminalForNativeOwner<T>(material:Readonly<{original:TransferOriginal;input:Readonly<{requestId:string;nativeOperationSha256:string;signedTerminalSha256:string;nativeOwnerSha256:string;installationId:string;stageIdentitySha256:string;nativeReceiptIdentitySha256:string;receiptBytesSha256:string}>;terminalSha256:string;receiptBytes:Uint8Array;terminalProof:Uint8Array;confirmationProof:Uint8Array}>,signal:AbortSignal,action:()=>Promise<T>):Promise<T>{
+  const o=structuredClone(material.original),x=structuredClone(material.input),bytes=Buffer.from(material.receiptBytes),proof=Buffer.from(material.terminalProof),confirmation=Buffer.from(material.confirmationProof),terminalSha=material.terminalSha256;
+  shape(o);const b=o.target.binding,p=o.target.intent,l=o.target.lease,v=originalValue(o),primary=cfg.primarySettlement;
+  exactKeys(x,['requestId','nativeOperationSha256','signedTerminalSha256','nativeOwnerSha256','installationId','stageIdentitySha256','nativeReceiptIdentitySha256','receiptBytesSha256']);
+  if(!primary||primary===c.pool||typeof action!=='function'||p.kind!=='publish'||x.requestId!==p.requestId||x.installationId!==o.installationId||x.nativeOperationSha256!==o.nativeOperationSha256||x.nativeOwnerSha256!==o.nativeOwnerSha256||x.stageIdentitySha256!==o.target.stageIdentitySha256||
+   ![terminalSha,x.signedTerminalSha256,x.nativeReceiptIdentitySha256,x.receiptBytesSha256].every(nonzeroHash)||proof.length!==64||confirmation.length!==64||proof.equals(confirmation)||sha(proof)!==x.signedTerminalSha256||sha(bytes)!==x.receiptBytesSha256)deny('TRANSFER_FRESH_INPUT_DENIED');
+  const receipt=decodeTransferReceiptCompositionV1(bytes),commit={jobId:b.id,requestId:p.requestId,epoch:p.epoch,sha256:b.sha256,commitId:p.requestId};
+  if(receipt.jobId!==b.id||receipt.requestId!==p.requestId||receipt.epoch!==p.epoch||receipt.targetDeviceId!==b.targetDeviceId||receipt.targetPath!==b.targetPath||receipt.size!==b.size||receipt.sha256!==b.sha256)deny('TRANSFER_FRESH_RECEIPT_DENIED');
+  signal.throwIfAborted();const db=await primary.connect();let active=false,committing=false,destroy=false;
+  try{
+   await db.query('BEGIN');active=true;
+   await db.query("SET LOCAL synchronous_commit='on'");await db.query("SET LOCAL statement_timeout='1500ms'");await db.query("SET LOCAL lock_timeout='1000ms'");await db.query("SET LOCAL idle_in_transaction_session_timeout='1800ms'");
+   const checkPrimary=async()=>{
+    signal.throwIfAborted();
+    const a=(await db.query('SELECT * FROM transfer_authority.lock_v8_anchor($1)',[c.authorityId])).rows;
+    if(a.length!==1||a[0]?.lifecycle_store_id!==c.storeId||String(a[0]?.lifecycle_sequence)!==o.operation.head.sequence||a[0]?.lifecycle_head!==o.operation.head.hash)deny('TRANSFER_FRESH_PRIMARY_ANCHOR_DIVERGED');
+    const rows=(await db.query('SELECT * FROM transfer_authority.lock_v8_original($1,$2,$3)',[c.authorityId,b.id,p.requestId])).rows;
+    const j=rows[0]?.job as Record<string,unknown>,claim=rows[0]?.claim as Record<string,unknown>;
+    if(rows.length!==1||!j||!claim||j.id!==b.id||j.authority_id!==c.authorityId||!same(j.binding,b)||j.state!=='COMPLETE'||j.pending_id!==null||j.stage_created!==true||String(j.epoch)!==String(l.epoch)||j.lease_hash!==sha(l.token)||Number(j.confirmed_offset)!==p.offset||!same(j.final_receipt,receipt)||!same(j.final_commit,commit)||claim.request_id!==p.requestId||claim.job_id!==b.id||claim.claim_id!==o.target.claim.claimId||claim.state!=='APPLIED'||String(claim.epoch)!==String(l.epoch)||claim.lease_hash!==sha(l.token)||claim.intent_hash!==o.target.claim.intentSha256||!same(claim.intent,p))deny('TRANSFER_FRESH_PRIMARY_TERMINAL_DIVERGED');
+   };
+   await checkPrimary();
+   const result=await tx(signal,async(wdb,a)=>{
+    const checkExternal=async()=>{
+     if(!same(o.operation.head,{sequence:String(a.sequence),hash:a.head}))deny('TRANSFER_FRESH_EXTERNAL_ANCHOR_DIVERGED');
+     await enrolled(wdb,a,o);
+     const row=await record(wdb,p.requestId),terminal=row.terminal_transition as Record<string,unknown>;
+     if(row.state!=='TERMINAL'||row.primary_settlement_required!==true||row.primary_stage_started!==true||!nonzeroHash(row.primary_authorization_sha256)||row.pending_terminal!==null||!same(row.original_transition,v)||!terminal||terminal.outcome!=='APPLIED'||sha(json(terminal))!==terminalSha||!(['nativeOperationSha256','signedTerminalSha256','nativeOwnerSha256','stageIdentitySha256','nativeReceiptIdentitySha256','receiptBytesSha256'] as const).every(k=>terminal[k]===x[k]))deny('TRANSFER_FRESH_EXTERNAL_TERMINAL_DIVERGED');
+     const {signedTerminalSha256:_digest,...semantic}=terminal;
+     await cfg.verifyTerminalLocked(wdb,Object.freeze(structuredClone(v)),Object.freeze(semantic),Buffer.from(proof),signal);
+     await cfg.confirmTerminalLocked(wdb,Object.freeze(structuredClone(v)),Object.freeze(structuredClone(terminal)),Buffer.from(confirmation),signal);
+     signal.throwIfAborted();
+    };
+    await checkExternal();await checkPrimary();
+    const output=await action();signal.throwIfAborted();
+    await checkPrimary();await checkExternal();
+    return output;
+   });
+   signal.throwIfAborted();committing=true;await db.query('COMMIT');active=false;committing=false;signal.throwIfAborted();return result;
+  }catch(e){if(committing)destroy=true;else if(active)try{await db.query('ROLLBACK')}catch{destroy=true;}throw e;}finally{db.release(destroy);}
+ },
+ // Historical external-only diagnostic, never the FINISH dispatch boundary.
  async verifyTerminalForNativeOwner(input:Readonly<{requestId:string;nativeOperationSha256:string;signedTerminalSha256:string;nativeOwnerSha256:string;installationId:string;stageIdentitySha256:string;nativeReceiptIdentitySha256:string;receiptBytesSha256:string}>,proofBytes:Uint8Array,signal:AbortSignal){
   const x=structuredClone(input),proof=Buffer.from(proofBytes);
   exactKeys(x,['requestId','nativeOperationSha256','signedTerminalSha256','nativeOwnerSha256','installationId','stageIdentitySha256','nativeReceiptIdentitySha256','receiptBytesSha256']);
@@ -711,7 +754,7 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
  }
  };
  // Raw reserve is private: production composition cannot omit original primary review.
- return Object.freeze({reconcilePrimaryHistory:provider.reconcilePrimaryHistory,reserveDiscoveryReviewed:provider.reserveDiscoveryReviewed,settleDiscoveryReviewed:provider.settleDiscoveryReviewed,reserveReviewed:provider.reserveReviewed,prepareTerminal:provider.prepareTerminal,prepareWriteOrNoEffect:provider.prepareWriteOrNoEffect,settlePrimary:(o:TransferOriginal,t:string,r:Uint8Array|null,p:Uint8Array,s:AbortSignal)=>provider.settlePrimary(o,t,r,p,s,false),confirmPrimary:(o:TransferOriginal,t:string,r:Uint8Array|null,p:Uint8Array,s:AbortSignal)=>provider.settlePrimary(o,t,r,p,s,true),confirmTerminal:provider.confirmTerminal,verifyTerminalForNativeOwner:provider.verifyTerminalForNativeOwner});
+ return Object.freeze({reconcilePrimaryHistory:provider.reconcilePrimaryHistory,reserveDiscoveryReviewed:provider.reserveDiscoveryReviewed,settleDiscoveryReviewed:provider.settleDiscoveryReviewed,reserveReviewed:provider.reserveReviewed,prepareTerminal:provider.prepareTerminal,prepareWriteOrNoEffect:provider.prepareWriteOrNoEffect,settlePrimary:(o:TransferOriginal,t:string,r:Uint8Array|null,p:Uint8Array,s:AbortSignal)=>provider.settlePrimary(o,t,r,p,s,false),confirmPrimary:(o:TransferOriginal,t:string,r:Uint8Array|null,p:Uint8Array,s:AbortSignal)=>provider.settlePrimary(o,t,r,p,s,true),confirmTerminal:provider.confirmTerminal,verifyTerminalForNativeOwner:provider.verifyTerminalForNativeOwner,withFreshTerminalForNativeOwner:provider.withFreshTerminalForNativeOwner});
 }
 
 export type RecoveryAckSignerConfig=Readonly<{
