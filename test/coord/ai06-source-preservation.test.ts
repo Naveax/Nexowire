@@ -41,7 +41,7 @@ test('243-row AI-05 CORE/Connection v2 matrix matches exact committed candidate 
   if (evidencePath !== undefined || evidencePin !== undefined) {
     assert.ok(evidencePath && evidencePin && /^[a-f0-9]{64}$/.test(evidencePin), 'external evidence and trusted SHA-256 required together');
     const head = execFileSync('git', ['--no-replace-objects','rev-parse','HEAD'], {encoding:'utf8'}).trim();
-    const receipt = JSON.parse(execFileSync(process.execPath, ['scripts/ai06-provenance-v13.mjs','.',head,evidencePath,evidencePin], {encoding:'utf8',maxBuffer:16*1024*1024}));
+    const receipt = JSON.parse(execFileSync(process.execPath, ['scripts/ai06-provenance-v14.mjs','.',head,evidencePath,evidencePin], {encoding:'utf8',maxBuffer:16*1024*1024}));
     assert.equal(receipt.source, head);
     assert.equal(receipt.tree, execFileSync('git',['--no-replace-objects','rev-parse','HEAD^{tree}'],{encoding:'utf8'}).trim());
     assert.equal(receipt.rows, 533);
