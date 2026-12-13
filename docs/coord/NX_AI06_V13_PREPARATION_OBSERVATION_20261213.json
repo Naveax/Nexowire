@@ -1,0 +1,219 @@
+{
+  "schema": "nexowire.ai06.preparation-observation.v1",
+  "preparationTree": "6b23bddbca14ba9f8bd3e7b6a443d1f5d263f893",
+  "preparationSource": null,
+  "receiptBlob": "bd211b8272acd700fa049a505f9188f6808e2b55",
+  "historicalSource": "5d03f105b5a67960f3a7d3468cf03a1fe061c7c2",
+  "originalVerified": 523,
+  "originalSentinels": 8,
+  "rows": 533,
+  "matchedRows": 519,
+  "gateRows": 2,
+  "mismatches": 12,
+  "records": [
+    {
+      "path": "native/windows-job-owner.c",
+      "originalSource": "6241b05a798b8dc684ab8a9caf762896fbf1f3f0",
+      "originalBlob": "d70ba0c25eb67dba4d237d1401da1d7f79bd5d78",
+      "historicalSource": "5d03f105b5a67960f3a7d3468cf03a1fe061c7c2",
+      "historicalBlob": "40253fe28df06001a4db8c841e794d40f95aab33",
+      "currentBlob": "ce22026dbf327bf69871a8ef74f8b2b2dbdd300a",
+      "lastChangeCommit": "eec6107873f44857213f53d2a2cc9cc9a4e566fb",
+      "intermediateBlob": null,
+      "rows": [
+        {
+          "matrix": "docs/coord/AI05_ROUND2_SOURCE_PRESERVATION.csv",
+          "line": 36,
+          "classification": "EVOLVED"
+        },
+        {
+          "matrix": "docs/coord/AI05_CORE_CONNECTION_V2_PRESERVATION.csv",
+          "line": 36,
+          "classification": "EVOLVED"
+        }
+      ],
+      "owner": "AI01",
+      "semanticObservation": "Adds duplicate query-only original HANDLE custody and object identity, liveness, session and Job limits checks before resume; final STOP observation remains non-atomic. Actual Windows owner/resume/termination and race evidence needed.",
+      "semanticReview": "PENDING_EXACT_EXECUTION",
+      "testEvidence": [],
+      "unresolvedGates": [
+        "gate://externally-atomic-revoke-dispatch-native-effect",
+        "gate://signed-sqlite-only-runtime-rollback-guard",
+        "physical-egress",
+        "production"
+      ]
+    },
+    {
+      "path": "package-lock.json",
+      "originalSource": "6241b05a798b8dc684ab8a9caf762896fbf1f3f0",
+      "originalBlob": "c8b1ec49ad79f478609a5aae5d4fd455861c4e5e",
+      "historicalSource": "5d03f105b5a67960f3a7d3468cf03a1fe061c7c2",
+      "historicalBlob": "b4b0e6feacc5a340133363f68ff63b44ee649dc5",
+      "currentBlob": "5693196a6f10e94980ed41ba577d59a5ac999bf3",
+      "lastChangeCommit": "0e2c19f25b618d9da158614dc1b645dfec07cd23",
+      "intermediateBlob": null,
+      "rows": [
+        {
+          "matrix": "docs/coord/AI05_ROUND2_SOURCE_PRESERVATION.csv",
+          "line": 37,
+          "classification": "EVOLVED"
+        },
+        {
+          "matrix": "docs/coord/AI05_CORE_CONNECTION_V2_PRESERVATION.csv",
+          "line": 37,
+          "classification": "EVOLVED"
+        }
+      ],
+      "owner": "AI04",
+      "semanticObservation": "Nine package entries changed versions and integrity: @hono/node-server, body-parser, cross-spawn, fast-uri, hono, ip-address, qs, ws, zod. Registry/SRI and exact final archive acceptance remain separate.",
+      "semanticReview": "PENDING_EXACT_EXECUTION",
+      "testEvidence": [],
+      "unresolvedGates": [
+        "gate://externally-atomic-revoke-dispatch-native-effect",
+        "gate://signed-sqlite-only-runtime-rollback-guard",
+        "physical-egress",
+        "production"
+      ]
+    },
+    {
+      "path": "package.json",
+      "originalSource": "6241b05a798b8dc684ab8a9caf762896fbf1f3f0",
+      "originalBlob": "5329b763dc82a2b80e344284819e44b99039e481",
+      "historicalSource": "5d03f105b5a67960f3a7d3468cf03a1fe061c7c2",
+      "historicalBlob": "c63eb0fcdf4898a6953f29b97217872159054ede",
+      "currentBlob": "7824107bfbcab5070220c45845a49a549ae1d007",
+      "lastChangeCommit": null,
+      "intermediateBlob": "8f3e34452c41094ac921b9b2ca0fca3d7a8d10ce",
+      "rows": [
+        {
+          "matrix": "docs/coord/AI05_ROUND2_SOURCE_PRESERVATION.csv",
+          "line": 38,
+          "classification": "EVOLVED"
+        },
+        {
+          "matrix": "docs/coord/AI05_CORE_CONNECTION_V2_PRESERVATION.csv",
+          "line": 38,
+          "classification": "EVOLVED"
+        }
+      ],
+      "owner": "AI02",
+      "semanticObservation": "V10 adds MSVC-only build and private review/evidence exclusions. V12 adds four negative files globs for original receipt ACK, exact ACK, terminal continuation and dispatch boundary; no other top-level field changes from V10. Actual pack exclusion and production inventory required.",
+      "semanticReview": "PENDING_EXACT_EXECUTION",
+      "testEvidence": [],
+      "unresolvedGates": [
+        "gate://externally-atomic-revoke-dispatch-native-effect",
+        "gate://signed-sqlite-only-runtime-rollback-guard",
+        "physical-egress",
+        "production"
+      ]
+    },
+    {
+      "path": "scripts/build-windows-job-owner.ps1",
+      "originalSource": "6241b05a798b8dc684ab8a9caf762896fbf1f3f0",
+      "originalBlob": "ac0ebfcc1760f6ee84fb1cc5f67b816c2a9c7aa4",
+      "historicalSource": "5d03f105b5a67960f3a7d3468cf03a1fe061c7c2",
+      "historicalBlob": "ac0ebfcc1760f6ee84fb1cc5f67b816c2a9c7aa4",
+      "currentBlob": "6f4e36a7941c384e8e7c57868fc398ef4e14bf6e",
+      "lastChangeCommit": "0fa4002955deb66d50f444b829854c1d1a4bb7f0",
+      "intermediateBlob": null,
+      "rows": [
+        {
+          "matrix": "docs/coord/AI05_ROUND2_SOURCE_PRESERVATION.csv",
+          "line": 43,
+          "classification": "EXACT_SOURCE_BLOB"
+        },
+        {
+          "matrix": "docs/coord/AI05_CORE_CONNECTION_V2_PRESERVATION.csv",
+          "line": 43,
+          "classification": "EXACT_SOURCE_BLOB"
+        }
+      ],
+      "owner": "AI02",
+      "semanticObservation": "Adds opt-in MSVC-only selection, rejects CL/LINK environment overrides in that mode, /GS /guard:cf /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA, private evidence stage cleanup. Old EXACT classification is historical only; actual compiler/PE/GFID validation remains required.",
+      "semanticReview": "PENDING_EXACT_EXECUTION",
+      "testEvidence": [],
+      "unresolvedGates": [
+        "gate://externally-atomic-revoke-dispatch-native-effect",
+        "gate://signed-sqlite-only-runtime-rollback-guard",
+        "physical-egress",
+        "production"
+      ]
+    },
+    {
+      "path": "scripts/build-windows-user-bundle.ts",
+      "originalSource": "6241b05a798b8dc684ab8a9caf762896fbf1f3f0",
+      "originalBlob": "f7211e0d502ef1ea21955355c2793568293cd184",
+      "historicalSource": "5d03f105b5a67960f3a7d3468cf03a1fe061c7c2",
+      "historicalBlob": "8defd0ce4766d430a206348e8c7771ca135ca395",
+      "currentBlob": "85b34acf3bcb233d888d6c3e9be4b6d474d741c0",
+      "lastChangeCommit": "f3ad7a680bacbea6cc74e4e98c84c46d9820a395",
+      "intermediateBlob": null,
+      "rows": [
+        {
+          "matrix": "docs/coord/AI05_ROUND2_SOURCE_PRESERVATION.csv",
+          "line": 44,
+          "classification": "EVOLVED"
+        },
+        {
+          "matrix": "docs/coord/AI05_CORE_CONNECTION_V2_PRESERVATION.csv",
+          "line": 44,
+          "classification": "EVOLVED"
+        }
+      ],
+      "owner": "AI05",
+      "semanticObservation": "Adds snapshot SHA/PE policy, exclusive private staging, repeated publisher/digest verification, actual private ZIP readback before exclusive public copy. Requires signed fixture, archive isolation and staging-race regression.",
+      "semanticReview": "PENDING_EXACT_EXECUTION",
+      "testEvidence": [],
+      "unresolvedGates": [
+        "gate://externally-atomic-revoke-dispatch-native-effect",
+        "gate://signed-sqlite-only-runtime-rollback-guard",
+        "physical-egress",
+        "production"
+      ]
+    },
+    {
+      "path": "src/agent/postgres-broker-dispatch-authority.ts",
+      "originalSource": "6241b05a798b8dc684ab8a9caf762896fbf1f3f0",
+      "originalBlob": "ff74fe72ceb312849642c8dba2d6f4afc68621c8",
+      "historicalSource": "5d03f105b5a67960f3a7d3468cf03a1fe061c7c2",
+      "historicalBlob": "2784508bdbe9404496003b4707727da963a3c2b1",
+      "currentBlob": "d43662681491fc9ebe28934dbd97fb2506485ccf",
+      "lastChangeCommit": "080e086a54abee132e10643071b54ea88de449e5",
+      "intermediateBlob": null,
+      "rows": [
+        {
+          "matrix": "docs/coord/AI05_ROUND2_SOURCE_PRESERVATION.csv",
+          "line": 65,
+          "classification": "EVOLVED"
+        },
+        {
+          "matrix": "docs/coord/AI05_CORE_CONNECTION_V2_PRESERVATION.csv",
+          "line": 65,
+          "classification": "EVOLVED"
+        }
+      ],
+      "owner": "AI03",
+      "semanticObservation": "Adds original-transaction operation correspondence, phase/identity/grant/claim/credential checks, fresh before/after context and terminal-only completion. Result denies native custody/runtime/effect/settlement authorization. Actual V13 provider and final E2E remain pending.",
+      "semanticReview": "PENDING_EXACT_EXECUTION",
+      "testEvidence": [],
+      "unresolvedGates": [
+        "gate://externally-atomic-revoke-dispatch-native-effect",
+        "gate://signed-sqlite-only-runtime-rollback-guard",
+        "physical-egress",
+        "production"
+      ]
+    }
+  ],
+  "productionAuthorized": false,
+  "coreEnabled": false,
+  "physicalEGRESS": "NOT_RUN",
+  "historicalFailure": 49013454874,
+  "acceptance": "BLOCKED",
+  "testExecution": {
+    "pureValidatorCases": 30,
+    "passed": 30,
+    "actualGitCLI": "NOT_RUN",
+    "hostedCI": "NOT_RUN",
+    "scope": "synthetic adapter only"
+  }
+}
