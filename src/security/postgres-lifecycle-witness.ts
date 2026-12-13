@@ -377,24 +377,34 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
  const cfg=Object.freeze({...config,targetSigner:Object.freeze({...config.targetSigner}),receiptSigner:Object.freeze({...config.receiptSigner}),...(config.discovery?{discovery:Object.freeze({...config.discovery,sourceSigner:Object.freeze({...config.discovery.sourceSigner})})}:{})});
  if(!['verifyOriginalLocked','verifyTerminalLocked','confirmTerminalLocked'].every(k=>typeof cfg[k as keyof TransferPublicationConfig]==='function')||
  !nonzeroHash(cfg.targetSigner.spkiSha256)||!nonzeroHash(cfg.receiptSigner.spkiSha256)||cfg.targetSigner.spkiSha256===cfg.receiptSigner.spkiSha256)deny('TRANSFER_WITNESS_ENROLLMENT_DENIED');
+ // A checked-out node-postgres client emits idle socket errors itself.
+ // Observe them before running any callback; custom adapters without events
+ // must surface disconnection through query rejection. Never resume a lost tx.
+ function watchConnection(db:DispatchStoreConnection){
+  const emitter=db as DispatchStoreConnection&{on?:(event:'error',listener:(e:unknown)=>void)=>unknown;removeListener?:(event:'error',listener:(e:unknown)=>void)=>unknown};
+  let failed=false;const lost=()=>{failed=true;};
+  const observable=typeof emitter.on==='function'&&typeof emitter.removeListener==='function';
+  if(observable)emitter.on!('error',lost);
+  return {failed:()=>failed,check:()=>{if(failed)deny('TRANSFER_CONNECTION_LOST');},detach:()=>{if(observable)emitter.removeListener!('error',lost);}};
+ }
  async function tx<T>(signal:AbortSignal,work:(db:DispatchStoreConnection,a:Record<string,unknown>,now:number)=>Promise<T>):Promise<T>{
   signal.throwIfAborted();const p=await c.verifyProvenance(signal);
   if(p?.verified!==true||p.authorityId!==c.authorityId||!Number.isSafeInteger(p.validUntil)||p.validUntil<=Date.now())deny('TRANSFER_WITNESS_PROVENANCE_DENIED');
-  const db=await c.pool.connect();let active=false,committing=false,destroy=false;
+  const db=await c.pool.connect(),watch=watchConnection(db);let active=false,committing=false,destroy=false;
   try{
-   signal.throwIfAborted();await db.query('BEGIN');active=true;
+   signal.throwIfAborted();watch.check();active=true;await db.query('BEGIN');
    await db.query("SET LOCAL synchronous_commit='on'");await db.query("SET LOCAL statement_timeout='2500ms'");await db.query("SET LOCAL lock_timeout='1500ms'");await db.query("SET LOCAL idle_in_transaction_session_timeout='3000ms'");await db.query('SET LOCAL search_path=pg_catalog,public');
    const a=(await db.query('SELECT * FROM witness_lifecycle WHERE authority_id=$1 AND store_id=$2 FOR UPDATE',[c.authorityId,c.storeId])).rows[0];
    if(!a||a.state!=='COMMITTED')deny('TRANSFER_WITNESS_OCCUPIED');
    const clock=async()=>Number((await db.query('SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint AS ms')).rows[0]?.ms);
    const now=await clock();if(!Number.isSafeInteger(now)||now<Number(a.max_seen_ms))deny('TRANSFER_WITNESS_CLOCK_DENIED');
-   const result=await work(db,a,now);signal.throwIfAborted();
+   const result=await work(db,a,now);watch.check();signal.throwIfAborted();
    const after=await clock();if(!Number.isSafeInteger(after)||after<now||after>=p.validUntil)deny('TRANSFER_WITNESS_CLOCK_DENIED');
    await db.query('UPDATE witness_lifecycle SET max_seen_ms=$3 WHERE authority_id=$1 AND store_id=$2',[c.authorityId,c.storeId,after]);
-   committing=true;await db.query('COMMIT');active=false;committing=false;signal.throwIfAborted();
+   committing=true;await db.query('COMMIT');active=false;committing=false;watch.check();signal.throwIfAborted();
    if(Date.now()>=p.validUntil||Date.now()<after)deny('TRANSFER_WITNESS_COMMITTED_UNKNOWN');
    return result;
-  }catch(e){if(committing)destroy=true;else if(active)try{await db.query('ROLLBACK')}catch{destroy=true;}throw e;}finally{db.release(destroy);}
+  }catch(e){if(committing||watch.failed())destroy=true;else if(active)try{await db.query('ROLLBACK')}catch{destroy=true;}throw e;}finally{watch.detach();db.release(destroy||watch.failed());}
  }
  // No persisted cursor can survive a primary restore. Every checkpoint is
  // recomputed from the first tombstone under BOTH authority locks.
@@ -707,12 +717,12 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
    ![terminalSha,x.signedTerminalSha256,x.nativeReceiptIdentitySha256,x.receiptBytesSha256].every(nonzeroHash)||proof.length!==64||confirmation.length!==64||proof.equals(confirmation)||sha(proof)!==x.signedTerminalSha256||sha(bytes)!==x.receiptBytesSha256)deny('TRANSFER_FRESH_INPUT_DENIED');
   const receipt=decodeTransferReceiptCompositionV1(bytes),commit={jobId:b.id,requestId:p.requestId,epoch:p.epoch,sha256:b.sha256,commitId:p.requestId};
   if(receipt.jobId!==b.id||receipt.requestId!==p.requestId||receipt.epoch!==p.epoch||receipt.targetDeviceId!==b.targetDeviceId||receipt.targetPath!==b.targetPath||receipt.size!==b.size||receipt.sha256!==b.sha256)deny('TRANSFER_FRESH_RECEIPT_DENIED');
-  signal.throwIfAborted();const db=await primary.connect();let active=false,committing=false,destroy=false;
+  signal.throwIfAborted();const db=await primary.connect(),watch=watchConnection(db);let active=false,committing=false,destroy=false;
   try{
-   await db.query('BEGIN');active=true;
+   signal.throwIfAborted();watch.check();active=true;await db.query('BEGIN');
    await db.query("SET LOCAL synchronous_commit='on'");await db.query("SET LOCAL statement_timeout='1500ms'");await db.query("SET LOCAL lock_timeout='1000ms'");await db.query("SET LOCAL idle_in_transaction_session_timeout='1800ms'");
    const checkPrimary=async()=>{
-    signal.throwIfAborted();
+    signal.throwIfAborted();watch.check();
     const a=(await db.query('SELECT * FROM transfer_authority.lock_v8_anchor($1)',[c.authorityId])).rows;
     if(a.length!==1||a[0]?.lifecycle_store_id!==c.storeId||String(a[0]?.lifecycle_sequence)!==o.operation.head.sequence||a[0]?.lifecycle_head!==o.operation.head.hash)deny('TRANSFER_FRESH_PRIMARY_ANCHOR_DIVERGED');
     const rows=(await db.query('SELECT * FROM transfer_authority.lock_v8_original($1,$2,$3)',[c.authorityId,b.id,p.requestId])).rows;
@@ -732,12 +742,19 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
      signal.throwIfAborted();
     };
     await checkExternal();await checkPrimary();
-    const output=await action();signal.throwIfAborted();
+    // The callback is trusted native composition, not arbitrary user code.
+    // Do not race it against a timer: returning while it still executes can
+    // release custody prematurely. A late result is UNKNOWN, not success.
+    signal.throwIfAborted();watch.check();
+    const started=performance.now();
+    const output=await action();
+    signal.throwIfAborted();watch.check();
+    if(performance.now()-started>=1200)deny('TRANSFER_FRESH_CALLBACK_TIMEOUT');
     await checkPrimary();await checkExternal();
     return output;
    });
-   signal.throwIfAborted();committing=true;await db.query('COMMIT');active=false;committing=false;signal.throwIfAborted();return result;
-  }catch(e){if(committing)destroy=true;else if(active)try{await db.query('ROLLBACK')}catch{destroy=true;}throw e;}finally{db.release(destroy);}
+   signal.throwIfAborted();watch.check();committing=true;await db.query('COMMIT');active=false;committing=false;watch.check();signal.throwIfAborted();return result;
+  }catch(e){if(committing||watch.failed())destroy=true;else if(active)try{await db.query('ROLLBACK')}catch{destroy=true;}throw e;}finally{watch.detach();db.release(destroy||watch.failed());}
  },
  // Historical external-only diagnostic, never the FINISH dispatch boundary.
  async verifyTerminalForNativeOwner(input:Readonly<{requestId:string;nativeOperationSha256:string;signedTerminalSha256:string;nativeOwnerSha256:string;installationId:string;stageIdentitySha256:string;nativeReceiptIdentitySha256:string;receiptBytesSha256:string}>,proofBytes:Uint8Array,signal:AbortSignal){
