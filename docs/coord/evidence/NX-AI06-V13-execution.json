@@ -1,0 +1,26 @@
+{
+  "schema": "nexowire.ai06.hosted-git-evidence.v1",
+  "source": "8ca89210966ed9a30b63f6c2e3d5c3956775ca15",
+  "tree": "ba971c5c683f35943c7a1b101c698f5d78506963",
+  "zip": {
+    "path": "docs/coord/evidence/NX-AI06-V13-execution.zip",
+    "gitBlob": "21480c74bb207ef29b43c28d7ad34e9a7cd4be68",
+    "bytes": 3321,
+    "sha256": "00580708dffe80d9800f6f855ff61d0318e4cd0fe42affaac0b4f7ca31596070",
+    "crc": "3/3 PASS"
+  },
+  "execution": {
+    "node": "24.15.0",
+    "git": "2.55.0.windows.3",
+    "syntheticValidatorTests": 30,
+    "actualGitFixtureTests": 15,
+    "pass": 45,
+    "fail": 0,
+    "checkerExit": 1,
+    "verdict": "BLOCKED",
+    "legacyNoEvidenceExit": 1,
+    "legacyPartialConfigurationExit": 1,
+    "hostedCI": "NOT_RUN"
+  },
+  "productionAuthorized": false
+}
