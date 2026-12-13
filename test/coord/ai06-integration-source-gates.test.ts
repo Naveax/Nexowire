@@ -40,6 +40,28 @@ function committedBlobs(): Map<string, string> {
 }
 
 test('Round2 290-source preservation rows match exact integrated Git blob IDs', () => {
+  // Optional exact-candidate evolution gate. No self-issued digest: the
+  // evidence path and independently approved pin must be provided together.
+  const evidencePath = process.env.NX_AI06_PROVENANCE_EVIDENCE;
+  const evidencePin = process.env.NX_AI06_PROVENANCE_TRUSTED_SHA256;
+  if (evidencePath !== undefined || evidencePin !== undefined) {
+    assert.ok(evidencePath && evidencePin && /^[a-f0-9]{64}$/.test(evidencePin), 'external evidence and trusted SHA-256 required together');
+    const head = execFileSync('git', ['--no-replace-objects','rev-parse','HEAD'], {encoding:'utf8'}).trim();
+    const receipt = JSON.parse(execFileSync(process.execPath, ['scripts/ai06-provenance-v13.mjs','.',head,evidencePath,evidencePin], {encoding:'utf8',maxBuffer:16*1024*1024}));
+    assert.equal(receipt.source, head);
+    assert.equal(receipt.tree, execFileSync('git',['--no-replace-objects','rev-parse','HEAD^{tree}'],{encoding:'utf8'}).trim());
+    assert.equal(receipt.rows, 533);
+    assert.equal(receipt.gateRows, 2);
+    assert.equal(receipt.productionAuthorized, false);
+    assert.equal(receipt.coreEnabled, false);
+    assert.equal(receipt.physicalEGRESS, 'NOT_RUN');
+    assert.deepEqual(receipt.errors, []);
+    assert.equal(receipt.verdict, 'SOURCE_PROVENANCE_ACCEPTED');
+    assert.equal(receipt.acceptedRows, receipt.drifts.length);
+    assert.equal(receipt.matched + receipt.drifts.length, 531);
+    return;
+  }
+
   const rows = parseCsv(readFileSync(resolve('docs/coord/AI05_ROUND2_SOURCE_PRESERVATION.csv'), 'utf8'));
   assert.deepEqual(rows.shift(), [
     'source', 'source_sha', 'path_or_gate', 'source_blob_sha',

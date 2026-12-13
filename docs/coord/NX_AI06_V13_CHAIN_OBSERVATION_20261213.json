@@ -1,0 +1,150 @@
+{
+  "schema": "nexowire.ai06.chain-observation.v1",
+  "historical": "5d03f105b5a67960f3a7d3468cf03a1fe061c7c2",
+  "observedSource": "a0dec699c997f94c12ae1d22a201a73c9b02be33",
+  "observedTree": "6d61fed0f7e2d49a75f0403310703b1beafd29e1",
+  "executionSource": "42ee1bdcdc1122f87e461d3a032244b2e87226b4",
+  "executionTree": "46bb7ac00225c26c2281bf98e170be0813d9723f",
+  "scope": "actual first-parent Git path changes, not owner semantic acceptance",
+  "pathChanges": [
+    {
+      "path": "native/windows-job-owner.c",
+      "chain": [
+        {
+          "parent": "036a2b6326173d11e356b61be429729db5f513cb",
+          "commit": "eec6107873f44857213f53d2a2cc9cc9a4e566fb",
+          "before": "40253fe28df06001a4db8c841e794d40f95aab33",
+          "after": "ce22026dbf327bf69871a8ef74f8b2b2dbdd300a"
+        }
+      ]
+    },
+    {
+      "path": "package-lock.json",
+      "chain": [
+        {
+          "parent": "036a2b6326173d11e356b61be429729db5f513cb",
+          "commit": "eec6107873f44857213f53d2a2cc9cc9a4e566fb",
+          "before": "b4b0e6feacc5a340133363f68ff63b44ee649dc5",
+          "after": "9e19abadac9830ce1f0ab62258be6c42b9c021b1"
+        },
+        {
+          "parent": "e568435326d796d42774917753e515bc4e3744b2",
+          "commit": "0e2c19f25b618d9da158614dc1b645dfec07cd23",
+          "before": "9e19abadac9830ce1f0ab62258be6c42b9c021b1",
+          "after": "5693196a6f10e94980ed41ba577d59a5ac999bf3"
+        }
+      ]
+    },
+    {
+      "path": "package.json",
+      "chain": [
+        {
+          "parent": "e568435326d796d42774917753e515bc4e3744b2",
+          "commit": "0e2c19f25b618d9da158614dc1b645dfec07cd23",
+          "before": "c63eb0fcdf4898a6953f29b97217872159054ede",
+          "after": "9773d8ffaf6f1b5598598b005d5db59657abbf1a"
+        },
+        {
+          "parent": "0fa4002955deb66d50f444b829854c1d1a4bb7f0",
+          "commit": "f3ad7a680bacbea6cc74e4e98c84c46d9820a395",
+          "before": "9773d8ffaf6f1b5598598b005d5db59657abbf1a",
+          "after": "b7f7b4e238cd35f4ef076c34a3c2fb7fc3a4263c"
+        },
+        {
+          "parent": "85e862b99a7a6e92341f1431d5b97fcbb81861fe",
+          "commit": "231b3e92b0914687b325ae42cea9594b3c2b77a0",
+          "before": "b7f7b4e238cd35f4ef076c34a3c2fb7fc3a4263c",
+          "after": "8f3e34452c41094ac921b9b2ca0fca3d7a8d10ce"
+        }
+      ]
+    },
+    {
+      "path": "scripts/build-windows-job-owner.ps1",
+      "chain": [
+        {
+          "parent": "c9c62b89ec020081dc078ea79ef1af76954b3328",
+          "commit": "41902f2ef0ffdf86116cc3bc329e98dc05e62260",
+          "before": "ac0ebfcc1760f6ee84fb1cc5f67b816c2a9c7aa4",
+          "after": "6f1d6b52c2cc334d696ece19d3f5e9312b710e5a"
+        },
+        {
+          "parent": "6adaad7c0776543deda1cfb15cc445c5187815db",
+          "commit": "0fa4002955deb66d50f444b829854c1d1a4bb7f0",
+          "before": "6f1d6b52c2cc334d696ece19d3f5e9312b710e5a",
+          "after": "6f4e36a7941c384e8e7c57868fc398ef4e14bf6e"
+        }
+      ]
+    },
+    {
+      "path": "scripts/build-windows-user-bundle.ts",
+      "chain": [
+        {
+          "parent": "0fa4002955deb66d50f444b829854c1d1a4bb7f0",
+          "commit": "f3ad7a680bacbea6cc74e4e98c84c46d9820a395",
+          "before": "8defd0ce4766d430a206348e8c7771ca135ca395",
+          "after": "85b34acf3bcb233d888d6c3e9be4b6d474d741c0"
+        }
+      ]
+    },
+    {
+      "path": "src/agent/postgres-broker-dispatch-authority.ts",
+      "chain": [
+        {
+          "parent": "28c720c82ecbb1fcdcdc7aa54b7b4ac58dcc654c",
+          "commit": "596f8885baf0ab6d89ee13dd985fae46ff5acf93",
+          "before": "2784508bdbe9404496003b4707727da963a3c2b1",
+          "after": "1bb52b091abbd95473cf63fb63dfff786cf05489"
+        },
+        {
+          "parent": "b0afa54acc2cc3742d613d5a3d1d7c666aae8040",
+          "commit": "a3c6f503d5e1b27761c7e125cee15c1c9e855dc9",
+          "before": "1bb52b091abbd95473cf63fb63dfff786cf05489",
+          "after": "2055b6671f1e015aab198d9837de70b8467d5d9b"
+        },
+        {
+          "parent": "a3c6f503d5e1b27761c7e125cee15c1c9e855dc9",
+          "commit": "080e086a54abee132e10643071b54ea88de449e5",
+          "before": "2055b6671f1e015aab198d9837de70b8467d5d9b",
+          "after": "d43662681491fc9ebe28934dbd97fb2506485ccf"
+        }
+      ]
+    }
+  ],
+  "pathCount": 6,
+  "transitionCount": 12,
+  "firstDonorExecution": {
+    "node": "24.15.0",
+    "git": "2.55.0.windows.3",
+    "tests": 30,
+    "pass": 30,
+    "checkerExit": 1,
+    "rows": 533,
+    "matched": 519,
+    "originalVerified": 523,
+    "sentinels": 8,
+    "gateRows": 2,
+    "drifts": 12,
+    "receiptBytes": 6560,
+    "receiptSHA256": "20cb19b8d8cb248ccb0085921e9c54e02739f6add1f58e6c7b11185c9b6d2696",
+    "unresolvedSentinelPaths": [
+      "src/agent/native-atomic-effect-admission.ts",
+      "test/ai05/atomic-boundaries.test.ts",
+      "test/ai05/migration-chain.test.ts"
+    ],
+    "missingOriginalCommitsFetched": [
+      "f49fbc070cd27a8c6b4c1d3f576484f95a3f14a8",
+      "bcfe563cc1ea7f884263c113ad269c1e8f6bcd6e",
+      "6f98aa94b5bc1a217576666317039254ee7e1c09"
+    ]
+  },
+  "preparationTree": "6b23bddbca14ba9f8bd3e7b6a443d1f5d263f893",
+  "preparationSource": null,
+  "manifestPendingTransition": {
+    "from": "8f3e34452c41094ac921b9b2ca0fca3d7a8d10ce",
+    "to": "7824107bfbcab5070220c45845a49a549ae1d007",
+    "commit": null
+  },
+  "productionAuthorized": false,
+  "semanticAcceptance": "PENDING",
+  "physicalEGRESS": "NOT_RUN"
+}

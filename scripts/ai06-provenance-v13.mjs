@@ -116,7 +116,7 @@ function makeGit(repo) {
  const commit=(s)=>{if(!sha(s)||run('cat-file','-t',s).toString().trim()!=='commit')throw Error('full commit required');return s};
  const treeId=(s)=>run('rev-parse',commit(s)+'^{tree}').toString().trim();
  const tree=(s)=>{commit(s);if(cache.has(s))return cache.get(s);const m=new Map();for(const line of run('ls-tree','-r','-z',s).toString('utf8').split('\0').filter(Boolean)){const i=line.indexOf('\t');const [mode,type,sha]=line.slice(0,i).split(' ');const p=line.slice(i+1);if(m.has(p))throw Error('duplicate tree path');m.set(p,{mode,type,sha});}cache.set(s,m);return m};
- const blob=(s)=>{if(!sha(s)||run('cat-file','-t',s).toString().trim()!=='blob')throw Error('blob required');return new TextDecoder('utf-8',{fatal:true}).decode(run('cat-file','blob',s))};
+ const blob=(s)=>{if(!sha(s)||run('cat-file','-t',s).toString().trim()!=='blob')throw Error('blob required');return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(run('cat-file','blob',s))};
  const chain=(anchor,head,p)=>{
   if(!safe(p))throw Error('unsafe path');commit(anchor);commit(head);
   if(run('rev-parse','--is-shallow-repository').toString().trim()!=='false')throw Error('full history required');
