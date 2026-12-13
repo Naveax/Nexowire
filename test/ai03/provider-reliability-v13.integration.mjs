@@ -43,6 +43,7 @@ test('real PG V13 provider reliability and historical authorization regressions'
  const ackPool=new pg.Pool(cfg('primary','nx_fixture_ack'));
  const settlementPool=new pg.Pool(cfg('primary','nx_fixture_transfer_settle'));
  const pools=[ext,admin,consume,reconcile,ackPool,settlementPool],servers=[],tls=certificates(mkdtempSync(path.join(root,'tls-')));
+ let beforeConfirmHook=null;
  let passed=0;const ok=name=>{passed++;console.log('NX03_PASS '+name);};
  async function seed(primary=false,ackRoute=false){
   const authorityId=uid(),storeId=uid(),ownerAccountId=uid(),deviceId=uid(),deviceEpoch=uid(),sessionEpoch=uid(),directoryHead=h('a');
@@ -131,7 +132,7 @@ test('real PG V13 provider reliability and historical authorization regressions'
   },discovery:{sourceSigner:signer(evidence),verifyOriginalLocked:async(_db,o,i)=>{const proof=discoveryProofs.get(sha(json([o,i])));if(!proof||!verify(null,Buffer.from(json([o,i])),evidence.publicKey,proof))throw Error('LAB_DISCOVERY_ORIGINAL_DENIED');}},targetSigner:signer(tk),receiptSigner:signer(rk),
     verifyOriginalLocked:async(_db,original)=>{if(!verify(null,Buffer.from(json(original)),evidence.publicKey,originalSig))throw Error('LAB_ORIGINAL_DENIED');},
     verifyTerminalLocked:async(_db,_original,terminal,proof)=>{if(!verify(null,Buffer.from(json(terminal)),evidence.publicKey,proof))throw Error('LAB_TERMINAL_DENIED');},
-    confirmTerminalLocked:async(_db,_original,terminal,proof)=>{if(!verify(null,Buffer.from(json(['CONFIRM',terminal])),evidence.publicKey,proof))throw Error('LAB_CONFIRM_DENIED');}
+    confirmTerminalLocked:async(_db,_original,terminal,proof)=>{if(!verify(null,Buffer.from(json(['CONFIRM',terminal])),evidence.publicKey,proof))throw Error('LAB_CONFIRM_DENIED');if(beforeConfirmHook)await beforeConfirmHook(_db);}
   });
 
   const rec={jobId:b.id,requestId:p.requestId,epoch:p.epoch,targetDeviceId:b.targetDeviceId,targetPath:b.targetPath,size:b.size,sha256:b.sha256};
@@ -294,6 +295,29 @@ test('real PG V13 provider reliability and historical authorization regressions'
   try{await assert.rejects(fresh(signal(),async()=>{calls++;return 'committed unknown';}),/LAB_FINISH_COMMIT_ACK_LOST/);}
   finally{settlementPool.connect=connectAck;}
   assert.equal(calls,6);assert.equal(lostAck,true);assert.equal(destroyed,true);await unlocked();ok('V13 injected primary COMMIT response loss destroys connection and suppresses result');
+  // Exercise the interval after external verification but before dispatch.
+  beforeConfirmHook=async db=>{
+   assert.equal((await externalAdmin.query('SELECT pg_terminate_backend($1) AS killed',[db.processID])).rows[0].killed,true);
+   await delay(100);
+  };
+  try{await assert.rejects(fresh(signal(),async()=>{calls++;}),/TRANSFER_CONNECTION_LOST|terminat|Connection/i);}
+  finally{beforeConfirmHook=null;}
+  assert.equal(calls,6);await unlocked();ok('V13 external backend loss inside pre-dispatch verifier denies callback');
+  const afterLockAbort=new AbortController();
+  beforeConfirmHook=async()=>afterLockAbort.abort(Error('LAB_AFTER_LOCK_ABORT'));
+  try{await assert.rejects(fresh(afterLockAbort.signal,async()=>{calls++;}),/LAB_AFTER_LOCK_ABORT/);}
+  finally{beforeConfirmHook=null;}
+  assert.equal(calls,6);await unlocked();ok('V13 abort after external lock before dispatch denies callback');
+  const originalConnect=settlementPool.connect.bind(settlementPool);let idlePid;
+  settlementPool.connect=async(...args)=>{const db=await originalConnect(...args);idlePid=db.processID;return db;};
+  try{await assert.rejects(fresh(signal(),async()=>{calls++;await delay(2200);assert.equal((await admin.query('SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid=$1',[idlePid])).rows[0].n,0);return 'idle timeout';}),/TRANSFER_CONNECTION_LOST|terminat|Connection|TRANSFER_FRESH_CALLBACK_TIMEOUT/i);}
+  finally{settlementPool.connect=originalConnect;}
+  assert.equal(calls,7);await unlocked();ok('V13 actual idle transaction timeout kills primary backend and denies success');
+  const originalExternalConnect=ext.connect.bind(ext);let externalAckLost=false,externalDestroyed=false;
+  ext.connect=async(...args)=>{const db=await originalExternalConnect(...args),q=db.query.bind(db),release=db.release.bind(db);return new Proxy(db,{get(target,key){if(key==='query')return async(...args)=>{const value=await q(...args);if(args[0]==='COMMIT'){externalAckLost=true;throw Error('LAB_EXTERNAL_FINISH_COMMIT_ACK_LOST');}return value;};if(key==='release')return destroy=>{externalDestroyed=destroy;release(destroy);};const value=Reflect.get(target,key,target);return typeof value==='function'?value.bind(target):value;}});};
+  try{await assert.rejects(fresh(signal(),async()=>{calls++;return 'external commit unknown';}),/LAB_EXTERNAL_FINISH_COMMIT_ACK_LOST/);}
+  finally{ext.connect=originalExternalConnect;}
+  assert.equal(calls,8);assert.equal(externalAckLost,true);assert.equal(externalDestroyed,true);await unlocked();ok('V13 injected external COMMIT response loss destroys connection and rolls back primary');
   const used=a.issuedPermits[0];
   assert.equal(JSON.parse(used.challenge).confirmationProofSha256,sha(ap.confirmProof));
   assert.equal(JSON.parse(used.challenge).domain,'nexowire.transfer.primary-mutation.v2');
@@ -328,6 +352,6 @@ test('real PG V13 provider reliability and historical authorization regressions'
   await assert.rejects(e.settle({...ep,confirmProof:wrong}),/LAB_CONFIRM_DENIED/);
   assert.equal(e.issuedPermits.length,0);assert.equal((await e.rows()).claim.state,'ACTIVE');assert.equal((await e.f.uses())[0].primary_stage_started,false);
   ok('V12 valid-format wrong confirmation denied before independent permit issuance');
-  assert.equal(passed,30);console.log('NX03_V13_ADDITIONAL 9 PASS; V12_REGRESSION 21 PASS; LAB_CHANNEL_KEY; NO_PRODUCTION_ENROLLMENT');
+  assert.equal(passed,34);console.log('NX03_V13_ADDITIONAL 13 PASS; V12_REGRESSION 21 PASS; LAB_CHANNEL_KEY; NO_PRODUCTION_ENROLLMENT');
  }finally{for(const s of servers){s.closeAllConnections();await new Promise(r=>s.close(r));}for(const p of pools)await p.end();}
 });

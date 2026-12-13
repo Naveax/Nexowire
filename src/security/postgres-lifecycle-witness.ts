@@ -387,7 +387,7 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
   if(observable)emitter.on!('error',lost);
   return {failed:()=>failed,check:()=>{if(failed)deny('TRANSFER_CONNECTION_LOST');},detach:()=>{if(observable)emitter.removeListener!('error',lost);}};
  }
- async function tx<T>(signal:AbortSignal,work:(db:DispatchStoreConnection,a:Record<string,unknown>,now:number)=>Promise<T>):Promise<T>{
+ async function tx<T>(signal:AbortSignal,work:(db:DispatchStoreConnection,a:Record<string,unknown>,now:number,checkConnection:()=>void)=>Promise<T>):Promise<T>{
   signal.throwIfAborted();const p=await c.verifyProvenance(signal);
   if(p?.verified!==true||p.authorityId!==c.authorityId||!Number.isSafeInteger(p.validUntil)||p.validUntil<=Date.now())deny('TRANSFER_WITNESS_PROVENANCE_DENIED');
   const db=await c.pool.connect(),watch=watchConnection(db);let active=false,committing=false,destroy=false;
@@ -398,7 +398,7 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
    if(!a||a.state!=='COMMITTED')deny('TRANSFER_WITNESS_OCCUPIED');
    const clock=async()=>Number((await db.query('SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint AS ms')).rows[0]?.ms);
    const now=await clock();if(!Number.isSafeInteger(now)||now<Number(a.max_seen_ms))deny('TRANSFER_WITNESS_CLOCK_DENIED');
-   const result=await work(db,a,now);watch.check();signal.throwIfAborted();
+   const result=await work(db,a,now,()=>{signal.throwIfAborted();watch.check();});watch.check();signal.throwIfAborted();
    const after=await clock();if(!Number.isSafeInteger(after)||after<now||after>=p.validUntil)deny('TRANSFER_WITNESS_CLOCK_DENIED');
    await db.query('UPDATE witness_lifecycle SET max_seen_ms=$3 WHERE authority_id=$1 AND store_id=$2',[c.authorityId,c.storeId,after]);
    committing=true;await db.query('COMMIT');active=false;committing=false;watch.check();signal.throwIfAborted();
@@ -730,8 +730,9 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
     if(rows.length!==1||!j||!claim||j.id!==b.id||j.authority_id!==c.authorityId||!same(j.binding,b)||j.state!=='COMPLETE'||j.pending_id!==null||j.stage_created!==true||String(j.epoch)!==String(l.epoch)||j.lease_hash!==sha(l.token)||Number(j.confirmed_offset)!==p.offset||!same(j.final_receipt,receipt)||!same(j.final_commit,commit)||claim.request_id!==p.requestId||claim.job_id!==b.id||claim.claim_id!==o.target.claim.claimId||claim.state!=='APPLIED'||String(claim.epoch)!==String(l.epoch)||claim.lease_hash!==sha(l.token)||claim.intent_hash!==o.target.claim.intentSha256||!same(claim.intent,p))deny('TRANSFER_FRESH_PRIMARY_TERMINAL_DIVERGED');
    };
    await checkPrimary();
-   const result=await tx(signal,async(wdb,a)=>{
+   const result=await tx(signal,async(wdb,a,_now,checkExternalConnection)=>{
     const checkExternal=async()=>{
+     checkExternalConnection();
      if(!same(o.operation.head,{sequence:String(a.sequence),hash:a.head}))deny('TRANSFER_FRESH_EXTERNAL_ANCHOR_DIVERGED');
      await enrolled(wdb,a,o);
      const row=await record(wdb,p.requestId),terminal=row.terminal_transition as Record<string,unknown>;
@@ -739,16 +740,16 @@ function bindTransferPublication(c:LifecycleWitnessConfig,config:TransferPublica
      const {signedTerminalSha256:_digest,...semantic}=terminal;
      await cfg.verifyTerminalLocked(wdb,Object.freeze(structuredClone(v)),Object.freeze(semantic),Buffer.from(proof),signal);
      await cfg.confirmTerminalLocked(wdb,Object.freeze(structuredClone(v)),Object.freeze(structuredClone(terminal)),Buffer.from(confirmation),signal);
-     signal.throwIfAborted();
+     checkExternalConnection();
     };
-    await checkExternal();await checkPrimary();
+    await checkExternal();await checkPrimary();checkExternalConnection();
     // The callback is trusted native composition, not arbitrary user code.
     // Do not race it against a timer: returning while it still executes can
     // release custody prematurely. A late result is UNKNOWN, not success.
-    signal.throwIfAborted();watch.check();
+    signal.throwIfAborted();watch.check();checkExternalConnection();
     const started=performance.now();
     const output=await action();
-    signal.throwIfAborted();watch.check();
+    signal.throwIfAborted();watch.check();checkExternalConnection();
     if(performance.now()-started>=1200)deny('TRANSFER_FRESH_CALLBACK_TIMEOUT');
     await checkPrimary();await checkExternal();
     return output;
