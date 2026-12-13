@@ -1,6 +1,6 @@
 # Windows hosted CI only. Exact AI03 V11 SQL, disposable loopback PG.
 # V12: wait for process exit, never inherited-pipe EOF. Keep private raw logs.
-param([Parameter(Mandatory=$true)][string]$Ai03Root,[Parameter(Mandatory=$true)][string]$ArtifactDir)
+param([Parameter(Mandatory=$true)][string]$Ai03Root,[Parameter(Mandatory=$true)][string]$ArtifactDir,[switch]$RunnerReliabilityOnly)
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows'){throw 'NX11_DISPOSABLE_HOST_REQUIRED'}
 $root=Join-Path $env:RUNNER_TEMP ('nx11-pg-'+[guid]::NewGuid().ToString('N'))
@@ -98,12 +98,35 @@ try{
   $primary=Free-Port
   do {$external=Free-Port}while($external -eq $primary)
   $clusters=@(@{name='primary';port=$primary;dir=(Join-Path $root 'primary')},@{name='external';port=$external;dir=(Join-Path $root 'external')})
-  $null=Run-Native -Phase 'pg.version' -Exe 'initdb.exe' -Arguments @('--version') -TimeoutSec 8
+  $versionResult=Run-Native -Phase 'pg.version' -Exe 'initdb.exe' -Arguments @('--version') -TimeoutSec 8
+  if($RunnerReliabilityOnly){
+    $versionText=(Get-Content -LiteralPath $versionResult.Stdout -Raw).Trim()
+    if($versionText -cnotmatch '^initdb \(PostgreSQL\) ([1-9][0-9]+)\.([0-9]+)$'){throw 'NX13_PG_VERSION_UNRECOGNIZED'}
+    $major=[int]$Matches[1]
+    $minor=[int]$Matches[2]
+    $versionNumber=$major*10000+$minor
+    Write-Phase 'pg.version' 'CHECK' ('PG_VERSION_'+$major+'.'+$minor)
+  }
   foreach($c in $clusters){
     $null=Run-Native -Phase ($c.name+'.initdb') -Exe 'initdb.exe' -Arguments @('-D',$c.dir,'-U','nx_fixture_admin','--auth=trust','--locale=C','--encoding=UTF8') -TimeoutSec 45
     $attempted+=@($c)
     $null=Run-Native -Phase ($c.name+'.start') -Exe 'pg_ctl.exe' -Arguments @('-D',$c.dir,'-l',(Join-Path $root ($c.name+'.log')),'-o',("-c listen_addresses=127.0.0.1 -p "+$c.port),'-w','-t','20','start') -TimeoutSec 30
     Ready-Cluster $c
+  }
+  if($RunnerReliabilityOnly){
+    # Explicit isolated runner acceptance only. Never use this path as a
+    # successful transfer settlement, product admission or Windows E2E.
+    foreach($c in $clusters){
+      $argsBase=@('-X','-w','-h','127.0.0.1','-p',"$($c.port)",'-U','nx_fixture_admin','-d','postgres','-Atq','-v','ON_ERROR_STOP=1','-c')
+      $v=Run-Native -Phase ($c.name+'.server-version') -Exe 'psql.exe' -Arguments ($argsBase+@('SHOW server_version_num')) -TimeoutSec 10
+      if((Get-Content -LiteralPath $v.Stdout -Raw).Trim() -cne "$versionNumber"){throw 'NX13_PG_SERVER_VERSION_DIVERGED'}
+      Write-Phase ($c.name+'.version-match') 'CHECK' 'SERVER_VERSION_MATCH'
+      $q=Run-Native -Phase ($c.name+'.sql-probe') -Exe 'psql.exe' -Arguments ($argsBase+@('SELECT 1')) -TimeoutSec 10
+      if((Get-Content -LiteralPath $q.Stdout -Raw).Trim() -cne '1'){throw 'NX13_SQL_PROBE_FAILED'}
+      Write-Phase ($c.name+'.sql-probe') 'CHECK' 'SELECT_ONE_MATCH'
+    }
+    Write-Phase 'runner.scope' 'CHECK' 'RUNNER_ONLY_NO_E2E'
+    return
   }
   Push-Location $Ai03Root
   try{

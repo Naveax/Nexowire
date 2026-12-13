@@ -1,0 +1,100 @@
+name: AI01 V13 scoped Windows runner reliability
+on:
+  push:
+    branches: ['agent/nx-01-v11-single-terminal-20261213']
+    paths:
+      - '.github/workflows/ai01-v13-windows-runner.yml'
+      - 'test/ai01/run-v11-windows-pg.ps1'
+      - 'test/ai01/windows-pg-command.py'
+      - 'test/ai01/windows-pg-command-test.py'
+      - 'test/ai01/windows-runner-evidence.py'
+permissions:
+  contents: read
+concurrency:
+  group: ai01-v13-windows-runner-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows-runner:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Exact source and tracked runner pins
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-v13-runner-evidence'
+          New-Item -ItemType Directory -Path $out -ErrorAction Stop|Out-Null
+          $source=(git rev-parse HEAD).Trim()
+          $tree=(git rev-parse 'HEAD^{tree}').Trim()
+          if($source -cne $env:GITHUB_SHA -or (git rev-parse 'HEAD^').Trim() -cne '6df57f1141cd41d158a9fb3a28e3a3f8169ae152'){throw 'NX13_SOURCE_DRIFT'}
+          $pins=[ordered]@{
+            'test/ai01/run-v11-windows-pg.ps1'='bef5927f08c7929dfd286a53d8d2f0f13b60422b'
+            'test/ai01/windows-pg-command.py'='ed04e733c54a5023eb8b012dbe8bb9fe38c6c8d2'
+            'test/ai01/windows-pg-command-test.py'='828f57d18ba41368d2317472a581613720ddde86'
+            'test/ai01/windows-runner-evidence.py'='d8ffa532b0b065d252bdd8cd0a4e84422100617d'
+          }
+          foreach($p in $pins.Keys){
+            if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p] -or (git hash-object "--path=$p" $p).Trim() -cne $pins[$p]){throw "NX13_PIN_DRIFT $p"}
+          }
+          $py=(& python --version).Trim()
+          if($LASTEXITCODE -ne 0 -or $py -cnotmatch '^Python 3\.13\.[0-9]+$'){throw 'NX13_PYTHON_VERSION'}
+          $exact=[ordered]@{source=$source;tree=$tree;parent='6df57f1141cd41d158a9fb3a28e3a3f8169ae152';scope='WINDOWS_RUNNER_RELIABILITY_ONLY';pythonVersion=$py;runId=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;runner=$env:RUNNER_OS;pins=$pins}
+          $exact|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $out 'exact.json') -Encoding utf8
+          $tokens=$null;$errors=$null
+          $null=[System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'test/ai01/run-v11-windows-pg.ps1').Path,[ref]$tokens,[ref]$errors)
+          if($errors.Count -ne 0){throw 'NX13_POWERSHELL_PARSE_DENIED'}
+      - name: Portable process tests on Windows
+        id: unit
+        shell: pwsh
+        run: |
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-v13-runner-evidence'
+          & python -c "import runpy,sys;sys.stderr=sys.stdout;runpy.run_path('test/ai01/windows-pg-command-test.py',run_name='__main__')" > (Join-Path $out 'portable-unit.txt')
+          if($LASTEXITCODE -ne 0){throw 'NX13_UNIT_FAILED'}
+          Get-Content -LiteralPath (Join-Path $out 'portable-unit.txt')|Out-Host
+      - name: Actual two disposable PostgreSQL clusters and exact runner lifecycle
+        id: runner
+        shell: pwsh
+        run: |
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-v13-runner-evidence'
+          & ./test/ai01/run-v11-windows-pg.ps1 -Ai03Root (Get-Location).Path -ArtifactDir $out -RunnerReliabilityOnly
+          if(-not $?){throw 'NX13_RUNNER_FAILED'}
+      - name: Verify exact sanitized phase evidence
+        id: verify
+        shell: pwsh
+        run: |
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-v13-runner-evidence'
+          & python test/ai01/windows-runner-evidence.py $out
+          if($LASTEXITCODE -ne 0){throw 'NX13_RECEIPT_DENIED'}
+          git diff --quiet HEAD --
+          if($LASTEXITCODE -ne 0){throw 'NX13_TRACKED_DRIFT'}
+      - name: Bind available evidence to exact source tree
+        if: always()
+        shell: pwsh
+        env:
+          NX13_VERIFY: ${{ steps.verify.outcome }}
+        run: |
+          $out=Join-Path $env:RUNNER_TEMP 'nx01-v13-runner-evidence'
+          if(!(Test-Path -LiteralPath (Join-Path $out 'exact.json'))){throw 'NX13_EXACT_RECEIPT_MISSING'}
+          $exact=Get-Content -LiteralPath (Join-Path $out 'exact.json') -Raw|ConvertFrom-Json
+          if($exact.source -cne $env:GITHUB_SHA -or $exact.tree -cne (git rev-parse 'HEAD^{tree}').Trim()){throw 'NX13_MANIFEST_DRIFT'}
+          $allowed=@('exact.json','portable-unit.txt','runner-phases.jsonl','runner-phases.sha256','runner-acceptance.json')
+          $actual=@(Get-ChildItem -LiteralPath $out -File -Force)
+          if(@($actual|Where-Object {$allowed -cnotcontains $_.Name}).Count -ne 0 -or @(Get-ChildItem -LiteralPath $out -Directory -Force).Count -ne 0){throw 'NX13_UNKNOWN_ARTIFACT'}
+          $status=if($env:NX13_VERIFY -ceq 'success'){'PASS'}else{'INCOMPLETE'}
+          if($status -eq 'PASS' -and $actual.Count -ne $allowed.Count){throw 'NX13_MISSING_EVIDENCE'}
+          $manifest=[ordered]@{source=$exact.source;tree=$exact.tree;scope=$exact.scope;runId=$exact.runId;attempt=$exact.attempt;status=$status;productionAuthorized=$false;files=@($actual|Sort-Object Name|ForEach-Object {[ordered]@{name=$_.Name;bytes=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}})}
+          $manifest|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $out 'manifest.json') -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai01-v13-windows-runner-evidence
+          path: ${{ runner.temp }}/nx01-v13-runner-evidence
+          if-no-files-found: error
+          retention-days: 7
