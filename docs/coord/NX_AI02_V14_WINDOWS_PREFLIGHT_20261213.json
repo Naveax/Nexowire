@@ -1,0 +1,98 @@
+{
+  "schema": "NX_AI02_V14_WINDOWS_PREFLIGHT",
+  "officialTask": 7679664799,
+  "parent": "967fbf7e7c5e2cc2014524ca916562fc1090467c",
+  "parentTree": "be5607e4445bc5a3234b52c9eab255098f7e9148",
+  "priorFailures": [
+    49100965428,
+    49156456896,
+    49156663210
+  ],
+  "priorCancelled": 49100965428,
+  "sqlFixtureSource": "c9b8e06eb4413425719f7bd0ead140429a34aba9",
+  "sqlPins": {
+    "sql/core-broker-dispatch-authority.sql": "a120585a92d7ab41bb2d1a3aaf5c0bc31f9ca74b",
+    "sql/helper-selection-authority.sql": "32338077c0cd85789f475b1a76e93ad4a1351863",
+    "sql/core-broker-dispatch-credentials.sql": "4cd511f8246025c7293202070527c66710b80a62",
+    "sql/core-broker-dispatch-credential-fence.sql": "6c847b5386312a2550318f68792822feb5a93192",
+    "sql/large-transfer-authority.sql": "ab495d8c34b10cdd04f88e5ad1b2d40fde8b082d",
+    "sql/helper-selection-lifecycle-review.sql": "09a18ac5f64d282b5964740edddd6ad5d65cd866"
+  },
+  "diagnosis": {
+    "scope": "ACTUAL_DISPOSABLE_WSL_POSTGRESQL_14_25_VS_16_16_NOT_HISTORICAL_WINDOWS_STDERR",
+    "pg14Exit": 3,
+    "sqlState": "42883",
+    "fixtureLine": 362,
+    "undefinedFunction": "has_parameter_privilege(oid, unknown, unknown)",
+    "pg16Exit": 0
+  },
+  "pinnedWindowsDistribution": {
+    "version": "16.16",
+    "build": "16.16-4",
+    "url": "https://get.enterprisedb.com/postgresql/postgresql-16.16-4-windows-x64-binaries.zip",
+    "sha256": "0e826c1a89861d42ebd2cbbb39a98a6ee500e5a4777851b28649351813a9dd96",
+    "publisherChecksum": "https://get.enterprisedb.com/postgresql/postgresql-16.16-4-windows-x64-binaries.zip.sha256",
+    "archiveBytesThisTurn": "NOT_DOWNLOADED",
+    "hostedExecution": "NOT_RUN"
+  },
+  "localPortable": 5,
+  "syntheticPhaseValidator": 8,
+  "powershellParser": "6/6",
+  "singleWindowsLane": true,
+  "linuxHistoricalRecount": 0,
+  "newCiAuthorized": false,
+  "productionAuthorized": false,
+  "rawEvidence": [
+    {
+      "name": "pg14.log",
+      "bytes": 318,
+      "sha256": "81bb38950aeb6a120da385fe83a2ae44fb7bd2c18d04ffcf6c156f19c2d2b787",
+      "encoding": "base64",
+      "content": "cG9zdGdyZXMgKFBvc3RncmVTUUwpIDE0LjI1IChVYnVudHUgMTQuMjUtMS5wZ2RnMjIuMDQrMSkKTUlHUkFUSU9OIGNvcmUtYnJva2VyLWRpc3BhdGNoLWF1dGhvcml0eSBQQVNTCk1JR1JBVElPTiBoZWxwZXItc2VsZWN0aW9uLWF1dGhvcml0eSBQQVNTCk1JR1JBVElPTiBjb3JlLWJyb2tlci1kaXNwYXRjaC1jcmVkZW50aWFscyBQQVNTCk1JR1JBVElPTiBjb3JlLWJyb2tlci1kaXNwYXRjaC1jcmVkZW50aWFsLWZlbmNlIFBBU1MKTUlHUkFUSU9OIGxhcmdlLXRyYW5zZmVyLWF1dGhvcml0eSBQQVNTCkxJRkVDWUNMRV9FWElUIDMKU1FMU1RBVEUgNDI4ODMK"
+    },
+    {
+      "name": "pg16.log",
+      "bytes": 303,
+      "sha256": "c1a6bf41726f72cc850d787a759fd541476bb7b27b21084a00d350999df1ef3e",
+      "encoding": "base64",
+      "content": "cG9zdGdyZXMgKFBvc3RncmVTUUwpIDE2LjE2IChVYnVudHUgMTYuMTYtMS5wZ2RnMjIuMDQrMSkKTUlHUkFUSU9OIGNvcmUtYnJva2VyLWRpc3BhdGNoLWF1dGhvcml0eSBQQVNTCk1JR1JBVElPTiBoZWxwZXItc2VsZWN0aW9uLWF1dGhvcml0eSBQQVNTCk1JR1JBVElPTiBjb3JlLWJyb2tlci1kaXNwYXRjaC1jcmVkZW50aWFscyBQQVNTCk1JR1JBVElPTiBjb3JlLWJyb2tlci1kaXNwYXRjaC1jcmVkZW50aWFsLWZlbmNlIFBBU1MKTUlHUkFUSU9OIGxhcmdlLXRyYW5zZmVyLWF1dGhvcml0eSBQQVNTCkxJRkVDWUNMRV9FWElUIDAK"
+    },
+    {
+      "name": "pg14-detail.log",
+      "bytes": 97,
+      "sha256": "ff828d8fef274ec2f1d58778e25f01f6809fde9f434f93ace84ba21c246a9054",
+      "encoding": "base64",
+      "content": "RVhJVCAzClNRTFNUQVRFIDQyODgzIExJTkUgMzYyIFVOREVGSU5FRF9GVU5DVElPTiBoYXNfcGFyYW1ldGVyX3ByaXZpbGVnZShvaWQsIHVua25vd24sIHVua25vd24pCg=="
+    },
+    {
+      "name": "sql-pins.json",
+      "bytes": 541,
+      "sha256": "d6c7eb1697d7c193f8b9b292e8e05515357152355550623cf2d0b0eb99910840",
+      "encoding": "base64",
+      "content": "ew0KICAic3FsL2NvcmUtYnJva2VyLWRpc3BhdGNoLWF1dGhvcml0eS5zcWwiOiAiYTEyMDU4NWE5MmQ3YWI0MWJiMmQxYTNhYWY1YzBiYzMxZjljYTc0YiIsDQogICJzcWwvaGVscGVyLXNlbGVjdGlvbi1hdXRob3JpdHkuc3FsIjogIjMyMzM4MDc3YzBjZDg1Nzg5ZjQ3NWIxYTc2ZTkzYWQ0YTEzNTE4NjMiLA0KICAic3FsL2NvcmUtYnJva2VyLWRpc3BhdGNoLWNyZWRlbnRpYWxzLnNxbCI6ICI0Y2Q1MTFmODI0NjAyNWM3MjkzMjAyMDcwNTI3YzY2NzEwYjgwYTYyIiwNCiAgInNxbC9jb3JlLWJyb2tlci1kaXNwYXRjaC1jcmVkZW50aWFsLWZlbmNlLnNxbCI6ICI2Yzg0N2I1Mzg2MzEyYTI1NTAzMThmNjg3OTI4MjJmZWI1YTkzMTkyIiwNCiAgInNxbC9sYXJnZS10cmFuc2Zlci1hdXRob3JpdHkuc3FsIjogImFiNDk1ZDhjMzRiMTBjZGQwNGY4OGU1YWQxYjJkNDBmZGU4YjA4MmQiLA0KICAic3FsL2hlbHBlci1zZWxlY3Rpb24tbGlmZWN5Y2xlLXJldmlldy5zcWwiOiAiMDlhMThhYzVmNjRkMjgyYjU5NjQ3NDBlZGRkZDZhZDVkNjVjZDg2NiINCn0NCg=="
+    },
+    {
+      "name": "windows-portable-unit.tap",
+      "bytes": 571,
+      "sha256": "753911f5da6277828d10ddcccbfe911d39941e286ac1e4a3c3477e20be027a95",
+      "encoding": "base64",
+      "content": "dGVzdF9kZXNjZW5kYW50X2hvbGRzX291dHB1dF93aXRob3V0X2Jsb2NraW5nX3BhcmVudCAoX19tYWluX18uUHJvY2Vzc1Rlc3RzLnRlc3RfZGVzY2VuZGFudF9ob2xkc19vdXRwdXRfd2l0aG91dF9ibG9ja2luZ19wYXJlbnQpIC4uLiBvaw0KdGVzdF9leGFjdF9leGl0X2FuZF9zZXBhcmF0ZV9zdHJlYW1zIChfX21haW5fXy5Qcm9jZXNzVGVzdHMudGVzdF9leGFjdF9leGl0X2FuZF9zZXBhcmF0ZV9zdHJlYW1zKSAuLi4gb2sNCnRlc3RfbWlzc2luZ19leGVjdXRhYmxlIChfX21haW5fXy5Qcm9jZXNzVGVzdHMudGVzdF9taXNzaW5nX2V4ZWN1dGFibGUpIC4uLiBvaw0KdGVzdF9zcWxzdGF0ZV9zYW5pdGl6YXRpb24gKF9fbWFpbl9fLlByb2Nlc3NUZXN0cy50ZXN0X3NxbHN0YXRlX3Nhbml0aXphdGlvbikgLi4uIG9rDQp0ZXN0X3RpbWVvdXQgKF9fbWFpbl9fLlByb2Nlc3NUZXN0cy50ZXN0X3RpbWVvdXQpIC4uLiBvaw0KDQotLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tDQpSYW4gNSB0ZXN0cyBpbiA1LjMyN3MNCg0KT0sNCg=="
+    },
+    {
+      "name": "windows-phase-validator.tap",
+      "bytes": 1120,
+      "sha256": "4efb85982f3d3870336e2d16553a6260fd0efeee5b23300a23e567ad0c74e57a",
+      "encoding": "base64",
+      "content": "//5TAFkATgBUAEgARQBUAEkAQwBfAFYAQQBMAEkARABfAFAASABBAFMARQBfAFMAQwBIAEUATQBBAF8AUABBAFMAUwAgAHsAJwBwAG8AcwB0AGcAcgBlAHMAcQBsAFYAZQByAHMAaQBvAG4AJwA6ACAAJwAxADYALgAxADYAJwAsACAAJwBjAG8AbQBtAGEAbgBkAHMAJwA6ACAANAA2ACwAIAAnAHAAaABhAHMAZQBzACcAOgAgADEAMAAyACwAIAAnAG0AaQBnAHIAYQB0AGkAbwBuAEMAbwB1AG4AdAAnADoAIAAxADgALAAgACcAcgBlAGEAZABpAG4AZQBzAHMAJwA6ACAAJwAyAC8AMgAnACwAIAAnAGMAbABlAGEAbgB1AHAAJwA6ACAAJwAyAC8AMgAnACwAIAAnAGIAbwB1AG4AZABlAGQAQwBvAG0AbQBhAG4AZABzACcAOgAgADQANgAsACAAJwBuAGEAdABpAHYAZQBFADIARQAnADoAIAAnAE4ATwBUAF8AUgBVAE4AJwAsACAAJwBsAGkAbgB1AHgASABpAHMAdABvAHIAaQBjAGEAbABSAGUAYwBvAHUAbgB0ACcAOgAgADAAfQANAAoAUwBZAE4AVABIAEUAVABJAEMAXwBOAEUARwBBAFQASQBWAEUAXwBQAEEAUwBTACAAdwByAG8AbgBnACAAdgBlAHIAcwBpAG8AbgANAAoAUwBZAE4AVABIAEUAVABJAEMAXwBOAEUARwBBAFQASQBWAEUAXwBQAEEAUwBTACAAcgBhAHcAIABmAGkAZQBsAGQADQAKAFMAWQBOAFQASABFAFQASQBDAF8ATgBFAEcAQQBUAEkAVgBFAF8AUABBAFMAUwAgAHQAaQBtAGUAbwB1AHQADQAKAFMAWQBOAFQASABFAFQASQBDAF8ATgBFAEcAQQBUAEkAVgBFAF8AUABBAFMAUwAgAG0AaQBzAHMAaQBuAGcAIABjAGwAZQBhAG4AdQBwAA0ACgBTAFkATgBUAEgARQBUAEkAQwBfAE4ARQBHAEEAVABJAFYARQBfAFAAQQBTAFMAIAB3AHIAbwBuAGcAIAByAGUAYQBkAHkAIABzAHQAYQB0AHUAcwANAAoAUwBZAE4AVABIAEUAVABJAEMAXwBOAEUARwBBAFQASQBWAEUAXwBQAEEAUwBTACAAdwByAG8AbgBnACAAcwB0AGEAcgB0ACAAbQBhAHIAawBlAHIADQAKAFMAWQBOAFQASABFAFQASQBDAF8ATgBFAEcAQQBUAEkAVgBFAF8AUABBAFMAUwAgAGQAdQBwAGwAaQBjAGEAdABlAGQAIABwAGgAYQBzAGUADQAKAFMAWQBOAFQASABFAFQASQBDAF8AVgBBAEwASQBEAEEAVABPAFIAXwA4AF8ATwBGAF8AOABfAE4ATwBUAF8ASABPAFMAVABFAEQAXwBFAFYASQBEAEUATgBDAEUADQAKAA=="
+    }
+  ],
+  "sourceTreeBeforeReceipt": "46a92a798ab89aa195c37e2ce5704cb4e6ddda18",
+  "selectedBlobs": {
+    ".github/workflows/ai02-v13-windows-runner-reliability.yml": "2d8256c04f736c6f83fbb5a0157f600466abf953",
+    "test/ai01/provision-pinned-pg16.ps1": "22783f5b9b92b043007489e988fe793d10f5e4ad",
+    "test/ai01/run-v11-windows-pg.ps1": "2be9c87e1cc7bfbdcac4e9391550dae8688ab95c",
+    "test/ai01/verify-windows-runner-receipt.py": "631921183ab20260c397ed4f9ac60c9697debaeb",
+    "test/ai01/windows-pg-command-test.py": "02d5c8597ee0b8f3277c11ff4ed22aac2263209a",
+    "test/ai01/windows-pg-command.py": "1a41a881094ea2dbc29b1f63c3cf735528acc1aa"
+  }
+}

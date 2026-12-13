@@ -59,6 +59,7 @@ def validate(rows):
             assert re.fullmatch(r'POSTGRESQL_[1-9][0-9]?\.[0-9]{1,3}',row['status']), 'VERSION_VALUE'
             assert int(row['status'].split('_')[1].split('.')[0])>=10, 'VERSION_MAJOR'
             version = row['status'].split('_')[1]
+            assert version=='16.16', 'PG_VERSION_PIN_DRIFT'
             checks[key]=row['status']
         elif key in CHECKS:
             assert set(row)=={'phase','event','status'} and row['status']==CHECKS[key], 'CHECK_FAILED'
@@ -145,7 +146,7 @@ def main():
     sql_tree=git('rev-parse','HEAD^{tree}',cwd=sql_root)
     assert (sql_source,sql_tree)==('c9b8e06eb4413425719f7bd0ead140429a34aba9','25437da6d386c436a8e4f5ba8a90f617e02f88e5'), 'SQL_PIN_DRIFT'
     files=[]
-    for name in ('portable-unit.json','runner-phases.jsonl','runner-phases.sha256'):
+    for name in ('portable-unit.json','runner-phases.jsonl','runner-phases.sha256','pg-distribution.json'):
         p=out/name
         if p.is_file():
             b=p.read_bytes()
@@ -157,9 +158,22 @@ def main():
             'files':files,'status':'UNCONFIRMED','productionAuthorized':False,'nativeE2E':'NOT_RUN',
             'linuxHistoricalRecount':0}
     try:
+        # Failure receipts carry only an allowlisted phase and SQLSTATE.
+        phase_file=out/'runner-phases.jsonl'
+        if phase_file.is_file() and (out/'runner-phases.sha256').is_file():
+            partial_bytes=phase_file.read_bytes()
+            assert (out/'runner-phases.sha256').read_text().strip()==hashlib.sha256(partial_bytes).hexdigest()+'  runner-phases.jsonl', 'PHASE_HASH'
+            partial=[json.loads(x) for x in partial_bytes.decode('utf-8').splitlines()]
+            failures=[row for row in partial if row.get('event')=='END' and row.get('status')=='EXITED'
+                      and row.get('phase') in COMMANDS and row.get('exitCode') not in COMMANDS[row['phase']][2]]
+            result['failedCommands']=[{'phase':row['phase'],'exitCode':row['exitCode'],
+                'sqlState':row.get('sqlState') if isinstance(row.get('sqlState'),str) and re.fullmatch(r'[0-9A-Z]{5}',row['sqlState']) else None}
+                for row in failures]
         assert runner_ok, 'RUNNER_STEP_FAILED'
+        dist=json.loads((out/'pg-distribution.json').read_text(encoding='utf-8-sig'))
+        assert set(dist)=={'version','build','sha256','bytes','status'} and dist['version']=='16.16' and dist['build']=='16.16-4' and dist['sha256']=='0e826c1a89861d42ebd2cbbb39a98a6ee500e5a4777851b28649351813a9dd96' and dist['status']=='VERIFIED_ARCHIVE' and type(dist['bytes']) is int and dist['bytes']>0, 'PG_DISTRIBUTION_PIN'
         units=json.loads((out/'portable-unit.json').read_text(encoding='utf-8-sig'))
-        assert units=={'status':'PASS','tests':4,'failures':0}, 'PORTABLE_UNIT'
+        assert units=={'status':'PASS','tests':5,'failures':0}, 'PORTABLE_UNIT'
         journal=(out/'runner-phases.jsonl').read_bytes()
         sidecar=(out/'runner-phases.sha256').read_text().strip()
         assert sidecar==hashlib.sha256(journal).hexdigest()+'  runner-phases.jsonl', 'PHASE_HASH'

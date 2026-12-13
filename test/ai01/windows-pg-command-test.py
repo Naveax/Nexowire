@@ -42,6 +42,18 @@ class ProcessTests(unittest.TestCase):
             # On Windows the descendant may retain the file handles until exit.
             time.sleep(4.2)
 
+    def test_sqlstate_sanitization(self):
+        with tempfile.TemporaryDirectory() as d:
+            err = Path(d)/"stderr"
+            err.write_bytes(b"psql:C:/private/fixture.sql:362: ERROR:  42883\r\n")
+            self.assertEqual(runner.sanitized_sqlstate(err), "42883")
+            err.write_bytes(b"ERROR:  42883 private details\n")
+            self.assertIsNone(runner.sanitized_sqlstate(err))
+            err.write_bytes(b"ERROR:  42883\nERROR:  22000\n")
+            self.assertIsNone(runner.sanitized_sqlstate(err))
+            err.unlink()
+            self.assertIsNone(runner.sanitized_sqlstate(err))
+
     def test_missing_executable(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

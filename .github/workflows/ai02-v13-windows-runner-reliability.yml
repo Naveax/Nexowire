@@ -1,4 +1,4 @@
-name: AI02 V13 Windows runner reliability acceptance
+name: AI02 V14 pinned Windows runner reliability acceptance
 on:
   push:
     branches: [agent/nx-02-v13-windows-runner-20261213]
@@ -32,11 +32,11 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows'){throw 'HOST_SCOPE_DENIED'}
-          if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or (git rev-parse HEAD^).Trim() -cne '6df57f1141cd41d158a9fb3a28e3a3f8169ae152'){throw 'SOURCE_DRIFT'}
+          if((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or (git rev-parse HEAD^).Trim() -cne '967fbf7e7c5e2cc2014524ca916562fc1090467c'){throw 'SOURCE_DRIFT'}
           if((git -C ai03-pg rev-parse HEAD).Trim() -cne 'c9b8e06eb4413425719f7bd0ead140429a34aba9' -or (git -C ai03-pg rev-parse 'HEAD^{tree}').Trim() -cne '25437da6d386c436a8e4f5ba8a90f617e02f88e5'){throw 'SQL_FIXTURE_DRIFT'}
-          $pins=@{'test/ai01/windows-pg-command.py'='ed04e733c54a5023eb8b012dbe8bb9fe38c6c8d2';'test/ai01/windows-pg-command-test.py'='828f57d18ba41368d2317472a581613720ddde86';'native/windows-protected-supervisor-host-owner.h'='6f4ce3765cd8022f2f5931ec3b0a5a8d449d80b3'}
+          $pins=@{'native/windows-protected-supervisor-host-owner.h'='6f4ce3765cd8022f2f5931ec3b0a5a8d449d80b3'}
           foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p] -or (git hash-object "--path=$p" $p).Trim() -cne $pins[$p]){throw 'OWNER_PIN_DRIFT'}}
-          foreach($p in @('test/ai01/run-v11-windows-pg.ps1','test/ai01/verify-windows-runner-receipt.py','.github/workflows/ai02-v13-windows-runner-reliability.yml')){if((git hash-object "--path=$p" $p).Trim() -cne (git rev-parse "HEAD:$p").Trim()){throw 'RUNNER_WORKTREE_DRIFT'}}
+          foreach($p in @('test/ai01/windows-pg-command.py','test/ai01/windows-pg-command-test.py','test/ai01/provision-pinned-pg16.ps1','test/ai01/run-v11-windows-pg.ps1','test/ai01/verify-windows-runner-receipt.py','.github/workflows/ai02-v13-windows-runner-reliability.yml')){if((git hash-object "--path=$p" $p).Trim() -cne (git rev-parse "HEAD:$p").Trim()){throw 'RUNNER_WORKTREE_DRIFT'}}
           git -C ai03-pg diff --quiet HEAD --
           if($LASTEXITCODE -ne 0){throw 'SQL_WORKTREE_DRIFT'}
           $out=Join-Path $env:RUNNER_TEMP 'nx02-v13-runner-evidence'
@@ -57,7 +57,7 @@ jobs:
           spec.loader.exec_module(mod)
           suite=unittest.defaultTestLoader.loadTestsFromModule(mod)
           result=unittest.TextTestRunner(verbosity=2).run(suite)
-          if not result.wasSuccessful() or result.testsRun!=4 or result.skipped or result.expectedFailures or result.unexpectedSuccesses:
+          if not result.wasSuccessful() or result.testsRun!=5 or result.skipped or result.expectedFailures or result.unexpectedSuccesses:
               raise SystemExit("PORTABLE_UNIT_FAILED")
           pathlib.Path(sys.argv[1]).write_text(json.dumps({"status":"PASS","tests":result.testsRun,"failures":len(result.failures)+len(result.errors)}),encoding="utf-8")
           '@
@@ -70,8 +70,19 @@ jobs:
           $ErrorActionPreference='Stop'
           $out=Join-Path $env:RUNNER_TEMP 'nx02-v13-runner-evidence'
           try {
-            & ./test/ai01/run-v11-windows-pg.ps1 -Ai03Root (Resolve-Path ai03-pg).Path -ArtifactDir $out -RunnerReliabilityOnly
-          } catch { throw 'NX13_RUNNER_UNCONFIRMED_SEE_SANITIZED_PHASES' }
+            $bin=& ./test/ai01/provision-pinned-pg16.ps1 -ArtifactDir $out
+            & ./test/ai01/run-v11-windows-pg.ps1 -Ai03Root (Resolve-Path ai03-pg).Path -ArtifactDir $out -RunnerReliabilityOnly -PinnedPgBin $bin
+          } catch { throw 'NX14_RUNNER_UNCONFIRMED_SEE_SANITIZED_PHASES' }
+          finally {
+            $journal=Join-Path $out 'runner-phases.jsonl'
+            $pgRoot=Join-Path $env:RUNNER_TEMP 'nx02-v14-pg16-pinned'
+            if((Test-Path -LiteralPath $journal) -and (Test-Path -LiteralPath $pgRoot)){
+              $rows=@(Get-Content -LiteralPath $journal)
+              if($rows.Count -and ($rows[-1]|ConvertFrom-Json).phase -ceq 'runner.cleanup' -and ($rows[-1]|ConvertFrom-Json).status -ceq 'ROOT_REMOVED'){
+                Remove-Item -LiteralPath $pgRoot -Recurse -Force -ErrorAction Stop
+              }
+            }
+          }
       - name: Validate sanitized phases, source and tree (including failure evidence)
         if: always()
         shell: pwsh
@@ -92,5 +103,6 @@ jobs:
             ${{ runner.temp }}/nx02-v13-runner-evidence/runner-phases.jsonl
             ${{ runner.temp }}/nx02-v13-runner-evidence/runner-phases.sha256
             ${{ runner.temp }}/nx02-v13-runner-evidence/receipt.json
+            ${{ runner.temp }}/nx02-v13-runner-evidence/pg-distribution.json
           if-no-files-found: error
           retention-days: 7

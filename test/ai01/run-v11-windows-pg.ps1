@@ -1,6 +1,6 @@
 # Windows hosted CI only. Exact AI03 V11 SQL, disposable loopback PG.
 # V12: wait for process exit, never inherited-pipe EOF. Keep private raw logs.
-param([Parameter(Mandatory=$true)][string]$Ai03Root,[Parameter(Mandatory=$true)][string]$ArtifactDir,[switch]$RunnerReliabilityOnly)
+param([Parameter(Mandatory=$true)][string]$Ai03Root,[Parameter(Mandatory=$true)][string]$ArtifactDir,[switch]$RunnerReliabilityOnly,[string]$PinnedPgBin)
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows'){throw 'NX11_DISPOSABLE_HOST_REQUIRED'}
 $root=Join-Path $env:RUNNER_TEMP ('nx11-pg-'+[guid]::NewGuid().ToString('N'))
@@ -21,6 +21,7 @@ function Run-Native {
   $exePath=if($Exe -eq 'python.exe'){$python}else{Join-Path $bin $Exe}
   $stem=Join-Path $root ('cmd-'+[guid]::NewGuid().ToString('N'))
   $specPath=$stem+'.json'
+  if($Exe -ceq 'psql.exe'){$Arguments=@('-v','VERBOSITY=sqlstate')+@($Arguments)}
   [ordered]@{phase=$Phase;exe=$exePath;args=@($Arguments);cwd=(Get-Location).ProviderPath;timeout=$TimeoutSec;killTree=$KillTree.IsPresent;journal=$journal} |
     ConvertTo-Json -Depth 5 -Compress | Set-Content -LiteralPath $specPath -Encoding utf8
   # No native pipeline; helper gives the subprocess real private file handles.
@@ -88,12 +89,14 @@ New-Item -ItemType Directory -Path $root|Out-Null
 try{
   [IO.File]::WriteAllText((Join-Path $root 'fixture.marker'),"NX11_DISPOSABLE_ONLY"+[char]10)
   Write-Phase 'runner' 'BEGIN' 'DISPOSABLE'
+  if($RunnerReliabilityOnly -and [string]::IsNullOrWhiteSpace($PinnedPgBin)){throw 'NX14_PINNED_PG_REQUIRED'}
   $binCandidates=@()
   if($env:PGBIN){$binCandidates+=@($env:PGBIN)}
   $cmd=Get-Command initdb.exe -ErrorAction SilentlyContinue
   if($cmd){$binCandidates+=@(Split-Path $cmd.Source)}
   $binCandidates+=@(Get-ChildItem 'C:\Program Files\PostgreSQL' -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object {Join-Path $_.FullName 'bin'})
   $binCandidates+=@(Get-ChildItem 'C:\tools\postgresql' -Directory -ErrorAction SilentlyContinue | ForEach-Object {Join-Path $_.FullName 'bin'})
+  if($RunnerReliabilityOnly){$binCandidates=@((Resolve-Path -LiteralPath $PinnedPgBin).Path)}
   $bin=$binCandidates|Where-Object {(Test-Path (Join-Path $_ 'initdb.exe')) -and (Test-Path (Join-Path $_ 'pg_ctl.exe')) -and (Test-Path (Join-Path $_ 'pg_restore.exe')) -and (Test-Path (Join-Path $_ 'pg_isready.exe')) -and (Test-Path (Join-Path $_ 'psql.exe')) -and (Test-Path (Join-Path $_ 'pg_dump.exe'))}|Select-Object -First 1
   if(!$bin){throw 'NX11_POSTGRESQL_BINARIES_NOT_PROVISIONED'}
   Get-ChildItem Env: |Where-Object {$_.Name -like 'PG*'}|ForEach-Object {Remove-Item "Env:$($_.Name)"}
@@ -108,6 +111,7 @@ try{
   $pgMajor=[int]$Matches[1];$pgMinor=[int]$Matches[2]
   if($pgMajor -lt 10){throw 'NX13_PG_VERSION_UNSUPPORTED'}
   $script:pgVersionNum=$pgMajor*10000+$pgMinor
+  if($RunnerReliabilityOnly -and $script:pgVersionNum -ne 160016){throw 'NX14_PG_VERSION_PIN_DRIFT'}
   Write-Phase 'pg.version' 'CHECK' ("POSTGRESQL_"+$pgMajor+"."+$pgMinor)
   foreach($c in $clusters){
     $null=Run-Native -Phase ($c.name+'.initdb') -Exe 'initdb.exe' -Arguments @('-D',$c.dir,'-U','nx_fixture_admin','--auth=trust','--locale=C','--encoding=UTF8') -TimeoutSec 45

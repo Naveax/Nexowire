@@ -51,6 +51,19 @@ def run_command(executable, args, cwd, stdout, stderr, timeout, kill_tree=False)
     return result
 
 
+def sanitized_sqlstate(stderr):
+    """Accept only a SQLSTATE-only psql error line, never its path or message."""
+    try:
+        with stderr.open("rb") as stream:
+            raw = stream.read(65536)
+        states = set(re.findall(rb"(?m)^(?:psql:[^\r\n]*?:[ ]*)?ERROR:[ ]+([0-9A-Z]{5})[ ]*\r?$", raw))
+        if len(states) == 1:
+            return next(iter(states)).decode("ascii")
+    except OSError:
+        pass
+    return None
+
+
 def main():
     if (os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
@@ -82,6 +95,8 @@ def main():
                 result["serverStartedMarker"] = b"server started" in stream.read(65536).splitlines()
         except OSError:
             result["serverStartedMarker"] = None
+    if executable.name.lower() == "psql.exe" and result["status"] == "EXITED" and result["exitCode"] != 0:
+        result["sqlState"] = sanitized_sqlstate(stem.with_suffix(".err"))
     receipt(journal, phase, "END", **result)
     stem.with_suffix(".result").write_text(json.dumps(result), encoding="utf-8")
 
