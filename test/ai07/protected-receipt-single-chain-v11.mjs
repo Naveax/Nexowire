@@ -14,7 +14,7 @@ const sha=v=>createHash('sha256').update(v).digest('hex');
 const canon=v=>Buffer.from(JSON.stringify(v,(_k,x)=>x!==null&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x),'utf8');
 const h=c=>c.repeat(64),pem=k=>k.export({type:'spki',format:'pem'}).toString(),pin=k=>sha(k.export({type:'spki',format:'der'}));
 const sig=()=>new AbortController().signal;
-export const cases=['success','finish_before_settlement','lost_capture','lost_adopt','lost_finish','duplicate_settlement','ambiguous_commit','restore_after_confirm','wrong_confirmation','wrong_signed_proof','late_finish','peer_loss_after_adopt','missing_fresh_provider'];
+export const cases=['success','finish_before_settlement','lost_capture','lost_adopt','lost_finish','duplicate_settlement','ambiguous_commit','restore_after_confirm','wrong_confirmation','wrong_signed_proof','late_finish','peer_loss_after_adopt','missing_fresh_provider','settlement_race','aborted_settlement','prepare_rejected','readback_denied','readback_authority_bit','native_dispatch_failure','receipt_tampered_after_confirm','readback_exception'];
 export async function exercise(mode,addon,clockConfig){
  const clock=createRecoveryRuntimeClock(clockConfig),root=mkdtempSync(path.join(tmpdir(),'nx07-single-')),file=path.join(root,'receipt');
  const ack=generateKeyPairSync('ed25519'),independent=generateKeyPairSync('ed25519'),terminalKey=generateKeyPairSync('ed25519'),receiptKey=generateKeyPairSync('ed25519');
@@ -43,16 +43,16 @@ export async function exercise(mode,addon,clockConfig){
    return canon({payload:payload.toString('base64url'),signature:sign(null,payload,independent.privateKey).toString('base64url')});
   },
   async dispatchExact(raw,requestSha,originalProof,originalSha,signal){signal.throwIfAborted();const q=JSON.parse(raw);assert.equal(sha(raw),requestSha);
-   if(q.step==='FINISH'){assert.equal(phase,'confirmed');assert.deepEqual(originalProof,proof);assert.equal(originalSha,proofSha);assert.ok(verify(null,canon(semantic),terminalKey.publicKey,originalProof));assert.equal(reads,1);}
+   if(q.step==='FINISH'){assert.equal(phase,'confirmed');assert.deepEqual(originalProof,proof);assert.equal(originalSha,proofSha);assert.ok(verify(null,canon(semantic),terminalKey.publicKey,originalProof));assert.equal(reads,1);if(mode==='native_dispatch_failure')throw Error('fixture native terminal dispatcher failed');}
    else{assert.equal(originalProof,null);assert.equal(originalSha,null);}
    events.push(q.step);return {requestSha256:requestSha,status:'LOCAL_CUSTODY_STATUS_ONLY'};
   },
   deliveryLost(){unknown++;peer=false;}
  };
  const provider={
-  async prepareTerminal(original,pub,bytes,nativeId,originalProof){prepares++;events.push('PREPARE');assert.equal(phase,'pending');assert.deepEqual(original,o);assert.deepEqual(pub,publication);assert.deepEqual(bytes,receipt);assert.equal(nativeId,h('5'));assert.deepEqual(originalProof,proof);phase='prepared';return {status:'PENDING_TERMINAL',terminalSha256:tsha,effectAuthorized:false};},
+  async prepareTerminal(original,pub,bytes,nativeId,originalProof){prepares++;events.push('PREPARE');assert.equal(phase,'pending');assert.deepEqual(original,o);assert.deepEqual(pub,publication);assert.deepEqual(bytes,receipt);assert.equal(nativeId,h('5'));assert.deepEqual(originalProof,proof);if(mode==='prepare_rejected')throw Error('fixture primary PREPARE unavailable');phase='prepared';return {status:'PENDING_TERMINAL',terminalSha256:tsha,effectAuthorized:false};},
   async settlePrimary(original,terminalSha,bytes,confirm){settles++;events.push('SETTLE');assert.equal(phase,'prepared');assert.equal(terminalSha,tsha);assert.deepEqual(confirm,confirmation);assert.deepEqual(bytes,receipt);phase='confirmed';if(mode==='ambiguous_commit')throw Error('fixture lost COMMIT reply');return {status:'PRIMARY_CONFIRMED',outcome:'APPLIED',terminalSha256:tsha,commit:{jobId:b.id,requestId:p.requestId,commitId:p.requestId,epoch:p.epoch,sha256:b.sha256},effectAuthorized:false,releaseAuthorized:false};},
-  async verifyFreshPrimaryTerminalForNativeOwner(input,confirm){reads++;events.push('READBACK');assert.equal(input.signedTerminalSha256,proofSha);assert.equal(input.requestId,p.requestId);assert.deepEqual(confirm,confirmation);if(phase!=='confirmed')throw Error('fixture restored primary mismatch');return {status:'NATIVE_TERMINAL_CORRESPONDENCE_MATCHED_ONLY',terminalSha256:tsha,effectAuthorized:false,releaseAuthorized:false};}
+  async verifyFreshPrimaryTerminalForNativeOwner(input,confirm){reads++;events.push('READBACK');assert.equal(input.signedTerminalSha256,proofSha);assert.equal(input.requestId,p.requestId);assert.deepEqual(confirm,confirmation);if(phase!=='confirmed')throw Error('fixture restored primary mismatch');if(mode==='readback_exception')throw Error('fixture primary readback unavailable');return {status:'NATIVE_TERMINAL_CORRESPONDENCE_MATCHED_ONLY',terminalSha256:mode==='readback_denied'?h('9'):tsha,effectAuthorized:mode==='readback_authority_bit',releaseAuthorized:false};}
  };
  const terminalBoundary={assertLive:live,async prepared(){return {terminal:t,publication,terminalProof:proof,confirmationProof:mode==='wrong_confirmation'?wrongConfirmation:confirmation,receiptBytes:receipt};},retainUnknown(){retained++;peer=false;}};
  const makeIssuer=()=>{
@@ -91,10 +91,23 @@ export async function exercise(mode,addon,clockConfig){
    assert.equal(prepares,0);assert.equal(settles,0);assert.equal(reads,0);
    if(mode==='finish_before_settlement')return finish();
    if(mode==='peer_loss_after_adopt'){peer=false;transport.invalidate();return finish();}
+   if(mode==='aborted_settlement'){
+    const cancelled=new AbortController();cancelled.abort();
+    return issuer.settleCompletedWhileHeld(proofSha,cancelled.signal);
+   }
+   if(mode==='settlement_race'){
+    const results=await Promise.allSettled([
+     issuer.settleCompletedWhileHeld(proofSha,sig()),
+     issuer.settleCompletedWhileHeld(proofSha,sig())
+    ]);
+    assert.deepEqual(results.map(x=>x.status),['rejected','rejected']);
+    throw Error('fixture simultaneous settlement must quarantine');
+   }
    await issuer.settleCompletedWhileHeld(proofSha,sig());
    assert.equal(prepares,1);assert.equal(settles,1);assert.equal(reads,0);
    if(mode==='duplicate_settlement')return issuer.settleCompletedWhileHeld(proofSha,sig());
    if(mode==='restore_after_confirm')phase='restored';
+   if(mode==='receipt_tampered_after_confirm')assert.equal(writeSync(fd,Buffer.from('Q'),0,1,0),1);
    return finish();
   };
   if(mode==='success'){
@@ -104,15 +117,21 @@ export async function exercise(mode,addon,clockConfig){
    await assert.rejects(run());assert.equal(closed,0);osLive();
    // Settlement-side failures are delivered to the existing held guard,
    // which quarantines the local writer before any subsequent call.
+   // Assert that the product emitted UNKNOWN before fixture teardown.
+   // Otherwise a test-only invalidate() hides a missing quarantine.
+   assert.equal(unknown,1,'FAILURE_MUST_SELF_QUARANTINE');
+   if(issuer)assert.equal(retained,1,'FAILURE_MUST_RETAIN_ORIGINAL');
    if(writer)writer.quarantine();transport.invalidate();
    assert.equal(unknown,1);if(issuer)assert.equal(retained,1);
    const before=[prepares,settles,reads,...events];await assert.rejects(finish());if(issuer)await assert.rejects(issuer.settleCompletedWhileHeld(proofSha,sig()));
    assert.deepEqual([prepares,settles,reads,...events],before);osLive();
-   const expected=['lost_capture','lost_adopt','finish_before_settlement','wrong_confirmation','peer_loss_after_adopt','missing_fresh_provider'].includes(mode)?0:1;
+   const expected=['lost_capture','lost_adopt','finish_before_settlement','wrong_confirmation','peer_loss_after_adopt','missing_fresh_provider','settlement_race','aborted_settlement','prepare_rejected'].includes(mode)?0:1;
    assert.equal(settles,expected);assert.ok(!events.includes('FINISH')||['lost_finish','late_finish'].includes(mode));
    if(mode==='restore_after_confirm')assert.equal(reads,1);
    if(mode==='wrong_confirmation')assert.equal(prepares,0);
-   if(mode==='wrong_signed_proof')assert.equal(reads,0);
+   if(mode==='wrong_signed_proof'||mode==='receipt_tampered_after_confirm')assert.equal(reads,0);
+   if(['readback_denied','readback_authority_bit','readback_exception','native_dispatch_failure'].includes(mode))assert.equal(reads,1);
+   if(mode==='settlement_race'||mode==='aborted_settlement')assert.equal(settles,0);
   }
  }finally{
   // Linux standalone fixture teardown only. Windows UNKNOWN keeps original
