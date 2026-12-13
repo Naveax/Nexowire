@@ -1,11 +1,11 @@
-name: AI07 V12 isolated writer concurrency and custody regression
+name: AI07 V13 isolated writer concurrency and custody regression
 on:
   push:
-    branches: [agent/nx-07-v12-regression-20261213]
+    branches: [agent/nx-07-v13-callback-evidence-20261213]
 permissions:
   contents: read
 concurrency:
-  group: ai07-v12-${{ github.sha }}
+  group: ai07-v13-${{ github.sha }}
   cancel-in-progress: false
 jobs:
   windows-precise-writer:
@@ -29,7 +29,7 @@ jobs:
           $pins=@{'src/agent/original-receipt-host-session.ts'='c5eaecb0753683c77e820143e5d8b34781322c34';'src/security/original-receipt-ack-issuer.ts'='2a31d5049e9c512817719e81085f28813b97e286';'src/security/recovery-runtime-clock.ts'='ebc7a534ecda96428d0b2f726cc1df70e06d674b';'native/original-receipt-writer/writer.c'='f3fdb5e9538091bb02fbb1241e8d1504ad2c02d2';'native/recovery-precise-clock/clock.c'='2d0bdef56fa3a798616de016eb6c81f426a86378'}
           foreach($p in $pins.Keys){if((git rev-parse "HEAD:$p").Trim() -cne $pins[$p]){throw "PIN_DRIFT $p"}}
           $gyp=Join-Path (Split-Path (Get-Command node.exe).Source) 'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js'
-          $out=Join-Path $env:RUNNER_TEMP 'nx07-v12'
+          $out=Join-Path $env:RUNNER_TEMP 'nx07-v13'
           New-Item -ItemType Directory -Path $out | Out-Null
           $dir=(Resolve-Path 'native/original-receipt-writer').Path
           & node $gyp rebuild --directory $dir
@@ -39,16 +39,16 @@ jobs:
           & node $gyp rebuild --directory $dir
           if($LASTEXITCODE -ne 0){throw 'CLOCK_BUILD_FAILED'}
           Copy-Item (Join-Path $dir 'build/Release/nx_recovery_clock.node') $out
-          node --import tsx test/ai07/protected-receipt-native-v12.mjs (Join-Path $out 'original_receipt_writer.node') (Join-Path $out 'nx_recovery_clock.node') (Get-FileHash (Join-Path $out 'nx_recovery_clock.node') -Algorithm SHA256).Hash.ToLowerInvariant() | Tee-Object -FilePath (Join-Path $out 'native.tap')
+          node --import tsx test/ai07/protected-receipt-native-v13.mjs (Join-Path $out 'original_receipt_writer.node') (Join-Path $out 'nx_recovery_clock.node') (Get-FileHash (Join-Path $out 'nx_recovery_clock.node') -Algorithm SHA256).Hash.ToLowerInvariant() | Tee-Object -FilePath (Join-Path $out 'native.tap')
           if($LASTEXITCODE -ne 0){throw 'WRITER_CASES_FAILED'}
           $log=Get-Content (Join-Path $out 'native.tap') -Raw
-          if($log -notmatch 'NX_V12_NATIVE_TOTAL 21' -or ([regex]::Matches($log,'NX_V12_NATIVE_PASS ')).Count -ne 21){throw 'SCOPE_MISMATCH'}
-          $receipt=[ordered]@{source=(git rev-parse HEAD).Trim();tree=(git rev-parse 'HEAD^{tree}').Trim();cases=21;scope='REAL_NODE_ADDON_PRECISE_CLOCK_V12_NEGATIVE_CUSTODY_FIXTURE';actualPrimaryPostgreSQL='NOT_RUN';actualNativeHostDispatcher='NOT_RUN';productionAuthorized=$false;files=@('original_receipt_writer.node','nx_recovery_clock.node','native.tap' | ForEach-Object { $p=Join-Path $out $_;[ordered]@{name=$_;bytes=(Get-Item $p).Length;sha256=(Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant()} })}
+          if($log -notmatch 'NX_V13_NATIVE_TOTAL 26' -or ([regex]::Matches($log,'NX_V13_NATIVE_PASS ')).Count -ne 26){throw 'SCOPE_MISMATCH'}
+          $receipt=[ordered]@{source=(git rev-parse HEAD).Trim();tree=(git rev-parse 'HEAD^{tree}').Trim();cases=26;scope='REAL_NODE_ADDON_PRECISE_CLOCK_V13_NEGATIVE_CUSTODY_FIXTURE';actualPrimaryPostgreSQL='NOT_RUN';actualNativeHostDispatcher='NOT_RUN';productionAuthorized=$false;files=@('original_receipt_writer.node','nx_recovery_clock.node','native.tap' | ForEach-Object { $p=Join-Path $out $_;[ordered]@{name=$_;bytes=(Get-Item $p).Length;sha256=(Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant()} })}
           $receipt|ConvertTo-Json -Depth 5|Set-Content -Encoding utf8 (Join-Path $out 'receipt.json')
       - uses: actions/upload-artifact@v4
         with:
-          name: ai07-v12-precise-writer
-          path: ${{ runner.temp }}/nx07-v12
+          name: ai07-v13-precise-writer
+          path: ${{ runner.temp }}/nx07-v13
           if-no-files-found: error
           retention-days: 7
 
@@ -70,15 +70,25 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/nx07-v12-linux"
-          node --import tsx --input-type=module -e "import {cases,exercise} from './test/ai07/protected-receipt-single-chain-v11.mjs'; for(const mode of cases){await exercise(mode,null,undefined);console.log('NX_V12_LINUX_PASS '+mode);}console.log('NX_V12_LINUX_TOTAL '+cases.length);" | tee "$RUNNER_TEMP/nx07-v12-linux/linux.tap"
-          grep -qx 'NX_V12_LINUX_TOTAL 21' "$RUNNER_TEMP/nx07-v12-linux/linux.tap"
-          test "$(grep -c '^NX_V12_LINUX_PASS ' "$RUNNER_TEMP/nx07-v12-linux/linux.tap")" -eq 21
-          sha256sum "$RUNNER_TEMP/nx07-v12-linux/linux.tap" | sed 's@.*/@@' > "$RUNNER_TEMP/nx07-v12-linux/SHA256SUMS"
-          printf 'source=%s\ntree=%s\ncases=21\nscope=SYNTHETIC_CUSTODY_NO_PRIMARY_PG_OR_NATIVE_HOST\nproductionAuthorized=false\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" > "$RUNNER_TEMP/nx07-v12-linux/exact.txt"
+          mkdir -p "$RUNNER_TEMP/nx07-v13-linux"
+          node --import tsx --input-type=module -e "import {cases,exercise} from './test/ai07/protected-receipt-single-chain-v13.mjs'; for(const mode of cases){await exercise(mode,null,undefined);console.log('NX_V13_LINUX_PASS '+mode);}console.log('NX_V13_LINUX_TOTAL '+cases.length);" | tee "$RUNNER_TEMP/nx07-v13-linux/linux.tap"
+          grep -qx 'NX_V13_LINUX_TOTAL 26' "$RUNNER_TEMP/nx07-v13-linux/linux.tap"
+          test "$(grep -c '^NX_V13_LINUX_PASS ' "$RUNNER_TEMP/nx07-v13-linux/linux.tap")" -eq 26
+          printf 'source=%s\ntree=%s\ncases=26\nscope=SYNTHETIC_CUSTODY_NO_PRIMARY_PG_OR_NATIVE_HOST\nproductionAuthorized=false\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" > "$RUNNER_TEMP/nx07-v13-linux/exact.txt"
+          (
+            cd "$RUNNER_TEMP/nx07-v13-linux"
+            sha256sum linux.tap exact.txt > SHA256SUMS
+            test "$(wc -l < SHA256SUMS)" -eq 2
+            sha256sum --check --strict SHA256SUMS
+            cp linux.tap linux.tap.original
+            printf 'tamper\n' >> linux.tap
+            if sha256sum --check --strict SHA256SUMS; then exit 1; fi
+            mv linux.tap.original linux.tap
+            sha256sum --check --strict SHA256SUMS
+          )
       - uses: actions/upload-artifact@v4
         with:
-          name: ai07-v12-linux-fixture
-          path: ${{ runner.temp }}/nx07-v12-linux
+          name: ai07-v13-linux-fixture
+          path: ${{ runner.temp }}/nx07-v13-linux
           if-no-files-found: error
           retention-days: 7

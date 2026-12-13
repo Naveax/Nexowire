@@ -12,9 +12,7 @@ import {createExactOriginalReceiptAckIssuer,type ExactNativeReceiptBoundary} fro
  * + external lock/fence implementation (AI03 V12 or later). Naming a callback
  * "fresh" does not establish trust. No status-to-grant or fallback. */
 export type FreshPrimaryReceiptProvider<T extends OriginalTransferTerminalScope> =
-  Pick<PrimaryTerminalContinuation<T>,'prepareTerminal'|'settlePrimary'> & {
-    verifyFreshPrimaryTerminalForNativeOwner:PrimaryTerminalContinuation<T>['verifyTerminalForNativeOwner'];
-  };
+  Pick<PrimaryTerminalContinuation<T>,'prepareTerminal'|'settlePrimary'|'withFreshTerminalForNativeOwner'>;
 
 export function createSingleProtectedReceiptTerminalChain<T extends OriginalTransferTerminalScope>(
   enrollment:ReceiptIssuerEnrollment, signer:KeyObject,
@@ -22,13 +20,13 @@ export function createSingleProtectedReceiptTerminalChain<T extends OriginalTran
   terminalBoundary:TerminalContinuationBoundary,native:ExactNativeReceiptBoundary,clock:RuntimeClock
 ){
   assertRecoveryRuntimeClock(clock);
-  if(!provider||typeof provider.verifyFreshPrimaryTerminalForNativeOwner!=='function'||
+  if(!provider||typeof provider.withFreshTerminalForNativeOwner!=='function'||
      typeof provider.prepareTerminal!=='function'||typeof provider.settlePrimary!=='function')
     throw Error('NX07_FRESH_PRIMARY_REQUIRED');
   const terminal=new OriginalTerminalContinuation(terminalEnrollment,Object.freeze({
     prepareTerminal:provider.prepareTerminal.bind(provider),
     settlePrimary:provider.settlePrimary.bind(provider),
-    verifyTerminalForNativeOwner:provider.verifyFreshPrimaryTerminalForNativeOwner.bind(provider)
+    withFreshTerminalForNativeOwner:provider.withFreshTerminalForNativeOwner.bind(provider)
   }),terminalBoundary,clock);
   // Only the returned AI01 issuer has mutation entrypoint, and only after
   // ADOPT. FINISH verifies retained raw original proof and distinct CONFIRM

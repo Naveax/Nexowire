@@ -32,7 +32,7 @@ export function createExactOriginalReceiptAckIssuer<Original extends OriginalTra
   OriginalTerminalContinuation.prototype.assertIssuerScope.call(terminal,enrollment,clock);
   const boundary=Object.freeze({assertLive:native.assertLive.bind(native),assertOriginalHeld:native.assertOriginalHeld.bind(native),evidence:native.evidence.bind(native),
     dispatchExact:native.dispatchExact.bind(native),deliveryLost:native.deliveryLost.bind(native)});
-  let unknown=false,adoptedRequest:Buffer|undefined,settlementStarted=false;
+  let unknown=false,adoptedRequest:Buffer|undefined,settlementStarted=false,settlementCompleted=false;
   const retain=()=>{
     if(unknown)return;unknown=true;
     try{terminal.invalidate();}finally{boundary.deliveryLost();}
@@ -41,6 +41,7 @@ export function createExactOriginalReceiptAckIssuer<Original extends OriginalTra
   const issuer=new OriginalReceiptAckIssuer(enrollment,signer,{
     assertLive:live,async evidence(raw:Buffer,challenge:string,signal:AbortSignal){
       live();signal.throwIfAborted();boundary.assertOriginalHeld(Buffer.from(raw),'BEFORE');
+      if(JSON.parse(raw.toString('utf8')).step==='FINISH'&&!settlementCompleted)throw Error('NX11_FINISH_BEFORE_SETTLEMENT');
       const proof=await boundary.evidence(Buffer.from(raw),challenge,signal);
       live();signal.throwIfAborted();boundary.assertOriginalHeld(Buffer.from(raw),'BEFORE');return proof;
     },
@@ -48,16 +49,20 @@ export function createExactOriginalReceiptAckIssuer<Original extends OriginalTra
       live();signal.throwIfAborted();
       const raw=canonical(q);
       if(hash(raw)!==requestSha256)throw Error('NX10_REQUEST_BYTES');
-      let proof:Buffer|null=null;
+      const dispatch=async(proof:Buffer|null)=>{
+        live();signal.throwIfAborted();boundary.assertOriginalHeld(Buffer.from(raw),'BEFORE');
+        const result=await boundary.dispatchExact(Buffer.from(raw),requestSha256,proof?Buffer.from(proof):null,proofSha,signal);
+        live();signal.throwIfAborted();boundary.assertOriginalHeld(Buffer.from(raw),'AFTER');return result;
+      };
       if(q.step==='FINISH'){
-        if(!proofSha)throw Error('NX10_TERMINAL_REQUIRED');
-        proof=await terminal.verifyFinish(raw,proofSha,signal,()=>boundary.assertOriginalHeld(Buffer.from(raw),'BEFORE'));
-        if(hash(proof)!==proofSha)throw Error('NX10_TERMINAL_BYTES');
-      }else if(proofSha!==null)throw Error('NX10_UNEXPECTED_TERMINAL');
-      live();signal.throwIfAborted();boundary.assertOriginalHeld(Buffer.from(raw),'BEFORE');
-      const result=await boundary.dispatchExact(Buffer.from(raw),requestSha256,proof?Buffer.from(proof):null,proofSha,signal);
-      live();signal.throwIfAborted();boundary.assertOriginalHeld(Buffer.from(raw),'AFTER');
-      return result;
+        if(!proofSha||!settlementCompleted)throw Error('NX11_TERMINAL_REQUIRED');
+        return terminal.dispatchFinish(raw,proofSha,signal,()=>boundary.assertOriginalHeld(Buffer.from(raw),'BEFORE'),async proof=>{
+          if(hash(proof)!==proofSha)throw Error('NX11_TERMINAL_BYTES');
+          return dispatch(proof);
+        });
+      }
+      if(proofSha!==null)throw Error('NX10_UNEXPECTED_TERMINAL');
+      return dispatch(null);
     },
     invalidate:retain
   },clock);
@@ -74,7 +79,7 @@ export function createExactOriginalReceiptAckIssuer<Original extends OriginalTra
     async settleCompletedWhileHeld(expectedProofSha256:string,signal:AbortSignal){
       try{live();if(!adoptedRequest||settlementStarted)throw Error('NX10_SETTLEMENT_ORDER');
         settlementStarted=true;const original=Buffer.from(adoptedRequest);
-        await terminal.settleWhileHeld(original,expectedProofSha256,signal,()=>boundary.assertOriginalHeld(Buffer.from(original),'AFTER'));live();
+        await terminal.settleWhileHeld(original,expectedProofSha256,signal,()=>boundary.assertOriginalHeld(Buffer.from(original),'AFTER'));live();settlementCompleted=true;
       }catch{retain();throw Error('NX10_ACK_UNKNOWN');}
     },
     deliveryLost:retain
